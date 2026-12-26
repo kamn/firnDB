@@ -1,0 +1,33 @@
+namespace clot
+
+/// What `f` says when it fails, or "" when it doesn't.
+priv fn read_error(text: str) -> str { try { let _ = read_edn(text)?; "" } catch { Error.Query { line, why } => "$line: $why", e => "$e" } }
+
+test "EDN is read, or refused with its line" {
+    let f = read_edn("; a query\n[:find ?x, \"a\\\"b\\n\" (= -5 +7) {:k nil} true\n _]")?
+    let want: Form = .Vector { line: 2, items: [.Keyword { s: "find" }, .Symbol { s: "?x" }, .Text { s: "a\"b\n" },
+        .List { line: 2, items: [.Symbol { s: "=" }, .Int { n: -5 }, .Int { n: 7 }] },
+        .Dict { line: 2, items: [.Keyword { s: "k" }, .Nil] }, .Bool { b: true }, .Symbol { s: "_" }] }
+    assert f == want
+    assert read_edn("9223372036854775807")? == Form.Int { n: std.i64.MAX }
+    assert read_edn("-9223372036854775808")? == Form.Int { n: std.i64.MIN }
+    assert read_edn("[- -a +]")? == Form.Vector { line: 1, items: [.Symbol { s: "-" }, .Symbol { s: "-a" }, .Symbol { s: "+" }] }
+    let cases = [("9223372036854775808", "1: 9223372036854775808 is not"), ("1.5", "1: 1.5 is not"), ("1/2", "1: 1/2 is not"),
+        ("\n[1 2", "2: a bracket"), ("[1\n)", "2: there is a closing"), ("[\n\"ab\n", "2: a text"), ("[1]\n\n2", "3: there is more"),
+        ("", "1: the text ends"), ("#{1}", "1: can't read"), ("{:a}", "1: a map"), (":", "1: a keyword"), ("\"\\q\"", "1: a text has")]
+    for c in cases { if !read_error(c.0).starts_with(c.1) { std.test.fail_msg("${c.0} gave ${read_error(c.0)}") } }
+    let deep = ""
+    for _i in 0..10000u64 { deep.push("[") }
+    assert read_error(deep).contains("nested")
+}
+
+test "no text makes the reader crash" {
+    let proof = verify.check(name: "edn", seed: 3, trials: 2000) { mut t =>
+        let parts = ["(", ")", "[", "]", "{", "}", "\"", "\\", ":", "a", "-", "1", " ", "\n", ";", "é", "#", "?x", "nil", "日"]
+        let s = ""
+        for _i in 0..t.pick(12) { s.push(parts[t.pick(parts.len)]) }
+        let _ = read_error(s)
+        true
+    }
+    proof.assert_ok()
+}

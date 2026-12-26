@@ -1,0 +1,117 @@
+/// Reads EDN, the notation of Datomic's and Datahike's queries.
+namespace clot
+
+@derive(Eq, Show)
+priv enum Form {
+    Nil,
+    Bool { b: bool },
+    Int { n: i64 },
+    Text { s: str },
+    /// Without its colon.
+    Keyword { s: str },
+    Symbol { s: str },
+    /// `(...)`
+    List { line: u64, items: Vec<Form> },
+    /// `[...]`
+    Vector { line: u64, items: Vec<Form> },
+    /// `{...}`: keys and values in turn.
+    Dict { line: u64, items: Vec<Form> },
+}
+
+priv const MAX_DEPTH: u64 = 100
+
+priv struct Reader { text: str, at: u64, line: u64 }
+
+priv fn bad(line: u64, why: str) -> Error { .Query { line, why: why.clone() } }
+
+/// The one form in `text`.
+priv fn read_edn(text: str) -> Form fails { Error } {
+    let r = Reader { text: text.clone(), at: 0, line: 1 }
+    let f = r.form(0)?
+    r.skip()
+    if r.at < r.text.len() { fail bad(r.line, "there is more text after the end") }
+    f
+}
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn Reader.skip(mut r: Reader) {
+    while r.at < r.text.len() {
+        let c = r.peek()
+        if c == ';' { while r.at < r.text.len() && r.peek() != '\n' { r.at += 1 } }
+        else if c == '\n' { r.line += 1; r.at += 1 }
+        else if c == ' ' || c == '\t' || c == '\r' || c == ',' { r.at += 1 }
+        else { return }
+    }
+}
+
+priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
+    r.skip()
+    if r.at >= r.text.len() { fail bad(r.line, "the text ends too early") }
+    if depth > MAX_DEPTH { fail bad(r.line, "is nested more than $MAX_DEPTH deep") }
+    let line = r.line
+    let c = r.peek()
+    if c == '(' { r.at += 1; return .List { line, items: r.items(')', line, depth)? } }
+    if c == '[' { r.at += 1; return .Vector { line, items: r.items(']', line, depth)? } }
+    if c == '{' {
+        r.at += 1
+        let items = r.items('}', line, depth)?
+        if items.len() % 2 == 1 { fail bad(line, "a map has a key without a value") }
+        return .Dict { line, items }
+    }
+    if c == '"' { return .Text { s: r.string()? } }
+    if c == ')' || c == ']' || c == '}' { fail bad(line, "there is a closing bracket too many, or of the wrong kind") }
+    let from = r.at
+    while r.at < r.text.len() && !is_end(r.peek()) { r.at += 1 }
+    let word = r.text[from..r.at].clone()
+    if c == '#' || c == '\\' || c == '\'' || c == '`' || c == '@' || c == '^' || c == '~' {
+        fail bad(line, "can't read ${word}: sets, tags, characters and quotes have no use here")
+    }
+    if c == ':' {
+        if word.len() == 1 { fail bad(line, "a keyword needs a name") }
+        return .Keyword { s: word[1..word.len()].clone() }
+    }
+    let digit_at: u64 = if (c == '-' || c == '+') && word.len() > 1 { 1 } else { 0 }
+    if std.text.is_ascii_digit(word.byte(digit_at)) {
+        let from: u64 = if c == '+' { 1 } else { 0 }
+        return try { .Int { n: std.text.parse_i64(word[from..word.len()])? } } catch { _ => fail bad(line, "$word is not a whole number of 64 bits") }
+    }
+    if word == "nil" { .Nil } else if word == "true" { .Bool { b: true } } else if word == "false" { .Bool { b: false } } else { .Symbol { s: word } }
+}
+
+priv fn is_end(c: u8) -> bool {
+    c <= ' ' || c == ',' || c == ';' || c == '"' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+priv fn Reader.items(mut r: Reader, close: u8, line: u64, depth: u64) -> Vec<Form> fails { Error } {
+    let out: Vec<Form> = []
+    loop {
+        r.skip()
+        if r.at >= r.text.len() { fail bad(line, "a bracket is never closed") }
+        if r.peek() == close { r.at += 1; return out }
+        out.push(r.form(depth + 1)?)
+    }
+}
+
+priv fn Reader.string(mut r: Reader) -> str fails { Error } {
+    let line = r.line
+    let out = ""
+    r.at += 1
+    let from = r.at
+    loop {
+        if r.at >= r.text.len() { fail bad(line, "a text is never closed") }
+        let c = r.peek()
+        if c == '\n' { r.line += 1 }
+        if c != '"' && c != '\\' { r.at += 1; continue }
+        out.push(r.text[from..r.at])
+        r.at += 1
+        if c == '"' { return out }
+        let e = r.peek()
+        out.push(match e {
+            'n' => "\n", 't' => "\t", 'r' => "\r", '"' => "\"", '\\' => "\\",
+            _ => fail bad(r.line, "a text has an unknown escape"),
+        })
+        r.at += 1
+        from = r.at
+    }
+}
