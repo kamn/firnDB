@@ -1506,8 +1506,8 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// `fns` are the functions that were given. Blood 0.0.23 refuses a function that has a closure in a loop and gives a `Meter` on
 /// after it, since a `Func` could be that closure. So `Engine.run` and `match_rows` have none.
 /// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
-/// table went on to more goals. So is `counted`: how often no row was made at all.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
+/// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4] }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1553,6 +1553,9 @@ priv struct Engine {
     keep: Keep,
     /// Whether the facts that a pattern finds don't count for the budget: see `run_program`.
     free: bool,
+    /// How many rows the answer can need, and where the parts of :find are in a row of `once`.
+    most: u64,
+    cols: Vec<u64>,
 }
 
 /// How the rows of the query itself are kept.
@@ -1924,7 +1927,10 @@ priv fn Engine.land(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cel
     // The row may be of a goal that the table went on to.
     let own: view Vec<Cell> = e.tables[table].args
     for j in 0..own.len() { if !(own[j] is .Nil) { answer[j] = own[j].clone() } }
-    if table == 0 && e.keep == .Once { e.once.push(answer) } else if !e.tables[table].rows.insert(answer) { return false }
+    if table == 0 && e.keep == .Once {
+        e.once.push(answer)
+        if e.once.len() >= e.most.saturating_add(e.most).saturating_add(256) { put_in_order(mut e.once, p.order, e.cols); e.once.truncate(e.most); m.ways[3] += 1 }
+    } else if !e.tables[table].rows.insert(answer) { return false }
     spend(mut m, 1)?
     true
 }
@@ -2380,6 +2386,16 @@ priv fn in_order(a: Cell, b: Cell) -> std.Ordering {
     if a is .Decimal { .. } || b is .Decimal { .. } { std.Ord.cmp(as_decimal(a), as_decimal(b)) } else { std.Ord.cmp(a, b) }
 }
 
+/// Puts rows in the order of `by`, and then in that of the parts of :find, which are at `cols`. So equal questions always have equal answers.
+priv fn put_in_order(mut rows: Vec<Vec<Cell>>, by: Vec<(u64, bool)>, cols: Vec<u64>) {
+    rows.sort_by { x, y =>
+        let o: std.Ordering = .Equal
+        for k in by { let c = cols[k.0]; if o == .Equal { o = if k.1 { in_order(y[c], x[c]) } else { in_order(x[c], y[c]) } } }
+        for c in cols { if o == .Equal { o = x[c].cmp(y[c]) } }
+        o
+    }
+}
+
 priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
     let main: view Body = p.rules[0].bodies[0]
     let rows: Vec<Vec<Cell>> = [Vec.filled(main.vars.len(), Cell.Nil)]
@@ -2399,7 +2415,9 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     // each of several inputs, it would find them again and again.
     let free = counts && !p.inner && main.clauses.len() == 1 && main.clauses[0].plain && rows.len() <= 1
     let cols: Vec<u64> = [col_of(x) for x in p.elems if !(x is .Agg { .. })]
-    let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, key: [], last: 0, by: [main.head[c] for c in cols] }
+    // The place of a row with what `pull` gives depends on that, which isn't known yet.
+    let most = if grouped || p.elems.any({ x => x is .Pull { .. } }) { std.u64.MAX } else { p.offset.saturating_add(p.limit) }
+    let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols] }
     if !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { e.run(p, dbs, 0, 0, 0, rows, mut m)? }
     e.drain(p, dbs, mut m)?
 
@@ -2438,16 +2456,7 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     e.tables.clear()
     e.once.clear()
     e.groups.clear()
-    // Always in the same order, so that equal questions have equal answers.
-    out.sort()
-    let by: view Vec<(u64, bool)> = p.order
-    if !by.is_empty() {
-        out.sort_by { x, y =>
-            let o: std.Ordering = .Equal
-            for k in by.view_of() { if o == .Equal { o = if k.1 { in_order(y[k.0], x[k.0]) } else { in_order(x[k.0], y[k.0]) } } }
-            o
-        }
-    }
+    put_in_order(mut out, p.order, Vec.from_fn(p.elems.len(), { i => i }))
     out.drop_front(p.offset)
     out.truncate(p.limit)
     if (p.form == .Scalar || p.form == .Tuple) && out.len() > 1 { fail bad(0, "the :find is for one answer, and there are ${out.len()}") }

@@ -381,7 +381,8 @@ Searches for words are compared with a look at all facts, in all views.
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. A `count` with one pattern, such as
   `[:find ?g (count ?e) :where [?e :a ?g]]`, makes no rows at all: it reads a million facts in some 15 ms, and only those of one
-  value if that is given. The rest takes some 10 MB, for any number of facts.
+  value if that is given. With a `:limit` only the rows that it can leave are kept, if no row can come twice, there is
+  no `pull`, and nothing is added up. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
   longer: mostly some 10 ms, and when it merges large runs up to about 0.2 s. From some 13 million facts on, a large merge
   does a twentieth in each of these commits, which takes longer.
@@ -397,8 +398,7 @@ Searches for words are compared with a look at all facts, in all views.
   if they can't be searched. They load in 30 s instead of 12, in batches of 1,000. A commit of one title takes no longer. A flag that comes after the million takes
   22 s, in 10 MB of memory, and makes the file 2.4 times as long.
 - **A search is quick if one of its words is rare**: below 0.1 ms for a word that 23 of a million titles have, and 1 ms or less if a
-  common word is added. A word in 600,000 titles takes 1 s to count, since each text is read. `:order-by` keeps all rows until the end, so the best ten of
-  those take 1.5 s and 345 MB. `:max-rows` limits that.
+  common word is added. A word in 600,000 titles takes 1 s to count, since each text is read. The best ten of those take 1 s and 8 MB.
 - A search reads all texts that an entity has or had under the attribute, not only those with the words.
 - Should a later version know more letters than this one, `reindex` makes the words again.
 - The plan doesn't know how many facts there are, so a query can be slower than it must be.

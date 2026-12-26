@@ -225,7 +225,7 @@ priv fn counts_trial(mut t: std.Tape, mut n: Vec<u64>, mut seen: Fields) -> str 
 priv fn assert_counts(seed: u64) needs { std.test.Asserts } {
     let n: Vec<u64> = [0, 0]
     let seen = Fields { runs: 0, merging: 0, apart: 0, moments: 0 }
-    let proof = verify.check(name: "counts", seed: seed, trials: 120) { mut t =>
+    let proof = verify.check(name: "counts", seed: seed, trials: 60) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             let wrong = try { counts_trial(mut t, mut n, mut seen)? } catch { e => "$e" }
             if !wrong.is_empty() { std.test.fail_msg(wrong) }
@@ -234,11 +234,13 @@ priv fn assert_counts(seed: u64) needs { std.test.Asserts } {
     }
     proof.assert_ok()
     // Most kinds of files and both ways have to be common.
-    if n[0] < 15000 || n[1] < 15000 || seen.runs < 300 || seen.merging < 60 || seen.apart < 300 || seen.moments < 100 { std.test.fail_msg("too few of some: $n ${seen.runs} ${seen.merging} ${seen.apart} ${seen.moments}") }
+    if n[0] < 7500 || n[1] < 7500 || seen.runs < 150 || seen.merging < 30 || seen.apart < 150 || seen.moments < 50 { std.test.fail_msg("too few of some: $n ${seen.runs} ${seen.merging} ${seen.apart} ${seen.moments}") }
 }
 
-test "random counts: the same without rows, with rows and by a list of all facts, 1 of 2" { assert_counts(21) }
-test "random counts: the same without rows, with rows and by a list of all facts, 2 of 2" { assert_counts(22) }
+test "random counts: the same without rows, with rows and by a list of all facts, 1 of 4" { assert_counts(21) }
+test "random counts: the same without rows, with rows and by a list of all facts, 2 of 4" { assert_counts(22) }
+test "random counts: the same without rows, with rows and by a list of all facts, 3 of 4" { assert_counts(23) }
+test "random counts: the same without rows, with rows and by a list of all facts, 4 of 4" { assert_counts(24) }
 
 /// Used rows or an error, for `query` with a limit.
 priv fn cost_of(s: State, query: str, inputs: Vec<Cell>, max: u64) -> str needs { std.sys.Fs } {
@@ -333,5 +335,33 @@ test "words are not counted, and what a search finds is counted by itself" {
             assert "${db.now().q("[:find ?v (count ?e) :where [?e :note ?v]]", [])?}" == "[[\"red\" 4] [\"red green blue\" 3]]"
             assert "${db.now().q("[:find (count ?e) . :where [(fulltext $ :note \"green\") [[?e]]]]", [])?}" == "3"
         }
+    }
+}
+
+test "only the rows that a limit leaves are kept, and they are the ones of the whole answer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/l.clot", true, Limits {})?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "a", kind: .Int }, Attr { name: "b", kind: .Text }])?
+        let ops: Vec<Op> = []
+        for e in 1..2001u64 { ops.push(.Add { e, attr: "a", v: .Int { n: (e * 7919 % 97).to_i64() } }); ops.push(.Add { e, attr: "b", v: .Text { s: "${e * 31 % 11}" } }) }
+        let _ = db.transact(ops)?
+        let s = db.now()
+        let cut: u64 = 0
+        for q in ["?a ?b ?e|", "?e ?a|:order-by [?a]", "?e ?a|:order-by [?a :desc]", "?b ?a ?e|:order-by [?a :desc ?b]", "?b ?e|:order-by [?b ?e :desc]", "?b ?a|:with ?e :order-by [?b :desc]", "?a|:with ?e ?b", "?a (pull ?e [:b])|:order-by [?a]", "?b ?b ?a ?e|:order-by [2 :desc]"] {
+            let part = q.split("|")
+            let whole = "[:find ${part[0]} :where [?e :a ?a] [?e :b ?b] ${part[1]}"
+            let all = s.q("$whole]", [])?.items()
+            assert all.len() > 1900 || part[0].len() < 6
+            for c in [(0u64, 1u64), (0, 10), (3, 7), (0, 300), (250, 1), (1995, 10), (5000, 3), (0, 0)] {
+                let m = Meter {}
+                let got = answer("$whole :offset ${c.0} :limit ${c.1}]", [.Now { s }], [], mut m)?.items()
+                let from = std.num.min(c.0, all.len())
+                let want = all.slice(from, std.num.min(from + c.1, all.len()))
+                if got != want { std.test.fail_msg("$q ${c.0} ${c.1}: $got\n and not $want") }
+                if m.ways[3] > 0 { cut += 1 }
+            }
+        }
+        assert cut > 20
     }
 }

@@ -1430,7 +1430,7 @@ priv fn random_atom(mut t: std.Tape) -> Atom {
 }
 
 /// The answer as text, with `batch` rows at a time, and how it was found.
-priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64) -> (str, [u64; 3]) needs { std.sys.Fs } {
+priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64) -> (str, [u64; 4]) needs { std.sys.Fs } {
     let m = Meter { batch, fns: flip_and_twos() }
     let got = try { "${answer(query, srcs, inputs, mut m)?}" } catch { e => "$e" }
     (got, m.ways)
