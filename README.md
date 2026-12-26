@@ -182,7 +182,8 @@ marks at the start.
 Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of log) there first
 moves them to a **run**: sorted keys in the same file, by entity, by attribute and by transaction. A run takes in the ones
 before it that are no larger, so there are few, and what a run took in stays in the file unused. Reads go through a cache of
-2 MB. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
+2 MB. It has blocks as they are in the file, each checked when it came from there. What is true now is apart from what ended,
+so a value that changed a million times is as quick to read as another one.
 
 - **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. A run is written the same
   way, before the frame. If that fails, the commit isn't there, and the error is `Io`.
@@ -239,7 +240,7 @@ that tries every value for every variable.
   `stddev`, the rows are kept: some 200 MB for a million. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
   longer: mostly some 10 ms, and when it merges all runs 0.6 s with 2 million facts and 2.5 s with 10 million.
-- A lookup takes 15 to 40 microseconds. In memory, as in format 1, it was 1 to 8.
+- A lookup takes 5 to 25 microseconds with 2 million facts. In memory, as in format 1, it was 1 to 8.
 - With 2 million facts `verify` takes 3 s and `reindex` 11 s, in some 15 MB of memory. That `reindex` made a file of 394 MB
   one of 664 MB.
 - A file is two to four times as large as one of format 1 with the same facts. Unused runs are never cleared away.
