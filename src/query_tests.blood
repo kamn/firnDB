@@ -160,6 +160,8 @@ test "functions and predicates" {
             // A filter written first protects what can fail. Here it needs a variable that comes later.
             ("[:find ?e ?r :where [(ground [0 30]) [?z ...]] [?e :p/age ?a] [(!= ?z 0)] [(/ ?a ?z) ?r]]", "[[1 1] [2 1] [3 1]]"),
             ("[:find ?e ?r :where [(ground [0 30]) [?z ...]] [(> ?z ?low)] [(/ 60 ?z) ?r] [?e :p/age ?r2] [(ground 5) ?low]]", "[[1 2] [2 2] [3 2]]"),
+            // The first test needs ?r, but its division still has to wait for the second test, and that for ?w.
+            ("[:find ?z ?r :where [(ground [0 30]) [?z ...]] [(< 0 ?r)] [(!= ?z ?w)] [(/ 60 ?z) ?r] [(- 1 1) ?w]]", "[[30 2]]"),
             ("[:find ?r :where [(ground [0 30]) [?z ...]] [(/ 60 ?z) ?r]]", "error divides by zero"),
         ])
         each(s, all)
@@ -219,6 +221,9 @@ test "not and or" {
             ("(free ?e)", "[1 2 3 4]"),
             ("[?e :p/age ?a] (less ?a ?b) [3 :p/age ?b]", "[1 2]"),
             ("[?e :p/age ?a] (less 35 ?a)", "[3]"),
+            // Here the call looks cheaper than what binds ?b, until its own plan shows that it needs ?b.
+            ("[?e :p/age ?a] (less ?a ?b) [?x :p/age ?b]", "[1 2]"),
+            ("[?e :p/age] [?y :p/age] (up ?e ?y) (not (up ?y ?e))", "[2 3]"),
             ("(must ?a ?e) [3 :p/age ?a]", "[3]"),
             ("(must 41 ?e)", "[3]"),
             ("(up ?e 99)", "[]"),
@@ -245,6 +250,23 @@ test "not and or" {
         let up = "[[(n ?x) [(ground 0) ?x]] [(n ?x) (n ?y) [(+ ?y 1) ?x]]]"
         assert ask(s, "[:find ?x :in $ % :where (n ?x) :max-rows 5000]", [.Text { s: up }]).contains("more than 5000 rows")
         assert ask(s, "[:find ?x :in $ % :where (n 0 ?x) :max-rows 5000]", [.Text { s: "[[(n ?a ?x) [(+ ?a 1) ?b] (n ?b ?x)]]" }]).contains("more than 5000 rows")
+        assert ask(s, "[:find ?a :in $ % :where (named ?a) (named ?b) (named ?c) :max-rows 200]", [word("[[(named ?x) [?x :p/name]]]")]).contains("more than 200 rows")
+    }
+}
+
+test "a caller reads each answer once, so a chain takes rows in proportion to its length" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let ops: Vec<Op> = []
+        for i in 10..510u64 { ops.push(add(i, "p/boss", .Ref { e: i + 1 })) }
+        ops.push(add(510, "p/age", int(1)))
+        let _ = db.transact(ops)?
+        let s = db.now()
+        let left = "[[(up ?a ?b) [?a :p/boss ?b]] [(up ?a ?b) (up ?a ?c) [?c :p/boss ?b]]]"
+        let right = "[[(up ?a ?b) [?a :p/boss ?b]] [(up ?a ?b) [?a :p/boss ?c] (up ?c ?b)]]"
+        assert ask(s, "[:find (count ?b) . :in $ % :where (up 10 ?b) :max-rows 5000]", [word(left)]) == "500"
+        assert ask(s, "[:find (count ?a) . :in $ % :where (up ?a 510) :max-rows 5000]", [word(right)]) == "500"
     }
 }
 
@@ -482,7 +504,8 @@ priv fn random_atom(mut t: std.Tape) -> Atom {
             // The first clause ties the `not` to the outside, and gives the local ones a value.
             let of: Vec<Atom> = [pat(pick_of(mut t, ["?x", "?y"]), "e", "?l")]
             if t.bool() { of.push(random_pat(mut t, ["?l", "?x"], ["?k", "?i"])) }
-            if t.pick(3) == 0 { of.push(.Not { of: [pat("?l", "n", pick_of(mut t, ["?j", "?i", "1"]))] }) }
+            if t.pick(3) == 0 { of = [call(pick_of(mut t, ["r", "s"]), pick_of(mut t, ["?x", "?y"]), pick_of(mut t, ["?x", "?y", "?l"]))] }
+            else if t.pick(3) == 0 { of.push(.Not { of: [pat("?l", "n", pick_of(mut t, ["?j", "?i", "1"]))] }) }
             .Not { of }
         },
         6 => {
