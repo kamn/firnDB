@@ -297,13 +297,18 @@ pub fn State.check_all(s: State) -> Vec<Broken> {
     out
 }
 
-/// Checks what `datoms` can have broken: the entities they touch, and those that point to them.
+/// Checks what `datoms` can have broken: the entities they touch, and those that point to one that lost
+/// all its facts or an attribute that a `Target` names. No other change of an entity can break those.
 priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> {
     let todo: Set<u64> = Set.new()
     for d in datoms {
         let _ = todo.insert(d.e)
+        if d.add { continue }
+        let (kept, empty): (bool, bool) = if s.rows.get_view(d.e) is .Some(row) { (row.any({ f => f.a == d.a }), false) } else { (false, true) }
+        if kept { continue }
+        let lost: Rule = .Target { attr: s.attrs[d.a].name.clone() }
         for a in 0..s.attrs.len() {
-            if s.attrs[a].kind == .Ref {
+            if s.attrs[a].kind == .Ref && (empty || s.attrs[a].rules.contains(lost)) {
                 for from in s.index.get_cloned(key(a, .Ref { e: d.e })) ?? [] { let _ = todo.insert(from) }
             }
         }
