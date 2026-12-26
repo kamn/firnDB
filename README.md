@@ -225,7 +225,7 @@ their repair from other replicas: clot **finds** damage, and mends only what it 
 
 ## Tests
 
-`blood test` takes some seconds. It cuts the power before and after each write and flush (also while recovering),
+`blood test` takes about half a minute. It cuts the power before and after each write and flush (also while recovering),
 fails each write, flush and read, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
