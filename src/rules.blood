@@ -1,0 +1,208 @@
+/// The rules over several entities, `Total` and `Count`, and what is said of a value that breaks a rule.
+///
+/// A commit never adds up a whole total. Before it, each total was right: `declare` read them all, and each commit
+/// since kept them right. So after it, one is right if it moved by as much as what it adds up did. For that, an
+/// entity without the total must have a total of nothing, or old values would come in later that nobody counted.
+/// This is why `by` must have a `Target` for the total: nobody can point to an entity that has none.
+namespace clot
+
+/// What `v` adds to a total, times 10^18 for a decimal. It has no largest number, so the order in which values
+/// are added can't matter, and only the result has to fit a value.
+priv fn exact(v: Value) -> std.bigint.BigInt {
+    match v {
+        .Int { n } => big(n),
+        .Decimal { d } => {
+            let unit: i64 = 1
+            for _i in d.scale()..MAX_SCALE { unit *= 10 }
+            big(d.digits).mul(big(unit))
+        },
+        _ => big(0),
+    }
+}
+
+/// `Total` by the places of its attributes: `at` of an entity is what `of` adds up to for all who point to it with `by`.
+@derive(Copy)
+priv struct TotalAt { at: u64, of: u64, by: u64 }
+
+/// `Count` in the same way.
+@derive(Copy)
+priv struct CountAt { at: u64, by: u64, min: u64, max: Option<u64> }
+
+priv fn sums(s: State) -> Vec<TotalAt> {
+    let out: Vec<TotalAt> = []
+    for at in 0..s.attrs.len() { for r in s.attrs[at].rules {
+        if r is .Total { of, by } && s.attr_id(of) is .Some(o) && s.attr_id(by) is .Some(b) { out.push(TotalAt { at, of: o, by: b }) }
+    } }
+    out
+}
+
+priv fn tallies(s: State) -> Vec<CountAt> {
+    let out: Vec<CountAt> = []
+    for at in 0..s.attrs.len() { for r in s.attrs[at].rules {
+        if r is .Count { by, min, max } && s.attr_id(by) is .Some(b) { out.push(CountAt { at, by: b, min, max }) }
+    } }
+    out
+}
+
+/// The first fact of attribute `a` of `e`.
+priv fn one_of(s: State, e: u64, a: u64) -> Option<Fact> needs { std.sys.Fs } fails { Error } {
+    let c = scan(s, true, of_entity(e, .Some(a), .None))
+    if next_hit(mut c)? is .Some(h) { .Some(h.f.clone()) } else { .None }
+}
+
+/// Why `v`, a total of `e`, isn't what all who point to `e` add up to. It reads each of them.
+priv fn check_total(s: State, e: u64, v: Value, of: str, by: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let (.Some(o), .Some(b)) = (s.attr_id(of), s.attr_id(by)) else { return .None }
+    let sum = big(0)
+    // ponytail: a lookup for each. Values read in one walk would be faster for `declare` on a large file.
+    let c = scan(s, false, of_attr(b, .Some(.Ref { e })))
+    while next_hit(mut c)? is .Some(h) { if one_of(s, h.e, o)? is .Some(f) { sum = sum.add(exact(f.v)) } }
+    wrong_total(v, sum, of, by)
+}
+
+priv fn wrong_total(v: Value, sum: std.bigint.BigInt, of: str, by: str) -> Option<str> {
+    if exact(v) == sum { return .None }
+    let is = try { narrow(sum.add(big(0)), if v is .Decimal { .. } { MAX_SCALE } else { 0 })?.text() } catch { _ => "a number that no value can hold" }
+    .Some("${in_words(v)} breaks Total: $of of all that point here with $by adds up to $is")
+}
+
+/// Why too few or too many point to `e`. It reads `min` of them, or one more than `max`.
+priv fn check_count(s: State, e: u64, by: str, min: u64, max: Option<u64>) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(b) = s.attr_id(by) else { return .None }
+    let n: u64 = 0
+    let c = scan(s, false, of_attr(b, .Some(.Ref { e })))
+    while max is .Some(_) || n < min {
+        if next_hit(mut c)? is .None { break }
+        n += 1
+        if max is .Some(m) && n > m { return .Some("breaks Count: no more than $m may point here with $by, and there are more") }
+    }
+    if n < min { .Some("breaks Count: at least $min must point here with $by, and $n ${if n == 1 { "does" } else { "do" }}") } else { .None }
+}
+
+/// The totals that one transaction moves, and by how much: for each place in `sums`, and each entity that has or had
+/// one of those who changed point to it. `gone` has the values that ended.
+priv struct Moves { sums: Vec<TotalAt>, gone: Map<(u64, u64), Value>, by: Map<(u64, u64), std.bigint.BigInt> }
+
+priv fn moves_of(s: State, datoms: Vec<Datom>) -> Moves {
+    let m = Moves { sums: sums(s), gone: Map.new(), by: Map.new() }
+    if m.sums.is_empty() { return m }
+    for d in datoms {
+        if !d.add { m.gone.insert((d.e, d.a), d.v.clone()) }
+        for i in 0..m.sums.len() { if m.sums[i].at == d.a { move_by(mut m, i, d.e, big(0)) } }
+    }
+    m
+}
+
+priv fn move_by(mut m: Moves, i: u64, to: u64, n: std.bigint.BigInt) {
+    let sum = if m.by.get_cloned((i, to)) is .Some(x) { x.add(n) } else { n.add(big(0)) }
+    m.by.insert((i, to), sum)
+}
+
+/// The value of attribute `a` of `e` before this transaction, and now. It has one at most.
+priv fn both_of(s: State, m: Moves, e: u64, a: u64, facts: Vec<Fact>) -> (Option<Value>, Option<Value>) {
+    let now: Option<Value> = .None
+    let was = m.gone.get_cloned((e, a))
+    for f in facts { if f.a == a {
+        now = .Some(f.v.clone())
+        if f.t < s.t { was = .Some(f.v.clone()) }
+    } }
+    (was, now)
+}
+
+/// Adds what the change of `e`, which has `facts` now, moves.
+priv fn add_moves(s: State, mut m: Moves, e: u64, facts: Vec<Fact>) {
+    for i in 0..m.sums.len() {
+        let (from, to) = both_of(s, m, e, m.sums[i].by, facts)
+        let (was, now) = both_of(s, m, e, m.sums[i].of, facts)
+        if from == to && was == now { continue }
+        if from is .Some(.Ref { e: x }) && was is .Some(v) { move_by(mut m, i, x, exact(v).neg()) }
+        if to is .Some(.Ref { e: x }) && now is .Some(v) { move_by(mut m, i, x, exact(v)) }
+    }
+}
+
+/// Every total that isn't what it was and what it moved by.
+priv fn check_moves(s: State, m: Moves, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
+    let keys: Vec<(u64, u64)> = m.by.keys()
+    keys.sort()
+    for (i, e) in keys {
+        let r = m.sums[i]
+        // Without a total, nobody points to it: the `Target` of `by` says so.
+        let .Some(f) = one_of(s, e, r.at)? else { continue }
+        let sum = m.by.get_cloned((i, e)) ?? big(0)
+        if both_of(s, m, e, r.at, [f.clone()]).0 is .Some(v) { sum = sum.add(exact(v)) }
+        if wrong_total(f.v, sum, s.attrs[r.of].name, s.attrs[r.by].name) is .Some(why) { out.push(Broken { e, attr: s.attrs[r.at].name.clone(), why }) }
+    }
+}
+
+/// Checks the counts of those to whom someone points since `datoms`, or no longer points. Those in `done` were checked.
+priv fn check_tallies(s: State, datoms: Vec<Datom>, done: Set<u64>, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
+    let rules = tallies(s)
+    let seen: Set<(u64, u64)> = Set.new()
+    for d in datoms { for i in 0..rules.len() {
+        let r = rules[i]
+        let .Ref { e } = d.v else { continue }
+        if d.a != r.by || done.contains(e) || !seen.insert((i, e)) || one_of(s, e, r.at)? is .None { continue }
+        if check_count(s, e, s.attrs[r.by].name, r.min, r.max)? is .Some(why) { out.push(Broken { e, attr: s.attrs[r.at].name.clone(), why }) }
+    } }
+}
+
+/// What is wrong with a `Total` or a `Count` of `a` in the schema `attrs`.
+priv fn check_over(attrs: [Attr], a: Attr, r: Rule, mut say: Vec<str>) {
+    let (of, by): (Option<str>, str) = match r {
+        .Total { of, by } => (.Some(of.clone()), by.clone()),
+        .Count { by, .. } => (.None, by.clone()),
+        _ => return,
+    }
+    if r is .Count { min, max: .Some(m), .. } && min > m { say.push("no number fits the count") }
+    let named: Option<Attr> = .None
+    for b in attrs { if b.name == by { named = .Some(b.clone()) } }
+    let .Some(p) = named else { say.push("${rule_name(r)} names $by, which is not declared"); return }
+    if p.kind != .Ref { say.push("${rule_name(r)} goes by $by, which has to be Ref and is ${kind_name(p.kind)}") }
+    let .Some(name) = of else { return }
+    if a.kind != .Int && a.kind != .Decimal { say.push("Total is not a rule for ${kind_name(a.kind)}") }
+    if a.many { say.push("Total is for one value, and ${a.name} can have many") }
+    if p.many { say.push("Total goes by $by, which can have many values and may have one") }
+    if !p.rules.contains(.Target { attr: a.name.clone() }) { say.push("Total goes by $by, which needs the rule Target ${a.name}: else some could point to an entity that has no total") }
+    named = .None
+    for b in attrs { if b.name == name { named = .Some(b.clone()) } }
+    let .Some(o) = named else { say.push("Total names $name, which is not declared"); return }
+    if o.kind != a.kind { say.push("Total adds up $name, which has to be ${kind_name(a.kind)} and is ${kind_name(o.kind)}") }
+    if o.many { say.push("Total adds up $name, which can have many values and may have one") }
+}
+
+// ---- Words ----
+
+/// "Range" for `Rule.Range { min: 0, max: 5 }`.
+priv fn rule_name(r: Rule) -> str { let s = "$r"; let end = s.find(" ") ?? s.len(); s[5..end].clone() }
+
+priv fn kind_name(k: Kind) -> str { let s = "$k"; s[5..s.len()].clone() }
+
+/// A value as a person would write it.
+priv fn in_words(v: Value) -> str {
+    match v {
+        .Int { n } => "$n",
+        .Text { s } => "\"$s\"",
+        .Bool { b } => "$b",
+        .Ref { e } => "entity $e",
+        .Decimal { d } => d.text(),
+        .Instant { ms } => instant_text(ms),
+    }
+}
+
+/// What to say of a value `v` that breaks `r`.
+priv fn breaks(v: Value, r: Rule) -> str {
+    let why = match r {
+        .Range { min, max } => "it must be from $min to $max",
+        .Between { min: .Some(x), max: .Some(y) } => "it must be from ${in_words(x)} to ${in_words(y)}",
+        .Between { min: .Some(x), .. } => "it must be ${in_words(x)} or more",
+        .Between { max: .Some(y), .. } => "it must be ${in_words(y)} or less",
+        .Length { min, max } => "it must have $min to $max bytes${if v is .Text { s } { ", and has ${s.len()}" } else { "" }}",
+        .OneOf { texts } => "it must be one of ${std.text.join(texts.map { s => "\"$s\"" }, ", ")}",
+        .Needs { attr } => "the entity must have $attr too",
+        .Target { attr } => "that must have $attr",
+        .AtMost { attr } => "it must be no more than $attr of the entity",
+        // The other rules have words of their own.
+        _ => "it doesn't fit",
+    }
+    "${in_words(v)} breaks ${rule_name(r)}: $why"
+}

@@ -65,34 +65,34 @@ test "each rule refuses what breaks it, whichever side of it changes" {
         assert db.now().all(2, "task/tag")?.len() == 2
 
         let cases: Vec<(Vec<Op>, str)> = [
-            ([add(2, "task/percent", int(101))], "breaks Rule.Range"),
-            ([add(2, "task/percent", text("5"))], "is not Kind.Int"),
-            ([add(2, "task/state", text("opne"))], "breaks Rule.OneOf"),
+            ([add(2, "task/percent", int(101))], "breaks Range"),
+            ([add(2, "task/percent", text("5"))], "is not Int"),
+            ([add(2, "task/state", text("opne"))], "breaks OneOf"),
             ([add(2, "tsak/state", text("open"))], "is not in the schema"),
-            ([add(3, "user/email", text("bo@x"))], "breaks Rule.Needs"),
+            ([add(3, "user/email", text("bo@x"))], "breaks Needs"),
             ([add(3, "user/email", text("ana@x")), add(3, "user/name", text("Ana 2"))], "is taken"),
             ([add(3, "task/owner", .Ref { e: 77 })], "has no facts"),
-            ([add(3, "task/owner", .Ref { e: 2 })], "breaks Rule.Target"),
+            ([add(3, "task/owner", .Ref { e: 2 })], "breaks Target"),
             // The entity that breaks is not the one that changes.
-            ([del(1, "user/email", text("ana@x"))], "breaks Rule.Target"),
+            ([del(1, "user/email", text("ana@x"))], "breaks Target"),
             ([del(1, "user/email", text("ana@x")), del(1, "user/name", text("ana"))], "has no facts"),
-            ([del(2, "task/owner", .Ref { e: 1 })], "breaks Rule.Needs"),
+            ([del(2, "task/owner", .Ref { e: 1 })], "breaks Needs"),
             // The attribute that has the rule is not the one that changes.
-            ([add(2, "task/end", int(4))], "breaks Rule.AtMost"),
+            ([add(2, "task/end", int(4))], "breaks AtMost"),
             // Ops that contradict each other.
             ([add(2, "task/end", int(6)), add(2, "task/end", int(7))], "gets two values"),
             ([add(2, "task/tag", text("c")), del(2, "task/tag", text("c"))], "both added and removed"),
             ([del(2, "task/tag", text("zz"))], "is not there to remove"),
             ([add(0, "flag", .Bool { b: true })], "0 is not an entity"),
-            ([add(3, "task/cost", dec("-0.01"))], "breaks Rule.Between"),
-            ([add(3, "task/cost", int(5))], "is not Kind.Decimal"),
+            ([add(3, "task/cost", dec("-0.01"))], "breaks Between"),
+            ([add(3, "task/cost", int(5))], "is not Decimal"),
             ([add(3, "task/cost", dec("1.50")), add(4, "task/cost", dec("1.5"))], "is taken"),
-            ([add(3, "task/cost", dec("10")), add(3, "task/most", dec("9.99"))], "breaks Rule.AtMost"),
+            ([add(3, "task/cost", dec("10")), add(3, "task/most", dec("9.99"))], "breaks AtMost"),
             ([add(3, "task/most", dec("1.5")), del(3, "task/most", dec("1.50"))], "both added and removed"),
-            ([add(3, "task/to", at(101))], "breaks Rule.Between"),
-            ([add(3, "task/from", at(5)), add(3, "task/to", at(4))], "breaks Rule.AtMost"),
-            ([add(3, "task/from", at(5))], "breaks Rule.Needs"),
-            ([add(3, "task/to", int(5))], "is not Kind.Instant"),
+            ([add(3, "task/to", at(101))], "breaks Between"),
+            ([add(3, "task/from", at(5)), add(3, "task/to", at(4))], "breaks AtMost"),
+            ([add(3, "task/from", at(5))], "breaks Needs"),
+            ([add(3, "task/to", int(5))], "is not Instant"),
         ]
         for c in cases {
             let said = refusal(mut db, c.0)?
@@ -117,19 +117,19 @@ test "whoever points to an entity is checked when it loses what they need" {
         // 2 needs a mail of 1, 3 needs only that 1 is there. 4 needs a mail of its own, and 6 only itself.
         assert refusal(mut db, [add(1, "name", text("a")), add(1, "mail", text("x")), add(1, "mail", text("y")), add(1, "old", text("o")), add(2, "boss", .Ref { e: 1 }), add(3, "friend", .Ref { e: 1 }),
             add(4, "mail", text("z")), add(4, "boss", .Ref { e: 4 }), add(5, "name", text("e")), add(6, "friend", .Ref { e: 5 }), add(6, "friend", .Ref { e: 6 })])? == ""
-        let mail = "attr: boss, why: Value.Ref { e: 1 } breaks Rule.Target"
+        let mail = "attr: boss, why: entity 1 breaks Target"
         let gone = "points to 5, which has no facts"
         let cases: Vec<(Vec<Op>, str)> = [
             // All the values of the attribute, alone, at once, and beside other changes.
             ([del(1, "mail", text("x")), del(1, "mail", text("y"))], mail.clone()),
             ([del(1, "mail", text("x")), add(1, "name", text("b")), add(1, "old", text("p")), del(1, "mail", text("y"))], mail.clone()),
-            ([del(4, "mail", text("z"))], "e: 4, attr: boss, why: Value.Ref { e: 4 } breaks Rule.Target"),
+            ([del(4, "mail", text("z"))], "e: 4, attr: boss, why: entity 4 breaks Target"),
             // All the facts, where no rule names the attribute.
             ([del(5, "name", text("e"))], gone.clone()),
             ([del(5, "name", text("e")), add(6, "friend", .Ref { e: 1 })], gone.clone()),
             ([del(1, "mail", text("x")), del(1, "mail", text("y")), del(1, "name", text("a")), del(1, "old", text("o"))], "e: 3, attr: friend, why: points to 1, which has no facts"),
             // A new one that points to it is one that changed.
-            ([add(7, "boss", .Ref { e: 5 })], "e: 7, attr: boss, why: Value.Ref { e: 5 } breaks Rule.Target"),
+            ([add(7, "boss", .Ref { e: 5 })], "e: 7, attr: boss, why: entity 5 breaks Target"),
             // None of these loses it.
             ([del(1, "mail", text("x"))], ""),
             ([del(1, "mail", text("y")), add(1, "mail", text("x"))], ""),
@@ -156,11 +156,11 @@ test "rules can change later, but not against the facts of today" {
         let _ = db.declare(percent(100))?
         let _ = db.transact([add(1, "p", int(80))])?
         let said = try { let _ = db.declare(percent(50))?; "" } catch { e => "$e" }
-        assert said.contains("breaks Rule.Range")
+        assert said.contains("breaks Range")
         assert db.now().attrs.to_vec() == percent(100)
         let _ = db.transact([add(1, "p", int(40))])?
         let _ = db.declare(percent(50))?
-        assert refusal(mut db, [add(1, "p", int(80))])?.contains("breaks Rule.Range")
+        assert refusal(mut db, [add(1, "p", int(80))])?.contains("breaks Range")
         // The past keeps its facts and its rules.
         let old = db.as_of(2)
         assert old.get(1, "p")? == .Some(int(80))

@@ -1,0 +1,238 @@
+/// `Total` and `Count`: tables of ways to break them. Random changes are in model_tests.blood.
+namespace clot
+
+priv fn entity(e: u64) -> Value { .Ref { e } }
+
+priv fn declared(mut db: Db, attrs: Vec<Attr>) -> str needs { std.sys.Clock, std.sys.Fs } { try { let _ = db.declare(attrs)?; "" } catch { e => reasons(e) } }
+
+/// The ledger of README.md.
+priv fn ledger() -> Vec<Attr> {
+    [
+        Attr { name: "account/balance", kind: .Decimal, rules: [.Total { of: "entry/amount", by: "entry/account" }] },
+        Attr { name: "account/floor", kind: .Decimal, rules: [.AtMost { attr: "account/balance" }, .Needs { attr: "account/balance" }] },
+        Attr { name: "transfer/sum", kind: .Decimal, rules: [.Total { of: "entry/amount", by: "entry/transfer" }, .Between { min: .Some(dec("0")), max: .Some(dec("0")) }] },
+        Attr { name: "entry/amount", kind: .Decimal, rules: [.Needs { attr: "entry/account" }, .Needs { attr: "entry/transfer" }] },
+        Attr { name: "entry/account", kind: .Ref, rules: [.Target { attr: "account/balance" }] },
+        Attr { name: "entry/transfer", kind: .Ref, rules: [.Target { attr: "transfer/sum" }] },
+    ]
+}
+
+priv fn entry(e: u64, transfer: u64, account: u64, amount: str) -> Vec<Op> {
+    [add(e, "entry/transfer", entity(transfer)), add(e, "entry/account", entity(account)), add(e, "entry/amount", dec(amount))]
+}
+
+priv fn all_of(lists: Vec<Vec<Op>>) -> Vec<Op> { let out: Vec<Op> = []; for l in lists { for o in l { out.push(o.clone()) } }; out }
+
+/// Tries each of `cases`, which says what the whole refusal is, or nothing if there is none.
+priv fn each_said(mut db: Db, cases: Vec<(Vec<Op>, str)>) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error } {
+    for i in 0..cases.len() {
+        let before = dump(db.now())?
+        let said = try { let _ = db.transact(cases[i].0)?; "" } catch { Error.Rejected { broken } => { let lines: Vec<str> = broken.map { b => "${b.e} ${b.attr} ${b.why}" }; lines.sort(); std.text.join(lines, "; ") }, e => "$e" }
+        if said != cases[i].1 { std.test.fail_msg("case $i: wanted: ${cases[i].1}\n got: $said") }
+        if !said.is_empty() && dump(db.now())? != before { std.test.fail_msg("case $i left something behind") }
+        if !db.now().check_all()?.is_empty() { std.test.fail_msg("case $i broke a rule: ${db.now().check_all()?}") }
+    }
+}
+
+test "in a ledger, what a transfer takes it gives, and no account with a floor falls below it" {
+    for l in [Limits {}, tiny()] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/a.clot", true, l)?
+        defer Db.close(move db)
+        let _ = db.declare(ledger())?
+        // 1 is the world outside, 2 and 3 are accounts, 4 to 6 are transfers, and entries come after them.
+        each_said(mut db, [
+            ([add(1, "account/balance", dec("0")), add(2, "account/balance", dec("0")), add(2, "account/floor", dec("0")), add(3, "account/balance", dec("0")), add(3, "account/floor", dec("0"))], ""),
+            (all_of([[add(4, "transfer/sum", dec("0")), add(1, "account/balance", dec("-100")), add(2, "account/balance", dec("100"))], entry(10, 4, 1, "-100"), entry(11, 4, 2, "100")]), ""),
+            // It gives less than it takes.
+            (all_of([[add(5, "transfer/sum", dec("0")), add(2, "account/balance", dec("70")), add(3, "account/balance", dec("29.5"))], entry(12, 5, 2, "-30"), entry(13, 5, 3, "29.5")]),
+                "5 transfer/sum 0 breaks Total: entry/amount of all that point here with entry/transfer adds up to -0.5"),
+            // The balance is not what the entries say.
+            (all_of([[add(5, "transfer/sum", dec("0")), add(2, "account/balance", dec("70")), add(3, "account/balance", dec("31"))], entry(12, 5, 2, "-30"), entry(13, 5, 3, "30")]),
+                "3 account/balance 31 breaks Total: entry/amount of all that point here with entry/account adds up to 30"),
+            (all_of([[add(5, "transfer/sum", dec("0")), add(2, "account/balance", dec("70")), add(3, "account/balance", dec("30"))], entry(12, 5, 2, "-30"), entry(13, 5, 3, "30")]), ""),
+            // More than there is.
+            (all_of([[add(6, "transfer/sum", dec("0")), add(2, "account/balance", dec("100.01")), add(3, "account/balance", dec("-0.01"))], entry(14, 6, 3, "-30.01"), entry(15, 6, 2, "30.01")]),
+                "3 account/floor 0 breaks AtMost: it must be no more than account/balance of the entity"),
+            // An honest sum of a transfer that doesn't balance.
+            (all_of([[add(6, "transfer/sum", dec("1")), add(2, "account/balance", dec("71"))], entry(14, 6, 2, "1")]), "6 transfer/sum 1 breaks Between: it must be from 0 to 0"),
+            // An entry can't be left alone, taken away, or moved to another account by itself.
+            ([add(14, "entry/amount", dec("5"))], "14 entry/amount 5 breaks Needs: the entity must have entry/account too; 14 entry/amount 5 breaks Needs: the entity must have entry/transfer too"),
+            ([add(13, "entry/account", entity(2))],
+                "2 account/balance 70 breaks Total: entry/amount of all that point here with entry/account adds up to 100; 3 account/balance 30 breaks Total: entry/amount of all that point here with entry/account adds up to 0"),
+            ([del(3, "account/balance", dec("30")), del(3, "account/floor", dec("0"))], "13 entry/account entity 3 breaks Target: that must have account/balance; 13 entry/account points to 3, which has no facts"),
+        ])?
+    } }
+}
+
+priv fn game() -> Vec<Attr> {
+    [
+        Attr { name: "points", kind: .Int, rules: [.Total { of: "score", by: "team" }] },
+        Attr { name: "score", kind: .Int },
+        Attr { name: "team", kind: .Ref, rules: [.Target { attr: "points" }] },
+        Attr { name: "project", kind: .Text, rules: [.Count { by: "owns", min: 1, max: .Some(2) }] },
+        Attr { name: "owns", kind: .Ref, many: true },
+    ]
+}
+
+priv fn off(e: u64, is: i64, right: str) -> str { "$e points $is breaks Total: score of all that point here with team adds up to $right" }
+
+test "a total is held whichever way it could change" {
+    let (max, min) = (std.i64.MAX, std.i64.MIN)
+    for l in [Limits {}, tiny()] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/a.clot", true, l)?
+        defer Db.close(move db)
+        let _ = db.declare(game())?
+        each_said(mut db, [
+            // A total of nothing is 0.
+            ([add(1, "points", int(1))], off(1, 1, "0")),
+            ([add(1, "points", int(0)), add(2, "points", int(0))], ""),
+            ([add(5, "score", int(7)), add(5, "team", entity(1))], off(1, 0, "7")),
+            ([add(5, "score", int(7)), add(5, "team", entity(1)), add(1, "points", int(7))], ""),
+            // A score without a team counts nowhere, and a team without a score adds nothing.
+            ([add(6, "score", int(3))], ""),
+            ([add(7, "team", entity(1))], ""),
+            // Either of them comes later.
+            ([add(6, "team", entity(1))], off(1, 7, "10")),
+            ([add(7, "score", int(3))], off(1, 7, "10")),
+            // Replaced, taken away, and everything about it taken away.
+            ([add(5, "score", int(8))], off(1, 7, "8")),
+            ([del(5, "score", int(7))], off(1, 7, "0")),
+            ([del(5, "team", entity(1))], off(1, 7, "0")),
+            ([del(5, "score", int(7)), del(5, "team", entity(1))], off(1, 7, "0")),
+            // Pointing elsewhere: the old one, then the new one is right, then both.
+            ([add(5, "team", entity(2)), add(2, "points", int(7))], off(1, 7, "0")),
+            ([add(5, "team", entity(2)), add(1, "points", int(0))], off(2, 0, "7")),
+            ([add(5, "team", entity(2)), add(5, "score", int(8)), add(1, "points", int(0)), add(2, "points", int(8))], ""),
+            // Only the total changes, or goes away.
+            ([add(2, "points", int(9))], off(2, 9, "8")),
+            ([del(2, "points", int(8)), add(2, "score", int(1))], "5 team entity 2 breaks Target: that must have points"),
+            ([del(2, "points", int(8)), del(5, "team", entity(2))], ""),
+            ([add(3, "points", int(8)), add(5, "team", entity(3))], ""),
+            ([add(4, "team", entity(5))], "4 team entity 5 breaks Target: that must have points"),
+            // To itself.
+            ([add(8, "points", int(5)), add(8, "team", entity(8)), add(8, "score", int(5))], ""),
+            ([del(8, "points", int(5)), del(8, "team", entity(8)), del(8, "score", int(5))], ""),
+            // -2^63 twice is 0 for who counts in 64 bits.
+            ([add(9, "points", int(0)), add(10, "score", int(min)), add(10, "team", entity(9)), add(11, "score", int(min)), add(11, "team", entity(9))], off(9, 0, "a number that no value can hold")),
+            ([add(9, "points", int(-2)), add(10, "score", int(max)), add(10, "team", entity(9)), add(11, "score", int(max)), add(11, "team", entity(9))], off(9, -2, "a number that no value can hold")),
+            // But a total may pass such a number on the way.
+            ([add(9, "points", int(max - 1)), add(10, "score", int(max)), add(10, "team", entity(9)), add(11, "score", int(max)), add(11, "team", entity(9)), add(12, "score", int(min)), add(12, "team", entity(9)), add(13, "score", int(0)), add(13, "team", entity(9))], ""),
+            ([add(12, "score", int(-max)), add(13, "score", int(-1))], ""),
+        ])?
+        assert db.now().get(9, "points")? == .Some(int(max - 1))
+    } }
+}
+
+test "the debits of a transfer equal its credits, as two totals of one value" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/a.clot", true, tiny())?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "amount", kind: .Int, rules: [.Total { of: "debit", by: "in" }, .Total { of: "credit", by: "in" }] },
+            Attr { name: "debit", kind: .Int }, Attr { name: "credit", kind: .Int }, Attr { name: "in", kind: .Ref, rules: [.Target { attr: "amount" }] }])?
+        let less = "1 amount 5 breaks Total: credit of all that point here with in adds up to 4"
+        each_said(mut db, [
+            ([add(1, "amount", int(5)), add(2, "in", entity(1)), add(2, "debit", int(5)), add(3, "in", entity(1)), add(3, "credit", int(4))], less.clone()),
+            ([add(1, "amount", int(5)), add(2, "in", entity(1)), add(2, "debit", int(5)), add(3, "in", entity(1)), add(3, "credit", int(4)), add(4, "in", entity(1)), add(4, "credit", int(1))], ""),
+            ([del(4, "credit", int(1))], less.clone()),
+            ([add(3, "credit", int(1)), add(4, "credit", int(4))], ""),
+        ])?
+    }
+}
+
+test "no fewer and no more than a count allows point to an entity" {
+    let none = "1 project breaks Count: at least 1 must point here with owns, and 0 do"
+    let many = "1 project breaks Count: no more than 2 may point here with owns, and there are more"
+    for l in [Limits {}, tiny()] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/a.clot", true, l)?
+        defer Db.close(move db)
+        let _ = db.declare(game())?
+        each_said(mut db, [
+            ([add(1, "project", text("a"))], none.clone()),
+            ([add(1, "project", text("a")), add(5, "owns", entity(1)), add(5, "score", int(1))], ""),
+            ([del(5, "owns", entity(1))], none.clone()),
+            ([del(5, "owns", entity(1)), del(5, "score", int(1))], none.clone()),
+            ([del(5, "owns", entity(1)), add(6, "owns", entity(1))], ""),
+            ([add(5, "owns", entity(1)), add(7, "owns", entity(1))], many.clone()),
+            ([add(5, "owns", entity(1)), add(5, "owns", entity(5))], ""),
+            ([add(7, "owns", entity(1))], many.clone()),
+            // Those that are no projects may have any number.
+            ([add(7, "owns", entity(5)), add(6, "owns", entity(5))], ""),
+            ([add(5, "project", text("b"))], "5 project breaks Count: no more than 2 may point here with owns, and there are more"),
+            ([del(1, "project", text("a")), add(1, "score", int(1)), del(5, "owns", entity(1)), del(6, "owns", entity(1))], ""),
+        ])?
+        // More than one is asked for, and a largest number that has no next one.
+        assert declared(mut db, [Attr { name: "score", kind: .Int, rules: [.Count { by: "owns", min: 2, max: .Some(std.u64.MAX) }] }]).contains("e: 1, attr: score, why: breaks Count: at least 2 must point here with owns, and 0 do")
+        each_said(mut db, [([add(6, "owns", entity(1))], ""), ([del(5, "score", int(1))], "")])?
+        assert declared(mut db, [Attr { name: "score", kind: .Int, rules: [.Count { by: "owns", min: 2, max: .Some(std.u64.MAX) }] }]).contains("e: 1, attr: score, why: breaks Count: at least 2 must point here with owns, and 1 does")
+        each_said(mut db, [([add(7, "owns", entity(1))], "")])?
+        assert declared(mut db, [Attr { name: "score", kind: .Int, rules: [.Count { by: "owns", min: 2, max: .Some(std.u64.MAX) }] }]) == ""
+    } }
+}
+
+test "a rule over several entities is not declared on data that breaks it, or where it could not hold" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/a.clot", true, tiny())?
+        defer Db.close(move db)
+        let free = game()
+        for i in 0..free.len() { free[i].rules = [] }
+        let _ = db.declare(free)?
+        let _ = db.transact([add(1, "points", int(5)), add(5, "team", entity(1)), add(5, "score", int(6)), add(6, "team", entity(5)), add(2, "project", text("p"))])?
+        let said = declared(mut db, game())
+        for want in ["e: 1, attr: points, why: 5 breaks Total: score of all that point here with team adds up to 6", "e: 6, attr: team, why: entity 5 breaks Target: that must have points", "e: 2, attr: project, why: breaks Count: at least 1"] {
+            if !said.contains(want) { std.test.fail_msg("no $want in $said") }
+        }
+        assert db.now().attrs.to_vec() == free
+        let t = db.transact([add(1, "points", int(6)), add(5, "points", int(0)), add(5, "owns", entity(2))])?
+        assert declared(mut db, game()) == ""
+        assert declared(mut db, []) == ""
+        // The past had no such rules, and fits those that it had.
+        for i in 0..db.t() + 1 { assert db.as_of(i).check_all()?.is_empty() }
+        assert db.as_of(t).attrs.to_vec() == free && db.now().attrs.to_vec() == game()
+
+        let total: Rule = .Total { of: "score", by: "team" }
+        let bad: Vec<(Attr, str)> = [
+            (Attr { name: "x", kind: .Int, rules: [total.clone()] }, "Total goes by team, which needs the rule Target x"),
+            (Attr { name: "points", kind: .Int, many: true, rules: [total.clone()] }, "Total is for one value, and points can have many"),
+            (Attr { name: "x", kind: .Instant, rules: [total.clone()] }, "Total is not a rule for Instant"),
+            (Attr { name: "x", kind: .Decimal, rules: [total.clone()] }, "Total adds up score, which has to be Decimal and is Int"),
+            (Attr { name: "x", kind: .Int, rules: [.Total { of: "nope", by: "team" }] }, "Total names nope, which is not declared"),
+            (Attr { name: "x", kind: .Int, rules: [.Total { of: "score", by: "nope" }] }, "Total names nope, which is not declared"),
+            (Attr { name: "x", kind: .Int, rules: [.Total { of: "score", by: "score" }] }, "Total goes by score, which has to be Ref and is Int"),
+            (Attr { name: "x", kind: .Int, rules: [.Count { by: "score", min: 0, max: .None }] }, "Count goes by score, which has to be Ref and is Int"),
+            (Attr { name: "x", kind: .Int, rules: [.Count { by: "nope", min: 0, max: .None }] }, "Count names nope, which is not declared"),
+            (Attr { name: "x", kind: .Int, rules: [.Count { by: "team", min: 2, max: .Some(1) }] }, "no number fits the count"),
+            // What a rule leans on can't be taken away later.
+            (Attr { name: "team", kind: .Ref }, "Total goes by team, which needs the rule Target points"),
+            (Attr { name: "team", kind: .Ref, many: true, rules: [.Target { attr: "points" }] }, "Total goes by team, which can have many"),
+            (Attr { name: "score", kind: .Int, many: true }, "Total adds up score, which can have many"),
+        ]
+        for c in bad { let got = declared(mut db, [c.0.clone()]); if !got.contains(c.1) { std.test.fail_msg("wanted: ${c.1}, got: $got") } }
+        assert db.now().attrs.to_vec() == game()
+    }
+}
+
+test "a commit reads a few blocks, however many point to what it changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let l = Limits { facts: 100, cache: 100_000_000, block: 100 }
+        {
+            let db = start("/a.clot", true, l)?
+            defer Db.close(move db)
+            let _ = db.declare(game())?
+            let ops: Vec<Op> = [add(1, "points", int(2000)), add(1, "project", text("p"))]
+            for e in 10..2010u64 { ops.append_move([add(e, "team", entity(1)), add(e, "score", int(1))]) }
+            for e in [10u64, 11] { ops.push(add(e, "owns", entity(1))) }
+            let _ = db.transact(ops)?
+            // Writes a run with all of that.
+            let _ = db.transact([add(5, "score", int(0))])?
+        }
+        let db = start("/a.clot", false, l)?
+        defer Db.close(move db)
+        let blocks = Mutex.with(db.cache) { c => c.slots.len() }
+        let _ = db.transact([add(9, "team", entity(1)), add(9, "score", int(4)), add(10, "team", entity(1)), add(10, "score", int(3)), add(1, "points", int(2006)), del(10, "owns", entity(1)), add(9, "owns", entity(1))])?
+        let read = Mutex.with(db.cache) { c => c.slots.len() } - blocks
+        if read > 60 { std.test.fail_msg("$read blocks") }
+        assert db.now().check_all()?.is_empty()
+        // Which reads all of them.
+        assert Mutex.with(db.cache) { c => c.slots.len() } > 1000
+    }
+}

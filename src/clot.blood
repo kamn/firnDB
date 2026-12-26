@@ -64,6 +64,13 @@ pub enum Rule {
     AtMost { attr: str },
     /// Ref: the entity it points to must have `attr`.
     Target { attr: str },
+    /// Int or Decimal: exactly what `of` adds up to for all entities that point to this one with `by`, and 0 if there are
+    /// none. `by` must have the rule `Target` for this attribute. A commit reads only what it changes, however many point
+    /// here. `declare` reads all.
+    Total { of: str, by: str },
+    /// An entity with this attribute has from `min` to `max` others that point to it with `by`. A commit that changes who
+    /// does reads `min` of them, or one more than `max` if there is one.
+    Count { by: str, min: u64, max: Option<u64> },
 }
 
 @derive(std.Json, Eq, Show)
@@ -339,8 +346,8 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
             let (want, other): (Kind, Option<str>) = match r {
                 .Range { min, max } => { if min > max { say.push("no number fits the range") }; (.Int, .None) },
                 .Between { min, max } => {
-                    if min is .Some(v) && kind_of(v) != a.kind { say.push("$v is not ${a.kind}") }
-                    if max is .Some(v) && kind_of(v) != a.kind { say.push("$v is not ${a.kind}") }
+                    if min is .Some(v) && kind_of(v) != a.kind { say.push("${in_words(v)} is not ${kind_name(a.kind)}") }
+                    if max is .Some(v) && kind_of(v) != a.kind { say.push("${in_words(v)} is not ${kind_name(a.kind)}") }
                     if min is .Some(x) && max is .Some(y) && above(x, y) { say.push("no value fits the range") }
                     (if ordered == .Int { .Decimal } else { ordered }, .None)
                 },
@@ -349,13 +356,14 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
                 .Needs { attr } => (a.kind, .Some(attr.clone())),
                 .AtMost { attr } => (ordered, .Some(attr.clone())),
                 .Target { attr } => (.Ref, .Some(attr.clone())),
+                .Total { .. } | .Count { .. } => { check_over(attrs, a, r, mut say); (a.kind, .None) },
             }
-            if want != a.kind { say.push("$r is not a rule for ${a.kind}") }
+            if want != a.kind { say.push("${rule_name(r)} is not a rule for ${kind_name(a.kind)}") }
             if other is .Some(name) {
                 let found: Option<Kind> = .None
                 for b in attrs { if b.name == name { found = .Some(b.kind) } }
-                if found is .None { say.push("$r names an unknown attribute") }
-                if r is .AtMost { .. } && found is .Some(k) && k != a.kind { say.push("$r compares with ${k}") }
+                if found is .None { say.push("${rule_name(r)} names $name, which is not declared") }
+                if r is .AtMost { .. } && found is .Some(k) && k != a.kind { say.push("AtMost compares with $name, which has to be ${kind_name(a.kind)} and is ${kind_name(k)}") }
             }
         }
         for why in say { out.push(Broken { e: 0, attr: a.name.clone(), why: why.clone() }) }
@@ -364,20 +372,20 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
 }
 
 /// Every rule that entity `e`, which has `facts`, breaks in an attribute of `only`. It reads whom it points to, and the
-/// index.
-priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
+/// index. With `sums` it adds up its totals too, from all who point to it.
+priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, sums: bool, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
     for f in facts {
         if !only[f.a] { continue }
         let attr: view Attr = s.attrs[f.a]
         let say: Vec<str> = []
-        if kind_of(f.v) != attr.kind { say.push("${f.v} is not ${attr.kind}") }
+        if kind_of(f.v) != attr.kind { say.push("${in_words(f.v)} is not ${kind_name(attr.kind)}") }
         if !attr.many {
             let n: u64 = 0
             for g in facts { if g.a == f.a { n += 1 } }
             if n > 1 { say.push("has $n values, and one is allowed") }
         }
         if attr.unique && s.taken(e, f)? {
-            say.push("${f.v} is taken")
+            say.push("${in_words(f.v)} is taken")
         }
         if f.v is .Ref { e: to } && !s.any(true, of_entity(to, .None, .None))? { say.push("points to $to, which has no facts") }
         for r in attr.rules {
@@ -393,8 +401,10 @@ priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, mut out
                     for g in facts { if s.attrs[g.a].name == other && above(f.v, g.v) { fits = false } }
                     fits
                 },
+                .Total { of, by } => { if sums && check_total(s, e, f.v, of, by)? is .Some(why) { say.push(why) }; true },
+                .Count { by, min, max } => { if check_count(s, e, by, min, max)? is .Some(why) { say.push(why) }; true },
             }
-            if !ok { say.push("${f.v} breaks $r") }
+            if !ok { say.push(breaks(f.v, r)) }
         }
         for why in say { out.push(Broken { e, attr: attr.name.clone(), why: why.clone() }) }
     }
@@ -427,7 +437,7 @@ priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs
         let next = next_hit(mut c)?
         if !hits.is_empty() && !(next is .Some(h) && h.e == hits[0].e) {
             let e = hits[0].e
-            s.check(e, as_they_came(std.mem.take(mut hits)), only, mut out)?
+            s.check(e, as_they_came(std.mem.take(mut hits)), only, true, mut out)?
         }
         let .Some(h) = move next else { return out }
         if out.len() >= 1000 { return out }
@@ -436,7 +446,8 @@ priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs
 }
 
 /// Checks what `datoms` can have broken: the entities they touch, and those that point to one that lost
-/// all its facts or an attribute that a `Target` names. No other change of an entity can break those.
+/// all its facts or an attribute that a `Target` names. No other change of an entity can break those. Then the totals and
+/// counts of whom they point to, or did.
 priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
     let todo: Set<u64> = Set.new()
     for d in datoms {
@@ -453,7 +464,14 @@ priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs {
     }
     let out: Vec<Broken> = []
     let all: Vec<bool> = s.attrs.to_vec().map { _a => true }
-    for e in todo.items_view() { s.check(e, s.facts(e)?, all, mut out)? }
+    let m = moves_of(s, datoms)
+    for e in todo.items_view() {
+        let facts = s.facts(e)?
+        s.check(e, facts, all, false, mut out)?
+        add_moves(s, mut m, e, facts)
+    }
+    check_moves(s, m, mut out)?
+    check_tallies(s, datoms, todo, mut out)?
     out
 }
 
@@ -476,7 +494,7 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> needs { std.sys.Fs } fa
         }
         let id = of_entity(e, .Some(a), .Some(v.clone()))
         if seen.lookup(id) is .Some(before) {
-            if before != add { bad.push(Broken { e, attr: name.clone(), why: "$v is both added and removed" }) }
+            if before != add { bad.push(Broken { e, attr: name.clone(), why: "${in_words(v)} is both added and removed" }) }
             continue
         }
         seen.insert(id.clone(), add)
@@ -485,7 +503,7 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> needs { std.sys.Fs } fa
             bad.push(Broken { e, attr: name.clone(), why: "0 is not an entity" })
         } else if !add {
             if there { dels.push(Datom { e, a, v: v.clone(), add }) }
-            else { bad.push(Broken { e, attr: name.clone(), why: "$v is not there to remove" }) }
+            else { bad.push(Broken { e, attr: name.clone(), why: "${in_words(v)} is not there to remove" }) }
         } else {
             if !s.attrs[a].many {
                 if !ones.insert((e, a)) { bad.push(Broken { e, attr: name.clone(), why: "gets two values" }) }
@@ -931,7 +949,7 @@ pub fn Db.declare(mut db: Db, attrs: Vec<Attr>) -> u64 needs { std.sys.Clock, st
         let name = attrs[i].name.clone()
         for j in 0..i { if attrs[j].name == name { bad.push(Broken { e: 0, attr: name.clone(), why: "is declared twice" }) } }
         for o in db.now().attrs {
-            if o.name == name && o.kind != attrs[i].kind { bad.push(Broken { e: 0, attr: name.clone(), why: "is ${o.kind} already" }) }
+            if o.name == name && o.kind != attrs[i].kind { bad.push(Broken { e: 0, attr: name.clone(), why: "is ${kind_name(o.kind)} already" }) }
         }
     }
     if !bad.is_empty() { fail .Rejected { broken: bad } }
