@@ -182,7 +182,7 @@ marks at the start.
 Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of log) there first
 moves them to a **run**: sorted keys in the same file, by entity, by attribute and by transaction. A run takes in the ones
 before it that are no larger, so there are few, and what a run took in stays in the file unused. Reads go through a cache of
-8 MB. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
+2 MB. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
 
 - **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. A run is written the same
   way, before the frame. If that fails, the commit isn't there, and the error is `Io`.

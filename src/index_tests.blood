@@ -325,3 +325,41 @@ test "a new mark never goes over the best one" {
         }
     }
 }
+
+test "a file with all its facts in runs is checked to its end, and knows its last time" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        {
+            let db = start("/w.clot", true, Limits { facts: 1 })?
+            defer Db.close(move db)
+            std.sys.Clock.Test.advance(std.time.nanos(100_000_000_000))
+            let _ = db.declare(schema())?
+            for i in 1..4u64 { let _ = db.transact([add(i, "user/name", text("n$i"))])? }
+            make_ready(mut db)?
+            assert tail_size(db) == 0
+        }
+        let good = std.sys.Fs.read("/w.clot")?
+        // The last bytes are after the list of runs, and nobody reads them.
+        for n in 1..60u64 {
+            std.sys.Fs.write("/d.clot", good.slice(0, good.len() - n))?
+            assert (try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }).starts_with("Error.Corrupt")
+        }
+        let db = start("/w.clot", false, Limits {})?
+        defer Db.close(move db)
+        // A whole frame, and the one of another transaction.
+        let (x, y) = (spot_of(db, 2)?, spot_of(db, 3)?)
+        assert x.len == y.len
+        let b = good.clone()
+        for i in 0..x.len { b[x.from + i] = good[y.from + i] }
+        std.sys.Fs.write("/d.clot", b)?
+        {
+            let bad = start("/d.clot", false, Limits {})?
+            defer Db.close(move bad)
+            assert (try { let _ = bad.tx(2)?; "" } catch { e => "$e" }).starts_with("Error.Corrupt") && bad.tx(3)? == db.tx(3)?
+        }
+        // The clock went back, and nothing in memory knows the time of the last transaction.
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.nanos(5_000_000_000))
+        let _ = db.transact([add(9, "user/name", text("n9"))])?
+        assert made_at(db, 5)? == 100_000 && db.t_at(100_000)? == 5
+    }
+}
