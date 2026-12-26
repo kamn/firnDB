@@ -272,6 +272,7 @@ test "what is only counted costs its groups, unless it can be asked again and ag
             ("[:find (count ?e) . :with ?f :where [?e :g] [?f :g] :max-rows MAX]", none.clone(), 9999, "the query made more than 9999 rows: it may never end, or needs a higher :max-rows"),
             // The same facts for each input, and for each row of an outer query.
             ("[:find (count ?e) . :with ?x :in $ [?x ...] :where [?e :g ?g] :max-rows MAX]", [twice.clone()], 199, "the query made more than 199 rows: it may never end, or needs a higher :max-rows"),
+            ("[:find (max ?e) . :with ?x :in $ [?x ...] :where [?e :g ?g] :max-rows MAX]", [twice.clone()], 199, "the query made more than 199 rows: it may never end, or needs a higher :max-rows"),
             ("[:find ?g ?n :where [?e :g ?g] [(q [:find (count ?e) . :in $ ?g :where [?e :g ?g]] $$ ?g) ?n] :max-rows MAX]", none.clone(), 400, "[[0 36] [1 32] [2 32]] for 312"),
             ("[:find ?x ?n :in $ [?x ...] :where [(q [:find (count ?e) . :in $ ?x :where [?e :g]] $$ ?x) ?n] :max-rows MAX]", [twice], 200, "the query made more than 200 rows: it may never end, or needs a higher :max-rows"),
         ] {
@@ -284,7 +285,7 @@ test "what is only counted costs its groups, unless it can be asked again and ag
 
 test "a value with thousands of facts, in blocks of the usual size" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/n.clot", true, Limits { facts: 3000 })?
+        let db = start("/n.clot", true, Limits { facts: 1000 })?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "g", kind: .Int }])?
         let want: Vec<i64> = [0, 0, 0]
@@ -302,5 +303,21 @@ test "a value with thousands of facts, in blocks of the usual size" {
         assert "${db.now().q("[:find ?g (count ?e) :where [?e :g ?g]]", [])?}" == "[[0 ${want[0]}] [1 ${want[1]}] [2 ${want[2]}]]"
         assert "${db.as_of(6).q("[:find ?g (count ?e) :where [?e :g ?g]]", [])?}" == "[[0 2500] [1 2500] [2 2500]]"
         assert "${db.since(6).q("[:find ?g (count ?e) :where [?e :g ?g]]", [])?}" == "[[0 1] [2 1]]"
+    }
+}
+
+test "a fact that came and went many times" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/n.clot", true, Limits { facts: 50, block: 200 })?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "g", kind: .Bool }])?
+        // It is there after each even transaction. Its keys differ only in their times, and those only in the last byte.
+        for t in 2..400u64 { let _ = db.transact([if t % 2 == 0 { add(3, "g", .Bool { b: true }) } else { del(3, "g", .Bool { b: true }) }, add(1000 + t, "g", .Bool { b: true })])? }
+        assert db.runs.len() > 0
+        for t in 2..400u64 {
+            let got = db.as_of(t).q("[:find (count ?e) . :where [?e :g true]]", [])?
+            if got != num(t.to_i64() - t.to_i64() % 2) { std.test.fail_msg("as of $t there are $got") }
+        }
+        assert db.now().q("[:find (count ?e) . :where [?e :g true]]", [])? == num(398)
     }
 }
