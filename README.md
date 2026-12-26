@@ -87,11 +87,12 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 
 | | Datomic | clot |
 |---|---|---|
-| A value of the wrong kind in a pattern | An empty answer | An error with its line, before any data is read. A misspelt attribute too |
+| A value of the wrong kind | An empty answer, or in a `not` every row | An error with its line, also through rules, inputs and results of functions. A misspelt attribute too |
 | A transaction number used as an entity | Fits | An error |
 | Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order. A filter written before a division protects it |
+| nil as an input | Refused, or matches nothing | An error |
 | `?x .` or `[?x ?y]` with several answers | Takes one of them | An error |
-| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given |
+| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Only the outer query can set it |
 | `pull` | At most 1,000 values for each attribute | All, unless you give a `:limit` |
 | The same query twice | Rows in any order | The same rows in the same order |
 
@@ -106,6 +107,11 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 - `pull`, `get-else`, `missing?` and `[:user/email "..."]` need one value for each attribute, so on `history()` they
   are errors. On `since(t)`, `[:user/email "..."]` finds only an email that was recorded after `t`.
 - `as_of(t)` knows only the attributes that were declared by then.
+- A variable whose attribute is a variable too, as in `[?e ?a ?v]`, can have any kind, so there a value of another kind
+  matches nothing.
+- A name can stand only once in `:keys` and in a pull: use `:as` for the second one.
+- `...` in a pull stops at an entity that is already on the path to it, and gives only its `:db/id`.
+- A value that `str` or `tuple` makes has at most 1,000,000 bytes and parts.
 - A pull stops with an error at a path of more than 1,000 entities.
 
 ## A file that survives

@@ -15,7 +15,7 @@ const MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", format 1
 
 // ---- Data and its rules ----
 
-@derive(std.Json, Eq, Show, Copy)
+@derive(std.Json, Eq, Show, Copy, Hash)
 pub enum Kind { Int, Text, Bool, Ref }
 
 @derive(std.Json, Eq, Show)

@@ -216,6 +216,7 @@ test "not and or" {
             ("(or [?e :p/ok true] (and [?e :p/age 30] [?e :p/boss 1]))", "[1 2]"),
             ("[?e :p/name] (or-join [?e] [?e :p/ok true] (and [?e :p/boss ?b] [?b :p/ok true]))", "[1 2 3]"),
             ("[?x :p/ok true] (or (and [?e :p/tag] (not [?e :p/friend ?x])) [?e :p/age 41])", "[1 3]"),
+            ("(up [:p/name \"Di\"] ?e)", "[1 2]"),
             ("(up ?e 1)", "[2 3 4]"), ("(up 4 ?e)", "[1 2]"), ("(up 5 ?e)", "[5 6]"), ("(up ?e ?e)", "[5 6]"),
             ("(ping 4 ?e)", "[1 2]"),
             ("(free ?e)", "[1 2 3 4]"),
@@ -251,6 +252,100 @@ test "not and or" {
         assert ask(s, "[:find ?x :in $ % :where (n ?x) :max-rows 5000]", [.Text { s: up }]).contains("more than 5000 rows")
         assert ask(s, "[:find ?x :in $ % :where (n 0 ?x) :max-rows 5000]", [.Text { s: "[[(n ?a ?x) [(+ ?a 1) ?b] (n ?b ?x)]]" }]).contains("more than 5000 rows")
         assert ask(s, "[:find ?a :in $ % :where (named ?a) (named ?b) (named ?c) :max-rows 200]", [word("[[(named ?x) [?x :p/name]]]")]).contains("more than 200 rows")
+    }
+}
+
+/// An error that has `part`, or else what came.
+priv fn fails_with(s: State, query: str, inputs: Vec<Cell>, part: str) -> str {
+    let got = ask(s, query, inputs)
+    if got.starts_with("error") && got.contains(part) { "" } else { "\n$query $inputs\n   gave   $got\n   wanted error $part" }
+}
+
+test "a value of the wrong kind is an error, wherever it is used" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let rules = word("[[(aged ?e ?a) [?e :p/age ?a]] [(five ?x) [(q [:find ?y . :where [(ground 5) ?y]] $) ?x]] [(has ?e ?k) [?e ?k _]] [(mix ?x ?y) [?x :p/age ?y]] [(mix ?x ?y) [?x :p/boss _] [(= ?y ?y)]]]")
+        let five: Cell = .Int { n: 5 }
+        let wrong = ""
+        // In a `not`, a wrong kind would let every row through.
+        wrong.push(fails_with(s, "[:find ?e :in $ ?a :where [?e :p/name] (not [?e :p/age ?a])]", [word("30")], "must be a whole number"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % ?a :where [?e :p/name] (not (aged ?e ?a))]", [rules.clone(), word("30")], "must be a whole number"))
+        wrong.push(fails_with(s, "[:find ?e :in $ ?b :where [?e :p/name] (or [?e :p/boss ?b] [?e :p/friend ?b])]", [five.clone()], "must be an entity"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % ?e :where (mix ?e 3)]", [rules.clone(), five.clone()], "must be an entity"))
+        wrong.push(fails_with(s, "[:find ?e :in $ ?k :where [?e :p/name] (not [?e ?k _])]", [word("p/agee")], ":p/agee is not in the schema"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % ?k :where (has ?e ?k)]", [rules.clone(), word("p/agee")], ":p/agee is not in the schema"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % :where (has ?e :p/agee)]", [rules.clone()], ":p/agee is not in the schema"))
+        wrong.push(fails_with(s, "[:find ?e :where [(ground \"p/agee\") ?k] [?e ?k _]]", [], ":p/agee is not in the schema"))
+        wrong.push(fails_with(s, "[:find ?n :where [(ground 3) ?e] [?e :p/name ?n]]", [], "never equal"))
+        wrong.push(fails_with(s, "[:find ?n :where [(ground [3 4]) [?e ...]] [?e :p/name ?n]]", [], "never equal"))
+        wrong.push(fails_with(s, "[:find ?n :where [(ground [[3 4]]) [[?e _]]] [?e :p/name ?n]]", [], "must be an entity"))
+        wrong.push(fails_with(s, "[:find ?n :in $ % :where (five ?e) [?e :p/name ?n]]", [rules.clone()], "must be an entity"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % :where [?e :p/name] (not (five ?e))]", [rules.clone()], "must be an entity"))
+        wrong.push(fails_with(s, "[:find ?e :where [?e :p/age ?m] [(q [:find (avg ?a) . :in $ ?e :where [_ :p/age ?a]] $ ?e) ?m]]", [], "must be a whole number"))
+        wrong.push(fails_with(s, "[:find ?e :where [(q [:find (avg ?a) . :where [_ :p/age ?a]] $) ?m] [?e :p/age ?m]]", [], "must be a whole number"))
+        wrong.push(fails_with(s, "[:find ?e :in $ ?n :where [?e :p/name ?n]]", [.Nil], "nil"))
+        wrong.push(fails_with(s, "[:find ?e :in $ [?n ...] :where [?e :p/name ?n]]", [.List { items: [word("Bo"), .Nil] }], "nil"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % :where (aged ?e nil)]", [rules.clone()], "can't take it"))
+        wrong.push(fails_with(s, "[:find ?e :in $ % :where (must _ ?e)]", [word("[[(must [?x] ?y) [?y :p/age ?x]]]")], "in place of _"))
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        // These are fine: a value of any attribute can have any kind.
+        assert ask(s, "[:find ?x :in $ % :where (mix 3 ?x) [?x :p/none]]", [rules.clone()]).contains("not in the schema")
+        let either = word("[[(either ?x ?v) [?x :p/age ?v]] [(either ?x ?v) [?x :p/boss ?v]]]")
+        assert ask(s, "[:find ?x :in $ % ?v :where (either ?x ?v)]", [either.clone(), .Ref { e: 1 }]) == "[[2] [3]]"
+        assert ask(s, "[:find ?x :in $ % ?v :where (either ?x ?v)]", [either, .Int { n: 41 }]) == "[[3]]"
+        assert ask(s, "[:find ?y :in $ % :where (aged 3 ?y)]", [rules]) == "[[41]]"
+        assert ask(s, "[:find ?e :in $ ?v :where [?e ?k ?v] (not [?e :p/age ?v])]", [word("red")]) == "[[1] [2]]"
+        assert ask(s, "[:find ?v :where [1 ?k ?v] [2 :p/age ?v] [(< ?v 40)]]", []) == "[[30]]"
+        assert ask(s, "[:find ?v :in $ % :where [1 ?k ?v] (young ?v)]", [word("[[(young ?v) [_ :p/age ?v] [(< ?v 40)]]]")]) == "[[30]]"
+    }
+}
+
+test "what can fail waits for the filters written before it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        assert ask(s, "[:find ?z ?r :where [(ground [0 30]) [?z ...]] [(!= ?z ?w)] [(q [:find ?x . :in $ ?z :where [(/ 60 ?z) ?x]] $ ?z) ?r] [(ground 0) ?w]]", []) == "[[30 2]]"
+        assert ask(s, "[:find ?a :where [(ground 1) ?t] [(!= ?t ?w)] [(identity 5) [?a]] [(ground 1) ?w]]", []) == "[]"
+    }
+}
+
+test "no query gets round its budget, and none crashes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        for i in 0..20u64 { let _ = db.transact([add(3, "p/age", int(50 + i.to_i64()))])? }
+        let s = db.now()
+        let numbers: Vec<Cell> = []
+        for i in 0..100i64 { numbers.push(.Int { n: i }) }
+        let list: Cell = .List { items: numbers }
+        let budget = "more than"
+        let wrong = ""
+        wrong.push(fails_with(s, "[:find ?a :where [?a :db/txInstant _] [?b :db/txInstant _] [?c :db/txInstant _] :max-rows 1000]", [], budget))
+        wrong.push(fails_with(s, "[:find ?a :in $ [?a ...] [?b ...] :max-rows 1000]", [list.clone(), list], budget))
+        wrong.push(fails_with(s, "[:find ?e :where [?e :p/name] (not [?a :p/name] [?b :p/name] [?c :p/name] [(= ?a ?e)]) :max-rows 100]", [], budget))
+        wrong.push(fails_with(s, "[:find (pull ?e [:p/tag :p/friend]) :where [?e :p/name \"Ana\"] :max-rows 4]", [], budget))
+        wrong.push(fails_with(s, "[:find ?x :in $ % :where (big ?x)]", [word("[[(big ?x) [(ground \"ab\") ?x]] [(big ?x) (big ?y) [(str ?y ?y) ?x]]]")], "too large"))
+        wrong.push(fails_with(s, "[:find ?x :in $ % :where (big ?x)]", [word("[[(big ?x) [(tuple 1) ?x]] [(big ?x) (big ?y) [(tuple ?y ?y) ?x]]]")], "too large"))
+        wrong.push(fails_with(s, "[:find ?x :in $ % :where (big ?x)]", [word("[[(big ?x) [(tuple 1) ?x]] [(big ?x) (big ?y) [(tuple ?y) ?x]]]")], "too large"))
+        wrong.push(fails_with(s, "[:find ?x :in $ % :where (loop ?x)]", [word("[[(loop ?x) [(q [:find ?y . :in $ % :where (loop ?y)] $ %) ?x]]]")], "depends on itself through q"))
+        wrong.push(fails_with(s, "[:find ?x :where [(q [:find ?y . :where [_ :p/ok ?y] :max-rows 1] $) ?x]]", [], "outer query"))
+        let many = ""
+        for i in 0..22u64 { many.push(" ?a$i") }
+        let turned = " ?a1 ?a0"
+        for i in 2..22u64 { turned.push(" ?a${if i == 21 { 2 } else { i + 1 }}") }
+        let round = ""
+        for i in 0..22u64 { round.push(" ?a${(i + 1) % 22}") }
+        let all = ""
+        for i in 0..22u64 { all.push("[_ :p/age ?a$i] ") }
+        wrong.push(fails_with(s, "[:find ?a0 :in $$ % :where [_ :p/age ?a0] (r 50 50 50${many[12..many.len()]}) :max-rows 50]", [word("[[(r$many) $all] [(r$many) (r$turned)] [(r$many) (r$round)]]")], "more than 1000 ways"))
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        // A rule can hold a query that uses other rules.
+        assert ask(s, "[:find ?n . :in $ % :where (total ?n)]", [word("[[(total ?n) [(q [:find (count ?e) . :in $ % :where (named ?e)] $ %) ?n]] [(named ?e) [?e :p/name]]]")]) == "6"
+        assert ask(s, "[:find ?e :where [?e :p/name] (or [?e :p/ok true] (not [?e :p/boss _]))]", []) == "[[1]]"
+        assert ask(s, "[:find ?b (count\n ?e) :where [?e :p/boss ?b] :order-by [(count ?e) :desc ?b :asc] :limit 1]", []) == "[[1 2]]"
     }
 }
 
@@ -312,6 +407,8 @@ test "aggregates, shapes, order and queries in queries" {
             ("[:find ?n ?a :keys name age :where [?e :p/name ?n] [?e :p/age ?a]]", "[{:name \"Ana\", :age 30} {:name \"Bo\", :age 30} {:name \"Cy\", :age 41}]"),
             ("[:find [?n ?a] :strs \"name\" \"age\" :where [?e :p/name ?n] [?e :p/age ?a] [(> ?a 40)]]", "{:name \"Cy\", :age 41}"),
             ("[:find ?n ?a :keys name :where [?e :p/name ?n] [?e :p/age ?a]]", "error one name for each"),
+            ("[:find ?n ?a :syms name age :where [?e :p/name ?n] [?e :p/age ?a] [(<= 41 ?a)]]", "[{:name \"Cy\", :age 41}]"),
+            ("[:find (max ?x) . :where [(ground [1 \"a\"]) [?x ...]]]", "error can't compare"),
             ("[:find ?n ?a :keys x x :where [?e :p/name ?n] [?e :p/age ?a]]", "error the name x"),
             ("[:find ?a ?n :where [?e :p/name ?n] [?e :p/age ?a] :order-by [?a :desc ?n :asc]]", "[[41 \"Cy\"] [30 \"Ana\"] [30 \"Bo\"]]"),
             ("[:find ?a ?n :where [?e :p/name ?n] [?e :p/age ?a] :order-by [?a :desc ?n :desc] :offset 1 :limit 1]", "[[30 \"Bo\"]]"),
@@ -356,6 +453,7 @@ test "pull" {
             (1, "[{:p/name [:p/age]}]", "error does not point to entities"),
             (1, "[:p/_name]", "error can't be followed back"),
             (1, "[]", "error is empty"),
+            (1, "[* [:p/age :as \"db/id\"]]", "error :db/id twice"),
             (1, "[:p/friend {:p/friend 2}]", "error :p/friend twice"),
             (1, "[* [:p/age :as \"p/name\"]]", "error :p/name twice"),
             (99, "[:p/name]", "{}"),
@@ -387,6 +485,17 @@ test "queries over the past" {
         assert ask(db.as_of(2), "[:find ?e :where [?e :p/age 30]]", []) == "[[1] [2]]"
         assert past(since, "[:find ?t :where [?t :db/txInstant _]]") == "[[3]]"
         assert "${q("[:find ?n ?v :in $ $$new :where [$$new ?e :p/age ?v] [?e :p/name ?n]]", [.Now { s }, .Past { p: since }], [])?}" == "[[\"Bo\" 31]]"
+        // The same rule for two databases, and a rule that only one of them can answer.
+        let okay = word("[[(okay ?e) [?e :p/ok true]]]")
+        assert "${q("[:find ?a ?b :in $ $$then % :where (okay ?a) ($$then okay ?b)]", [.Now { s }, .Now { s: db.as_of(2) }], [okay.clone()])?}" == "[]"
+        assert "${q("[:find ?b :in $ $$then % :where ($$then okay ?b)]", [.Now { s }, .Now { s: db.as_of(2) }], [okay.clone()])?}" == "[[1]]"
+        assert "${q("[:find ?b :in $ $$then % :where ($$then okay ?b)]", [.Now { s: db.as_of(0) }, .Now { s: db.as_of(2) }], [okay])?}" == "[[1]]"
+        assert "${q("[:find (pull $$then ?e [:p/ok :p/age]) . :in $ $$then :where [?e :p/name \"Ana\"]]", [.Now { s }, .Now { s: db.as_of(2) }], [])?}" == "{:p/ok true, :p/age 30}"
+        // A query in a query can ask the other database, and take a pattern.
+        assert "${q("[:find ?r . :in $ $$then pat :where [(q [:find (pull ?e pat) . :in $ pat :where [?e :p/ok true]] $$then pat) ?r]]", [.Now { s }, .Now { s: db.as_of(2) }], [word("[:p/name]")])?}" == "{:p/name \"Ana\"}"
+        // A rule that nothing calls has to fit one of the databases, not each.
+        assert "${q("[:find ?b :in $ $$then % :where [$$then ?b :p/ok true]]", [.Now { s: db.as_of(0) }, .Now { s: db.as_of(2) }], [word("[[(okay ?e) [?e :p/ok true]]]")])?}" == "[[1]]"
+        assert past(since, "[:find ?m :where [2 :db/txInstant ?m]]") == "[]"
         // What was there before and is not now.
         assert "${q("[:find ?e :in $$old $ :where [$$old ?e :p/ok true] ($ not [?e :p/ok true])]", [.Now { s: db.as_of(2) }, .Now { s }], [])?}" == "[[1]]"
         for c in ["[(get-else $ 1 :p/age 0) ?x]", "[(get-some $ 1 :p/age) ?x]", "[(missing? $ 1 :p/age) ?x]", "[[:p/name \"Ana\"] :p/age ?x]"] {

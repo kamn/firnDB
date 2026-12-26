@@ -31,6 +31,7 @@ priv fn compile_pull(s: State, f: Form, line: u64) -> Pattern fails { Error } {
     }
     // A map has each key once.
     let names: Vec<str> = p.picks.map { k => k.name.clone() }
+    if p.all && !(p.picks.any { k => k.name == "db/id" && k.attr is .None }) { names.push("db/id") }
     if p.all { for a in 0..s.attrs.len() { if !(p.picks.any { k => k.attr == .Some(a) && !k.back }) { names.push(s.attrs[a].name.clone()) } } }
     for i in 0..names.len() { if names.slice(0, i).contains(names[i]) { fail bad(at, "a pull pattern has :${names[i]} twice") } }
     p
