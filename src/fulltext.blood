@@ -44,8 +44,8 @@ priv struct Hunt { prefix: str, c: Scan, e: u64 }
 /// How many keys are passed one by one before it looks further ahead, which costs as much as some of them.
 const STRIDE: u64 = 32
 
-/// More words than this are not looked for in the index: each one takes a block of each run in memory.
-const HUNTS: u64 = 16
+/// How many words one question can have. Each takes a block of each run in memory, and all are looked for in each text.
+const MOST_WORDS: u64 = 32
 
 /// Goes on to the first entity from `to` on. False if there is none.
 priv fn go_to_entity(mut h: Hunt, to: u64) -> bool needs { std.sys.Fs } fails { Error } {
@@ -79,6 +79,7 @@ priv fn meet_at(mut hunts: Vec<Hunt>, from: u64) -> Option<u64> needs { std.sys.
 priv fn asked_words(s: str, line: u64) -> Vec<str> fails { Error } {
     let words = each_once(words_of(s))
     if words.is_empty() { fail bad(line, "there is no word in ${std.text.fmt_quoted(s)} to look for") }
+    if words.len() > MOST_WORDS { fail bad(line, "(fulltext) looks for $MOST_WORDS different words at most, and gets ${words.len()}") }
     words
 }
 
@@ -92,12 +93,11 @@ priv fn match_words(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Ve
     let r = row.clone()
     let hunts: Vec<Hunt> = []
     let one: Option<u64> = if value_in(row, e) is .Ref { e: x } { .Some(x) } else { .None }
-    if one is .None { for w in words { if hunts.len() < HUNTS { let prefix = of_word(a, w); hunts.push(Hunt { prefix: prefix.clone(), c: scan(s, false, prefix), e: 0 }) } } }
+    if one is .None { for w in words { let prefix = of_word(a, w); hunts.push(Hunt { prefix: prefix.clone(), c: scan(s, false, prefix), e: 0 }) } }
     let from: u64 = 1
     loop {
-        let who: Option<u64> = if one is .None { meet_at(mut hunts, from)? } else if from == 1 { one } else { .None }
+        let who: Option<u64> = if one is .None { meet_at(mut hunts, from)? } else { one }
         let .Some(x) = who else { return }
-        from = x + 1
         let c = scan(s, true, of_entity(x, .Some(a), .None))
         while next_hit(mut c)? is .Some(h) {
             let .Text { s: text } = h.f.v else { continue }
@@ -109,5 +109,7 @@ priv fn match_words(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Ve
             }
             for i in adds { r[i] = .Nil }
         }
+        if one is .Some(_) || x == std.u64.MAX { return }
+        from = x + 1
     }
 }

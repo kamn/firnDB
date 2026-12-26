@@ -17,7 +17,7 @@ test "a query finds texts by their words, the best ones first" {
         defer Db.close(move db)
         let _ = db.declare(notes())?
         let _ = db.transact([add(1, "note", text("Send the invoice, then send the invoice again")), add(2, "note", text("Invoice")), add(3, "note", text("Invoice for tea")), add(4, "note", text("Nothing here")),
-            add(1, "tag", text("red tea")), add(1, "tag", text("green tea")), add(2, "tag", text("red")), add(3, "n", int(7)), add(1, "n", int(7))])?
+            add(1, "tag", text("red tea")), add(1, "tag", text("green tea")), add(2, "tag", text("red")), add(3, "n", int(7)), add(1, "n", int(7)), add(std.u64.MAX, "note", text("last"))])?
         let s = db.now()
         let cases: Vec<(str, str, str)> = [
             ("[:find ?e ?score :in $ ?w :where [(fulltext $ :note ?w) [[?e _ _ ?score]]] :order-by [?score :desc]]", "INVOICE", "[[2 1.0] [3 0.5773502691896257] [1 0.5]]"),
@@ -44,15 +44,21 @@ test "a query finds texts by their words, the best ones first" {
             ("[:find ?e ?w :in $ ?w :where [(fulltext $ :note 5) [[?e]]]]", "x", "error 1: 5 is not a text"),
             ("[:find ?e ?w :in $ ?w :where [(fulltext $ :note \"-\") [[?e]]]]", "x", "error 1: there is no word in \"-\" to look for"),
             ("[:find ?e ?w :in $ ?w :where [(fulltext :note ?w) [[?e]]]]", "x", "error 1: (fulltext) takes a database, an attribute and the words to look for"),
+            (FIND, "a b c d e f g h i j k l m n o p q r s t u v w x y z 1 2 3 4 5 6 7", "error 1: (fulltext) looks for 32 different words at most, and gets 33"),
+            (FIND, "a b c d e f g h i j k l m n o p q r s t u v w x y z 1 2 3 4 5 6 A B C", "[]"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", "last", "[[18446744073709551615]]"),
+            ("[:find ?e ?w :in $ ?w :where [(fulltext $ :note ?w) [[?e]]] [?e :nope]]", "x", "error 1: :nope is not in the schema"),
             // Words are not facts.
             ("[:find ?a ?v :in $ ?w :where [2 ?a ?v] [(!= ?v ?w)]]", "x", "[[\"note\" \"Invoice\"] [\"tag\" \"red\"]]"),
-            ("[:find (count ?v) . :in $ ?w :where [?e :note ?v] [(!= ?v ?w)]]", "x", "4"),
+            ("[:find (count ?v) . :in $ ?w :where [?e :note ?v] [(!= ?v ?w)]]", "x", "5"),
             ("[:find ?e :in $ ?w :where [?e ?a ?w]]", "red", "[[2]]"),
             ("[:find ?e :in $ ?w :where [?e :tag ?w]]", "tea", "[]"),
         ]
         for (q, w, want) in cases { let got = ask(s, q, [.Text { s: w.clone() }]); if got != want { std.test.fail_msg("$q $w\n gives $got\n and not $want") } }
         let said = ask(s, FIND, [.Int { n: 5 }])
         if said != "error 1: ?words must be a text, and gets 5" { std.test.fail_msg(said) }
+        // From the entity on.
+        for (e, want) in [(0u64, "[]"), (1, "[\"green tea\" \"red tea\"]"), (2, "[]"), (99, "[]")] { assert ask(s, "[:find [?v ...] :in $ ?e :where [(fulltext $ :tag \"tea\") [[?e ?v]]]]", [.Ref { e }]) == want }
         assert db.verify()?.is_empty()
     }
 }
