@@ -62,7 +62,7 @@ priv fn check_total(s: State, e: u64, v: Value, of: str, by: str) -> Option<str>
 
 priv fn wrong_total(v: Value, sum: std.bigint.BigInt, of: str, by: str) -> Option<str> {
     if exact(v) == sum { return .None }
-    let is = try { narrow(sum.add(big(0)), if v is .Decimal { .. } { MAX_SCALE } else { 0 })?.text() } catch { _ => "a number that no value can hold" }
+    let is = try { narrow(sum.add(big(0)), if v is .Decimal { .. } { MAX_SCALE } else { 0 })?.text() } catch { std.Overflow { .. } | std.DivByZero { .. } => "a number that no value can hold" }
     .Some("${in_words(v)} breaks Total: $of of all that point here with $by adds up to $is")
 }
 

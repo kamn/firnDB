@@ -232,12 +232,11 @@ priv fn Model.transact(mut s: Model, ops: Vec<Op>, t: u64) -> str {
     sorted(broken)
 }
 
-/// The model with `ops` in effect, whatever they break. None if they can't be.
-priv fn Model.after(s: Model, ops: Vec<Op>) -> Option<Model> {
+/// The model with `ops` in effect, whatever rules they break.
+priv fn Model.after(s: Model, ops: Vec<Op>) -> Model fails { Error } {
     let m = s.clone()
-    let datoms = try { s.plan(ops)? } catch { _ => return .None }
-    for d in datoms { let _ = m.apply(d, 0) }
-    .Some(m)
+    for d in s.plan(ops)? { let _ = m.apply(d, 0) }
+    m
 }
 
 priv fn sorted(broken: Vec<Broken>) -> str { let lines: Vec<str> = broken.map { b => "$b" }; lines.sort(); std.text.join(lines, "\n") }
@@ -576,11 +575,11 @@ priv fn mixed_op(mut t: std.Tape, m: Model) -> Op {
 }
 
 /// `ops`, and what makes all totals that have their rule right after them. Else nearly all of them would be refused.
-priv fn balanced(m: Model, ops: Vec<Op>) -> Vec<Op> {
+priv fn balanced(m: Model, ops: Vec<Op>) -> Vec<Op> fails { Error } {
     let sums: Vec<str> = ["balance", "sum", "points", "all"]
     let out: Vec<Op> = []
     for o in ops { if !sums.contains(match o { .Add { attr, .. } => attr, .Del { attr, .. } => attr }) { out.push(o.clone()) } }
-    let .Some(after) = m.after(out) else { return ops.clone() }
+    let after = try { m.after(out)? } catch { Error.Rejected { .. } => return ops.clone(), e => fail e }
     // `all` adds up `points`, so it comes last.
     for s in sums { for e in 1..8u64 {
         let (of, by): (str, str) = match s { "balance" => ("amount", "account"), "sum" => ("amount", "transfer"), "points" => ("score", "team"), _ => ("points", "part") }
@@ -589,7 +588,7 @@ priv fn balanced(m: Model, ops: Vec<Op>) -> Vec<Op> {
         let was = after.get(e, s)
         if was is .None && after.find(by, entity(e)).is_empty() { continue }
         let sum = after.slow_total(e, of, by)
-        let new: Value = if s == "balance" || s == "sum" { .Decimal { d: try { narrow(move sum, MAX_SCALE)? } catch { _ => continue } } } else { int(sum.to_i64_checked() catch { _ => continue }) }
+        let new: Value = if s == "balance" || s == "sum" { .Decimal { d: try { narrow(move sum, MAX_SCALE)? } catch { std.Overflow { .. } => continue, std.DivByZero { .. } => continue } } } else { int(sum.to_i64_checked() catch { std.Overflow { .. } => continue }) }
         if was == .Some(new.clone()) { continue }
         if was is .Some(v) { let _ = after.apply(Datom { e, a: a, v, add: false }, 0) }
         let _ = after.apply(Datom { e, a: a, v: new.clone(), add: true }, 0)
@@ -627,8 +626,9 @@ priv fn ledger_trial(mut t: std.Tape, mut done: Vec<u64>) -> bool needs { std.sy
                 let all = mixed()
                 if round == 0 { attrs = all } else {
                     let groups: Vec<Vec<u64>> = [[0], [0, 4], [2, 5], [6, 8], [6], [9], [11, 12], [1], [3], [0, 2, 4, 5, 6, 8, 9, 11, 12]]
-                    let places = groups[t.pick(groups.len())].clone()
-                    let bare = t.pick(3) == 0
+                    let bare = t.pick(5) < 2
+                    // Mostly some of them go, and all of them come back.
+                    let places = groups[std.num.min(t.pick(if bare { groups.len() } else { 3 * groups.len() }), groups.len() - 1)].clone()
                     for i in places { attrs.push(all[i].clone()); if bare { attrs[attrs.len() - 1].rules = [] } }
                 }
             } else {
@@ -645,7 +645,7 @@ priv fn ledger_trial(mut t: std.Tape, mut done: Vec<u64>) -> bool needs { std.sy
                     ops = []
                     for f in m.facts(e) { ops.push(del(e, m.attrs[f.a].name, f.v)) }
                 }
-                if t.pick(8) != 0 { ops = balanced(m, ops) }
+                if t.pick(8) != 0 { ops = balanced(m, ops)? }
                 // One of those is forgotten.
                 if t.pick(4) == 0 && ops.len() > 1 { ops.truncate(ops.len() - 1) }
             }
@@ -684,7 +684,7 @@ priv fn assert_ledgers(seed: u64) needs { std.test.Asserts } {
         }
     }
     proof.assert_ok()
-    if done[0] < 1200 || done[1] < 600 || done[2] < 500 || done[3] < 15 || done[4] < 130 || done[5] < 120 || done[6] < 5 { std.test.fail_msg("too few of some: $done") }
+    if done[0] < 1200 || done[1] < 600 || done[2] < 500 || done[3] < 15 || done[4] < 130 || done[5] < 120 || done[6] < 8 { std.test.fail_msg("too few of some: $done") }
 }
 
 test "random changes: totals and counts are held as by a check of the whole database, 1 of 2" { assert_ledgers(11) }
