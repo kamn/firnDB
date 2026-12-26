@@ -1,0 +1,63 @@
+namespace clot
+
+/// All matches of `pattern` in `text` as `re-seq` gives them, or the error.
+priv fn seq(pattern: str, text: str) -> str {
+    try { let m = Meter { used: 0, max: MAX_ROWS }; "${apply_regex(compile_regex(pattern, 1)?, "re-seq", text, false, 1, mut m)?}" } catch { Error.Query { why, .. } => "error $why", e => "$e" }
+}
+
+test "regular expressions match as in Java" {
+    // Pattern, text and all matches. Java 21 gives the same.
+    let cases: Vec<(str, str, str)> = [
+        ("a", "banana", "[\"a\" \"a\" \"a\"]"), ("", "ab", "[\"\" \"\" \"\"]"), ("a*", "baac", "[\"\" \"aa\" \"\" \"\"]"), ("日+", "x日日", "[\"日日\"]"), (".", "a\n\r\u{85}\u{2028}😀", "[\"a\" \"😀\"]"),
+        // The first alternative wins, not the longest.
+        ("a|ab", "ab", "[\"a\"]"), ("ab|a", "ab", "[\"ab\"]"), ("(?:a|ab)c", "abc", "[\"abc\"]"), ("|a", "a", "[\"\" \"\"]"), ("a|", "a", "[\"a\" \"\"]"),
+        ("a+?", "aa", "[\"a\" \"a\"]"), ("a*?b", "aab", "[\"aab\"]"), ("a??", "a", "[\"\" \"\"]"), ("a{2}", "aaaaa", "[\"aa\" \"aa\"]"), ("a{2,}", "aaaaa", "[\"aaaaa\"]"), ("a{1,3}", "aaaaa", "[\"aaa\" \"aa\"]"), ("a{1,3}?", "aa", "[\"a\" \"a\"]"), ("ba{0}c", "bac bc", "[\"bc\"]"),
+        ("<.+>", "<a><b>", "[\"<a><b>\"]"), ("<.+?>", "<a><b>", "[\"<a>\" \"<b>\"]"),
+        ("[a-c]", "xabz-", "[\"a\" \"b\"]"), ("[^a-c]", "xabz", "[\"x\" \"z\"]"), ("[]a]", "a]b", "[\"a\" \"]\"]"), ("[^]a]", "a]b", "[\"b\"]"), ("[a-]", "-b", "[\"-\"]"), ("[-a]", "-b", "[\"-\"]"), ("[a^]", "^", "[\"^\"]"), ("[\\]\\\\]", "]\\", "[\"]\" \"\\\\\"]"), ("[\\d-x]", "5-xy", "[\"5\" \"-\" \"x\"]"), ("[.*]", "a.*", "[\".\" \"*\"]"), ("[^\\D5]", "a56", "[\"6\"]"), ("[日-本]", "日月本a", "[\"日\" \"月\" \"本\"]"), ("[^a]", "\n", "[\"\\n\"]"),
+        ("\\d+", "a12٣", "[\"12\"]"), ("\\D+", "a12b", "[\"a\" \"b\"]"), ("\\w+", "a_1-é", "[\"a_1\"]"), ("\\W", "a-é", "[\"-\" \"é\"]"), ("\\s", "a \t\u{b}\u{a0}", "[\" \" \"\\t\" \"\\x0b\"]"), ("\\S+", "a b", "[\"a\" \"b\"]"), ("\\.\\*\\(", "a.*(", "[\".*(\"]"), ("\\t\\n", "\t\n", "[\"\\t\\n\"]"),
+        ("^a", "aa", "[\"a\"]"), ("a$", "aa\n", "[\"a\"]"), ("$", "a\r\n", "[\"\" \"\"]"), ("$", "a\n\n", "[\"\" \"\"]"), ("a$", "a\u{2029}", "[\"a\"]"), ("a$", "ab", "nil"), ("a$$b", "ab", "nil"), ("^", "\na", "[\"\"]"),
+        ("\\bb", "b ab", "[\"b\"]"), ("\\Bb", "b ab", "[\"b\"]"), ("a\\b", "aé a", "[\"a\" \"a\"]"),
+        ("(?i)ab", "aB AB", "[\"aB\" \"AB\"]"), ("a(?i)b", "aB AB", "[\"aB\"]"), ("(?:(?i)a)b", "Ab AB", "[\"Ab\"]"), ("(?i)[a-c]", "Bz", "[\"B\"]"), ("(?i)[^a-c]", "Bz", "[\"z\"]"), ("(?i)é", "É", "nil"), ("a(?i)|b", "B", "[\"B\"]"), ("(?i)[k]", "\u{212a}", "nil"),
+        ("(a)(b)?", "aab", "[[\"a\" \"a\" nil] [\"ab\" \"a\" \"b\"]]"), ("(a|b)+", "abab", "[[\"abab\" \"b\"]]"), ("((a)|b)+", "ab", "[[\"ab\" \"b\" \"a\"]]"), ("(?:(a)|b)*?c", "abc", "[[\"abc\" \"a\"]]"), ("()", "", "[[\"\" \"\"]]"),
+        ("(a+)(a+)", "aaaa", "[[\"aaaa\" \"aaa\" \"a\"]]"), ("(a+?)(a+)", "aaaa", "[[\"aaaa\" \"a\" \"aaa\"]]"),
+        // A turn of a loop that takes nothing ends it.
+        ("(a*)*", "a", "[[\"a\" \"\"] [\"\" \"\"]]"), ("(a*)+", "b", "[[\"\" \"\"] [\"\" \"\"]]"), ("(|a)*", "a", "[[\"\" \"\"] [\"\" \"\"]]"), ("(|a)+b", "aab", "[[\"aab\" \"\"]]"), ("(a|b*){2}c", "ac", "[[\"ac\" \"\"]]"), ("(?:a*?)*b", "aab", "[\"aab\"]"), ("(a?){3}", "aa", "[[\"aa\" \"\"] [\"\" \"\"]]"), ("((a*)*)*b", "aab", "[[\"aab\" \"\" \"\"]]"), ("(?:^|a)+", "aa", "[\"\" \"a\"]"),
+        // Mistakes, and what is left out.
+        ("a(b", "", "error a ( is never closed"), ("a)", "", "error a ) too many"), ("*a", "", "error nothing to repeat"), ("a|*", "", "error nothing to repeat"), ("{2}", "", "error nothing to repeat"), ("a**", "", "error two repeats"), ("a{2}{3}", "", "error two repeats"), ("a{2,1}", "", "error {2,1}"), ("a{,2}", "", "error numbers"), ("a{x}", "", "error numbers"), ("a{2", "", "error numbers"), ("a{99999999999999999999}", "", "error too large"),
+        ("[a", "", "error a [ is never closed"), ("[]", "", "error a [ is never closed"), ("[b-a]", "", "error b-a is backwards"), ("[a-\\d]", "", "error single characters"), ("[a[b]]", "", "error a [ in a [...]"), ("[a&&b]", "", "error &&"), ("a\\", "", "error ends in a \\"),
+        ("(a)\\1", "", "error \\1: there are no backreferences"), ("a(?=b)", "", "error lookaround"), ("(?!b)", "", "error lookaround"), ("(?<=b)", "", "error lookaround"), ("(?<!b)", "", "error lookaround"), ("(?<n>b)", "", "error names of groups"), ("(?>b)", "", "error (?> is not supported"), ("(?s).", "", "error (?s is not supported"), ("(?", "", "error (? is not supported"), ("a*+", "", "error possessive"), ("\\p{L}", "", "error \\p is not supported"), ("\\Aa", "", "error \\A is not supported"), ("[\\b]", "", "error \\b is not supported"),
+        ("(?:a{1000}){1000}", "", "error too large"), ("(?:(?:(?:(?:){1000}){1000}){1000}){1000}", "", "error too large"), ("((((((((((((((a*)*)*)*)*)*)*)*)*)*)*)*)*)*)*", "", "error too large"),
+    ]
+    let wrong = ""
+    for c in cases {
+        let got = seq(c.0, c.1)
+        if !(if c.2.starts_with("error ") { got.starts_with("error") && got.contains(c.2["error ".len()..c.2.len()]) } else { got == c.2 }) { wrong.push("\n${c.0} in ${c.1}\n   gave   $got\n   wanted ${c.2}") }
+    }
+    if !wrong.is_empty() { std.test.fail_msg(wrong) }
+    assert seq(std.text.repeat("(", 5000), "").contains("nested")
+    assert seq(std.text.repeat("(a?)", 2000), "").contains("too large")
+}
+
+test "no pattern makes the time explode" {
+    let text = std.text.repeat("a", 5000)
+    let re = compile_regex("(?:a*)*(?:a|a)*(?:a+)+b", 1)?
+    let m = Meter { used: 0, max: 5000 }
+    assert find(re, text, 0, false, 0, mut m)? is .None
+    // Text in proportion.
+    let twice = Meter { used: 0, max: 5000 }
+    assert find(re, "$text$text", 0, false, 0, mut twice)? is .None
+    assert twice.used < m.used * 2 + 5
+}
+
+test "no text makes the pattern reader crash" {
+    let proof = verify.check(name: "regex", seed: 5, trials: 3000) { mut t =>
+        let parts = ["(", ")", "[", "]", "{", "}", "\\", "^", "$", "|", "*", "+", "?", "?:", "(?i)", "a", "-", "1", ",", "é", ".", "&", "\\b", "\\W", "\n"]
+        let p = ""
+        let s = ""
+        for _i in 0..t.pick(12) { p.push(parts[t.pick(parts.len)]) }
+        for _i in 0..t.pick(6) { s.push(parts[t.pick(parts.len)]) }
+        let _ = seq(p, s)
+        true
+    }
+    proof.assert_ok()
+}
