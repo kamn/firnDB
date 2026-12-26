@@ -238,6 +238,15 @@ priv fn next_key(mut m: Merged) -> Option<(str, bool)> needs { std.sys.Fs } fail
     .Some((k, past))
 }
 
+/// The next key as it stands, and which of the runs and then sets has it. A key that is in two of them comes twice.
+priv fn next_raw(mut m: Merged) -> Option<(str, u64)> needs { std.sys.Fs } fails { Error } {
+    if !m.begun { go_on(mut m, "")?; m.begun = true }
+    let .Some(i) = m.low else { return .None }
+    let k: str = head(m, i).to_owned()
+    go_on(mut m, "")?
+    .Some((k, i))
+}
+
 // ---- Writing ----
 
 /// Writes trees of keys, which must come in order, one after the other from `at` in the file on. Nothing points to a

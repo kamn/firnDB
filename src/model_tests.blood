@@ -404,18 +404,24 @@ priv fn trial(mut t: std.Tape, mut n: Seen, mut done: Vec<u64>) -> bool needs { 
             // A refusal and a transaction without a change leave everything as it is.
             let odd = unlike(db, m, was, log)?
             if !odd.is_empty() { std.test.fail_msg(odd); return false }
+            let harm = db.verify()?
+            if !harm.is_empty() { std.test.fail_msg("a sound file: $harm"); return false }
             if !is_sound(db.cache) { std.test.fail_msg("the cache is wrong about itself"); return false }
             std.sys.Clock.sleep(std.time.millis(t.pick(3).to_i64()))
             round += 1
         }
-        let wrong_old = unlike(old, m, was, log)?
+        let wrong_old = if !old.verify()?.is_empty() { "damage in it" } else { unlike(old, m, was, log)? }
         if !wrong_old.is_empty() { std.test.fail_msg("format 1: $wrong_old"); return false }
     }
-    let db = start("/r.clot", false, Limits {})?
-    defer Db.close(move db)
-    let wrong = unlike(db, m, was, log)?
-    if !wrong.is_empty() { std.test.fail_msg("opened at the end: $wrong") }
-    wrong.is_empty()
+    for again in [false, true] {
+        // All indexes from the log alone.
+        if again { reindex_with("/r.clot", l)? }
+        let db = start("/r.clot", false, Limits {})?
+        defer Db.close(move db)
+        let wrong = if !db.verify()?.is_empty() { "damage in it" } else { unlike(db, m, was, log)? }
+        if !wrong.is_empty() { std.test.fail_msg("opened at the end, $again: $wrong"); return false }
+    }
+    true
 }
 
 test "random transactions: the same facts, refusals and past as the model has, in runs and in memory" {

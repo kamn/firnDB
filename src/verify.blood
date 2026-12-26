@@ -1,0 +1,216 @@
+/// A check of the whole file, which `open` doesn't do. The hashes find what the disk changed. What clot itself did wrong
+/// has hashes that are right, so the indexes are compared with the log too.
+namespace clot
+
+/// Something in the file that isn't as it was written, and about where.
+@derive(Eq, Show)
+pub struct Damage { pub at: u64, pub why: str }
+
+const MOST: u64 = 1000
+
+/// Reads the whole file, and changes nothing. It finds each damaged mark, frame and block of a run that is in use, and
+/// each difference between the log and its indexes, up to 1,000 of them. What needs a damaged part isn't compared.
+/// `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
+pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    let out: Vec<Damage> = []
+    let p = Part { from: 0, b: std.bytes.Bytes.new() }
+    let size = try { std.num.min(std.sys.Fs.size(db.fd)?, db.mark.end) } catch { e => fail Error.Io { what: "$e" } }
+    if size < db.mark.end { say(mut out, size, "the file ends before its last transaction does") }
+    let older = verify_marks(db, mut p, mut out)?
+    // For each order whether all its trees can be read.
+    let sound: Vec<bool> = [true, true, true]
+    let firsts = verify_runs(db, mut p, size, mut sound, mut out)?
+    let events = verify_log(db, mut p, older, firsts, sound[BY_TX], mut out)?
+    if events is .Some(want) && sound[BY_TX] {
+        for tree in [BY_ENTITY, BY_ATTR] {
+            if sound[tree] && verify_facts(db, tree, firsts, mut out)? != want {
+                say(mut out, db.mark.foot.at, "the facts by ${if tree == BY_ENTITY { "entity" } else { "attribute" }} are not the ones of the log")
+            }
+        }
+    }
+    out
+}
+
+priv fn say(mut out: Vec<Damage>, at: u64, why: str) { if out.len() < MOST { out.push(Damage { at, why: why.clone() }) } }
+
+/// Checks both slots, and gives the older mark.
+priv fn verify_marks(db: Db, mut p: Part, mut out: Vec<Damage>) -> Option<Mark> needs { std.sys.Fs } fails { Error } {
+    let b = part_at(mut p, db.fd, 0, DATA)?
+    let older: Option<Mark> = .None
+    for slot in [0u64, SLOT] {
+        let .Some(m) = read_mark(b, slot) else { say(mut out, slot, "a mark is damaged: to open the file again repairs it"); continue }
+        let (raw, last) = (bytes_of(m), bytes_of(db.mark))
+        if slot == db.slot { older = .Some(m.clone()) } else if raw.view_of() != last.view_of() { say(mut out, slot, "this is not the mark of the last transaction") }
+        for i in slot + raw.len()..std.num.min(slot + SLOT, b.len) { if b[i] != 0 { say(mut out, i, "unused bytes changed"); break } }
+    }
+    older
+}
+
+/// What there is in a tree. `sound`: nothing in it is wrong.
+priv struct Tree { sound: bool, n: u64, first: str, last: str }
+
+/// Checks each block of the runs in use, and what is known about each run. Gives the first transaction of each one, and
+/// of what is in memory.
+priv fn verify_runs(db: Db, mut p: Part, end: u64, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let firsts: Vec<u64> = []
+    for i in 0..db.runs.len() {
+        let r = db.runs[i].clone()
+        let (size, low, top, whole, first): (u64, u64, u64, bool, u64) = (0, std.u64.MAX, 0, true, 0)
+        for tree in 0..r.trees.len() {
+            let x = Tree { sound: true, n: 0, first: "", last: "" }
+            if r.trees[tree] is .Some(root) { verify_tree(db.fd, root, tree % PAST, "", .None, mut x, mut out)? }
+            if !x.sound { sound[tree % PAST] = false; whole = false; continue }
+            if tree % PAST != BY_ATTR { size += x.n }
+            if x.n == 0 { continue }
+            let (a, b) = (Reading { k: x.first, at: 0 }, Reading { k: x.last, at: 0 })
+            if tree == BY_TX { first = next_number(mut a) }
+            if tree % PAST == BY_ENTITY { low = std.num.min(low, next_number(mut a)); top = std.num.max(top, next_number(mut b)) }
+        }
+        if whole && (size != r.size || low != r.low || top != r.top || first == 0) { say(mut out, r.at, "the list of runs is wrong about what is in this one") }
+        firsts.push(first)
+        // A reindex can leave several in one.
+        if i > 0 && db.runs[i - 1].at == r.at { continue }
+        if r.at >= end || end_of_run(mut p, db.fd, r.at, end)? is .None { say(mut out, r.at, "the length of a run or its list of runs is damaged") }
+    }
+    firsts.push(db.covered + 1)
+    firsts
+}
+
+/// Checks a block and all below it. Its keys must be from `from` on and below `to`: who looks for one finds it by that.
+priv fn verify_tree(fd: std.os.Fd, l: Link, order: u64, from: view str, to: Option<view str>, mut x: Tree, mut out: Vec<Damage>) needs { std.sys.Fs } fails { Error } {
+    let n = try { load(fd, l)? } catch { Error.Corrupt { at, why } => { x.sound = false; say(mut out, at, why); return }, e => fail e }
+    let count = n.keys.ends.len()
+    for i in 0..count {
+        let k = key_at(n.keys, i)
+        if i < n.links.len() {
+            let next: Option<view str> = if i + 1 < count { .Some(key_at(n.keys, i + 1)) } else { to }
+            verify_tree(fd, n.links[i], order, if i == 0 { from } else { k }, next, mut x, mut out)?
+            continue
+        }
+        if (x.n > 0 && !(x.last < k)) || k < from || (to is .Some(y) && !(k < y)) || !is_key(k, order) {
+            x.sound = false
+            say(mut out, l.at, "a block of an index has a key that can't be there")
+            return
+        }
+        if x.n == 0 { x.first = k.to_owned() }
+        x.last = k.to_owned()
+        x.n += 1
+    }
+}
+
+/// The run that has transaction `t`, or how many there are if it is in memory.
+priv fn run_of(firsts: Vec<u64>, t: u64) -> u64 { let i = firsts.len() - 1; while i > 0 && firsts[i] > t { i -= 1 }; i }
+
+/// The run, or the memory, that each source of `walks` is.
+priv fn owners(db: Db, trees: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for tree in trees { for r in 0..db.runs.len() { if db.runs[r].trees[tree] is .Some(_) { out.push(r) } } }
+    for _tree in trees { out.push(db.runs.len()) }
+    out
+}
+
+/// Adds the beginning or the end of a fact to `sum`. Two sets of these have the same sum only if they are the same.
+priv fn count_in(mut sum: [u64; 4], e: u64, a: u64, v: Value, t: u64, i: u64, add: bool) {
+    let k: Vec<u8> = Vec.with_capacity(64)
+    push_number(mut k, e)
+    push_number(mut k, a)
+    push_value(mut k, v)
+    for n in [t, i] { push_number(mut k, n) }
+    k.push(if add { 1 } else { 0 })
+    let h = four(std.hash.blake3(k.view_of()))
+    for j in 0..4u64 { sum[j] = sum[j].wrapping_add(h[j]) }
+}
+
+/// Checks each frame, and that the index of transactions and the last list of runs say the same as the log. Gives the
+/// sum of what began and ended, if all could be read. `guided`: the index tells where each frame is, so that those after
+/// a damaged one are checked too.
+priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, guided: bool, mut out: Vec<Damage>) -> Option<[u64; 4]> needs { std.sys.Fs } fails { Error } {
+    let (sum, whole, led): ([u64; 4], bool, bool) = ([0u64; 4], true, guided)
+    let schemas: Vec<Schema> = [Schema { t: 0, attrs: [] }]
+    let top: u64 = 0
+    let m = genesis(db.mark.old)
+    let keys = walks(db, [BY_TX], 0, "")
+    let owner = owners(db, [BY_TX])
+    // The older mark stands for a transaction too.
+    let known = older is .None || (older is .Some(o) && o.t == 0 && o.hash == m.hash)
+    while m.t < db.mark.t {
+        let t = m.t + 1
+        let key: Option<(str, u64)> = if led { next_raw(mut keys)? } else { .None }
+        let spot: Option<Spot> = if key is .Some((k, _)) { .Some(read_spot(k)) } else { .None }
+        // Not if it is none in the log.
+        if spot is .Some(s) && (s.t != t || s.from < m.end || s.from > db.mark.end || s.len > db.mark.end - s.from) { spot = .None }
+        let at = if spot is .Some(s) { s.from } else { frame_after(mut p, db.fd, m, db.mark.end)? ?? m.end }
+        let .Some((tx, next)) = frame_in(mut p, db.fd, Mark { end: at, ..m }, db.mark.end)? else {
+            say(mut out, at, "transaction $t is damaged")
+            whole = false
+            let .Some(s) = spot else { return .None }
+            let h: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { h[i] = ((s.hash[i / 8] >> (8 * (i % 8))) & 255).to_u8() }
+            m = Mark { t, end: at + s.len, hash: h, ..m }
+            continue
+        }
+        m = next.clone()
+        if led && !(key is .Some((k, from)) && k == spot_key(Spot { t, at: tx.at, from: at, len: m.end - at, hash: four(m.hash) }) && owner[from] == run_of(firsts, t)) {
+            say(mut out, at, "transaction $t is not in the index as it is in the log")
+            led = false
+        }
+        let _ = add_attrs(mut schemas, tx.attrs, t)
+        for i in 0..tx.datoms.len() {
+            let d = tx.datoms[i].clone()
+            if whole && (d.e == 0 || d.a >= schemas[schemas.len() - 1].attrs.len()) { say(mut out, at, "transaction $t has a fact of no entity or no attribute") }
+            top = std.num.max(top, d.e)
+            count_in(mut sum, d.e, d.a, d.v, t, i, d.add)
+        }
+        if older is .Some(o) && o.t == t { known = o.hash == m.hash && o.end >= m.end }
+        if t == db.covered && whole {
+            let l = db.mark.foot
+            let want = foot_of(m, tx.at, top, schemas, db.runs)
+            if l.len != want.len() || part_at(mut p, db.fd, l.at, l.len)? != std.bytes.of_str(want).view_of() { say(mut out, l.at, "the last list of runs is damaged, or it says something else than the log") }
+        }
+    }
+    if led && next_raw(mut keys)? is .Some(_) { say(mut out, db.mark.end, "the index has transactions that are not in the log") }
+    if m.hash != db.mark.hash { say(mut out, m.end, "transaction ${m.t} is not the one that was acknowledged") }
+    if whole && !known { say(mut out, db.slot, "the older mark is not one of this log") }
+    if whole { .Some(sum) } else { .None }
+}
+
+/// Checks that each fact stands where readers look for it, and gives the sum of what began and ended.
+///
+/// That sum is the same for a fact that is taken for one of the past, and it can't tell which end is whose. So each fact
+/// must have its one right place: a fact without an end, or whose end came in a later run, is live in the run of its
+/// beginning, and that end is live in its own run. A fact that ended in the same run is past there, once and with its
+/// end. And the times of one fact follow each other, which is also why each transaction of the log follows from the ones
+/// before.
+priv fn verify_facts(db: Db, tree: u64, firsts: Vec<u64>, mut out: Vec<Damage>) -> [u64; 4] needs { std.sys.Fs } fails { Error } {
+    let sum: [u64; 4] = [0u64; 4]
+    let m = walks(db, [tree, PAST + tree], 0, "")
+    let owner = owners(db, [tree, PAST + tree])
+    // The last fact, where it is, and when it ended.
+    let was = Hit { e: 0, i: 0, f: Fact { a: 0, v: .Bool { b: false }, t: 0, add: true } }
+    let (from, end): (u64, Option<(u64, u64)>) = (0, .None)
+    while next_raw(mut m)? is .Some((k, i)) {
+        let live = i < m.live || i == m.runs.len()
+        let r = Reading { k, at: 0 }
+        let h = read_key(mut r, tree == BY_ENTITY)
+        let over: Option<(u64, u64)> = if r.at < k.len() { .Some((next_number(mut r), next_number(mut r))) } else { .None }
+        let (x, y) = both_keys(h, over)
+        let right = k == (if tree == BY_ENTITY { x } else { y })
+        if over is .Some(o) {
+            count_in(mut sum, h.e, h.f.a, h.f.v, o.0, o.1, false)
+            right = right && (h.f.t, h.i) < o && run_of(firsts, o.0) == owner[i]
+        }
+        if end is .None && over is .Some(_) && h == was {
+            right = right && live && owner[i] != from
+        } else {
+            count_in(mut sum, h.e, h.f.a, h.f.v, h.f.t, h.i, true)
+            right = right && live == (over is .None) && run_of(firsts, h.f.t) == owner[i]
+            if h.e == was.e && h.f.a == was.f.a && h.f.v == was.f.v { right = right && (end is .Some(o) && o < (h.f.t, h.i)) }
+            from = owner[i]
+        }
+        if !right { say(mut out, if i < m.runs.len() { m.runs[i].root.at } else { db.mark.end }, "a fact of entity ${h.e} from transaction ${h.f.t} is not where it must be in an index") }
+        was = move h
+        end = over
+    }
+    sum
+}

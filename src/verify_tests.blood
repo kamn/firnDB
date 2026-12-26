@@ -1,0 +1,409 @@
+/// `verify` finds each damaged byte and each mistake in an index, and `reindex` brings back all that is in the log.
+namespace clot
+
+priv fn put_byte(db: Db, at: u64, x: u8) needs { std.sys.Fs } fails { std.sys.IoError } { let _ = std.sys.Fs.write_at(db.fd, at, [x])? }
+
+/// The bytes that nobody reads any more: in runs that were merged into others.
+priv fn unused(db: Db, good: Vec<u8>) -> Vec<bool> {
+    let out = padded([], DATA, false)
+    while out.len() < good.len() {
+        let from = out.len()
+        let n = u64_at(good.view_of(), from)
+        out = if n < IS_RUN { padded(out, from + n + FRAME_EXTRA, false) } else { padded(out, from + 8 + (n - IS_RUN), !db.runs.any { r => r.at == from }) }
+    }
+    out
+}
+
+/// Every byte of the part `part` of four, damaged in three ways under an open handle, which is told of all but the unused.
+priv fn assert_each_byte_reported(part: u64, old: bool) needs { std.test.Asserts } fails { Error, std.sys.IoError } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        if old { old_file("/b.clot")? }
+        let db = start("/b.clot", !old, small())?
+        defer Db.close(move db)
+        busy(mut db)?
+        let good = std.sys.Fs.read("/b.clot")?
+        let spare = unused(db, good)
+        assert db.verify()?.is_empty() && (old || (db.runs.len() == 2 && spare.contains(true)))
+        for i in 0..good.len() {
+            if i % 4 != part || (i < DATA && i % SLOT > 200 && i % SLOT != SLOT - 1 && i % 64 > 3) { continue }
+            for x in [1u8, 128, 255] {
+                put_byte(db, i, good[i] ^ x)?
+                let said = db.verify()?
+                if said.is_empty() != spare[i] || !said.all({ d => d.at <= i && d.at + 3000 > i }) { std.test.fail_msg("byte $i ^ $x, unused: ${spare[i]}: $said") }
+            }
+            put_byte(db, i, good[i])?
+        }
+        assert db.verify()?.is_empty() && std.sys.Fs.read("/b.clot")? == good
+    }
+}
+
+test "verify reports each damaged byte, 1 of 4" { assert_each_byte_reported(0, false)? }
+test "verify reports each damaged byte, 2 of 4" { assert_each_byte_reported(1, false)? }
+test "verify reports each damaged byte, 3 of 4" { assert_each_byte_reported(2, false)? }
+test "verify reports each damaged byte, 4 of 4" { assert_each_byte_reported(3, false)? }
+test "verify reports each damaged byte of a file of format 1" { for part in 0..4u64 { assert_each_byte_reported(part, true)? } }
+
+priv fn reindex_said(path: str, l: Limits) -> str needs { std.sys.Fs } { try { reindex_with(path, l)?; "" } catch { e => "$e" } }
+
+/// Damage of any byte: `reindex` repairs it, or it is in the log and is refused.
+priv fn assert_each_byte_reindexed(part: u64) needs { std.test.Asserts } fails { Error, std.sys.IoError } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let runs: Vec<(u64, u64)> = []
+        {
+            let db = start("/b.clot", true, small())?
+            defer Db.close(move db)
+            busy(mut db)?
+        }
+        let good = std.sys.Fs.read("/b.clot")?
+        let at = DATA
+        while at < good.len() { let n = u64_at(good.view_of(), at); let next = at + (if n < IS_RUN { n + FRAME_EXTRA } else { n - IS_RUN + 8 }); if n >= IS_RUN { runs.push((at, next)) }; at = next }
+        std.sys.Fs.write("/d.clot", good)?
+        let want = opened_answers("/d.clot", 0)?
+        let met: Vec<u64> = [0, 0, 0]
+        for i in 0..good.len() {
+            if i % 4 != part || (i < DATA && i % SLOT >= 136) { continue }
+            let b = good.clone()
+            b[i] = b[i] ^ [1u8, 128, 255][(i / 4) % 3]
+            std.sys.Fs.write("/d.clot", b)?
+            let said = reindex_said("/d.clot", small())
+            if i >= DATA && !runs.any({ r => r.0 <= i && i < r.1 }) {
+                if !said.starts_with("Error.Corrupt") || std.sys.Fs.read("/d.clot")? != b { std.test.fail_msg("byte $i of the log: $said") }
+                met[0] += 1
+                continue
+            }
+            met[if i < DATA { 1 } else { 2 }] += 1
+            if !said.is_empty() { std.test.fail_msg("byte $i: $said"); return }
+            let db = start("/d.clot", false, small())?
+            defer Db.close(move db)
+            let odd = db.verify()?
+            if !odd.is_empty() || answers(db) != want { std.test.fail_msg("byte $i, afterwards: $odd") }
+            // Nothing that was there is written over but the marks.
+            if i % 5 == 0 { let now = std.sys.Fs.read("/d.clot")?; assert now.slice(DATA, b.len()) == b.slice(DATA, b.len()) && now.len() > b.len() }
+        }
+        assert met[0] > 500 && met[1] > 60 && met[2] > 1500
+    }
+}
+
+test "reindex repairs each damaged byte of a run and refuses one of the log, 1 of 4" { assert_each_byte_reindexed(0)? }
+test "reindex repairs each damaged byte of a run and refuses one of the log, 2 of 4" { assert_each_byte_reindexed(1)? }
+test "reindex repairs each damaged byte of a run and refuses one of the log, 3 of 4" { assert_each_byte_reindexed(2)? }
+test "reindex repairs each damaged byte of a run and refuses one of the log, 4 of 4" { assert_each_byte_reindexed(3)? }
+
+test "verify goes on after damage, and finds all of it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/b.clot", true, small())?
+        defer Db.close(move db)
+        busy(mut db)?
+        let good = std.sys.Fs.read("/b.clot")?
+        // In all trees but the one of the transactions a leaf, and frames next to each other and apart.
+        let want: Vec<u64> = []
+        for r in db.runs { for tree in [BY_ENTITY, BY_ATTR] { if r.trees[tree] is .Some(l) { let links = load(db.fd, l)?.links; want.push(if links.is_empty() { l.at } else { links[0].at }) } } }
+        for t in [2u64, 3, 6, 11] { want.push(spot_of(db, t)?.from) }
+        for at in want { put_byte(db, at + 50, good[at + 50] ^ 4)? }
+        let got: Vec<u64> = db.verify()?.map { d => d.at }
+        got.sort()
+        want.sort()
+        assert got == want && want.len() == 8
+        // Without the index of transactions the way ends at the first of those frames.
+        let .Some(l) = db.runs[0].trees[BY_TX] else { fail Error.Exists }
+        put_byte(db, l.at + 10, good[l.at + 10] ^ 4)?
+        let less: Vec<u64> = db.verify()?.map { d => d.at }
+        assert less.contains(l.at) && less.contains(want[0]) && less.len() == 6
+        // Then runs are passed over by the hash of the last frame.
+        for at in want { put_byte(db, at + 50, good[at + 50])? }
+        assert db.verify()?.map({ d => d.at }) == [l.at]
+        std.sys.Fs.truncate(db.fd, 9000)?
+        assert !db.verify()?.is_empty()
+        std.sys.Fs.truncate(db.fd, 100)?
+        assert !db.verify()?.is_empty()
+    }
+}
+
+// ---- Mistakes in an index, with hashes that are right ----
+
+priv struct Mistake { name: str, says: str, make: fn(mut Db) -> () }
+
+priv fn keys_of(s: std.BTreeSet<str>) -> Vec<str> { let out: Vec<str> = []; let w = walk(s, ""); while has_key(mut w) { out.push(key_at(w.block, w.i).to_owned()); w.i += 1 }; out }
+
+priv fn keys_that_end(s: std.BTreeSet<str>, ended: bool) -> Vec<str> { keys_of(s).filter { k => ends_alone(k, true) == ended } }
+
+/// The first fact in memory that is live and has no end, or is an end by itself.
+priv fn first_live(db: Db, ended: bool) -> (Hit, Option<(u64, u64)>) { read_all(keys_that_end(db.tail.live.by_entity, ended)[0], true) }
+
+priv fn lose_fact(mut db: Db) { let (h, end) = first_live(db, false); take_keys(mut db.tail.live, h, end) }
+priv fn lose_by_entity(mut db: Db) { let (h, end) = first_live(db, false); let _ = db.tail.live.by_entity.remove(both_keys(h, end).0) }
+priv fn lose_by_attr(mut db: Db) { let (h, end) = first_live(db, false); let _ = db.tail.live.by_attr.remove(both_keys(h, end).1) }
+priv fn lose_end(mut db: Db) { let (h, end) = first_live(db, true); take_keys(mut db.tail.live, h, end) }
+priv fn lose_past(mut db: Db) { let (h, end) = read_all(keys_of(db.tail.past.by_entity)[0], true); take_keys(mut db.tail.past, h, end) }
+priv fn one_more(mut db: Db) { put_keys(mut db.tail.live, fact_of(3, 7, text("more"), db.covered + 1, 9), .None) }
+priv fn past_for_live(mut db: Db) { let (h, end) = first_live(db, false); take_keys(mut db.tail.live, h, end); put_keys(mut db.tail.past, h, end) }
+priv fn live_for_past(mut db: Db) { let (h, end) = read_all(keys_of(db.tail.past.by_entity)[0], true); take_keys(mut db.tail.past, h, end); put_keys(mut db.tail.live, h, end) }
+priv fn past_and_live(mut db: Db) { let (h, _) = read_all(keys_of(db.tail.past.by_entity)[0], true); put_keys(mut db.tail.live, h, .None) }
+priv fn end_in_past(mut db: Db) { let (h, end) = first_live(db, true); take_keys(mut db.tail.live, h, end); put_keys(mut db.tail.past, h, end) }
+priv fn end_twice(mut db: Db) { let (h, end) = first_live(db, true); put_keys(mut db.tail.past, h, end) }
+/// A fact that is in a run already.
+priv fn copy_of_old(mut db: Db) { put_keys(mut db.tail.live, fact_of(2, 0, text("bo@x"), 3, 0), .None) }
+priv fn other_time(mut db: Db) { let (h, end) = first_live(db, false); take_keys(mut db.tail.live, h, end); put_keys(mut db.tail.live, Hit { i: h.i + 1, ..h }, end) }
+priv fn other_end(mut db: Db) { let (h, end) = first_live(db, true); take_keys(mut db.tail.live, h, end); let x = end ?? (0, 0); put_keys(mut db.tail.live, h, .Some((x.0, x.1 + 1))) }
+/// Two ends of one value change places: all that began and ended is there.
+priv fn crossed(mut db: Db) {
+    let pairs: Vec<(Hit, Option<(u64, u64)>)> = keys_of(db.tail.past.by_entity).map { k => read_all(k, true) }
+    for i in 1..pairs.len() {
+        let (a, b) = (pairs[i - 1].0.clone(), pairs[i].0.clone())
+        if a.e != b.e || a.f.v != b.f.v { continue }
+        take_keys(mut db.tail.past, a, pairs[i - 1].1)
+        take_keys(mut db.tail.past, b, pairs[i].1)
+        put_keys(mut db.tail.past, a, pairs[i].1)
+        put_keys(mut db.tail.past, b, pairs[i - 1].1)
+        return
+    }
+}
+priv fn long_number(mut db: Db) { let (h, _) = first_live(db, false); let k = both_keys(h, .None).0; let _ = db.tail.live.by_entity.remove(k); let _ = db.tail.live.by_entity.insert("\u{2}\u{0}${k[1..k.len()]}") }
+priv fn lose_tx(mut db: Db) { let k = keys_of(db.tail.txs)[1].clone(); let _ = db.tail.txs.remove(k) }
+priv fn tx_too_many(mut db: Db) { let _ = db.tail.txs.insert(spot_key(Spot { t: db.mark.t + 1, at: 0, from: DATA, len: 5, hash: [1u64; 4] })) }
+priv fn change_spot(mut db: Db, change: fn(mut Spot) -> ()) { let k = keys_of(db.tail.txs)[1].clone(); let s = read_spot(k); let _ = db.tail.txs.remove(k); change(mut s); let _ = db.tail.txs.insert(spot_key(s)) }
+priv fn tx_time(mut db: Db) { change_spot(mut db, { s => s.at += 1 }) }
+priv fn tx_place(mut db: Db) { change_spot(mut db, { s => s.from = std.u64.MAX }) }
+priv fn tx_length(mut db: Db) { change_spot(mut db, { s => s.len = std.u64.MAX }) }
+priv fn tx_hash(mut db: Db) { change_spot(mut db, { s => s.hash[3] = 5 }) }
+priv fn wrong_top(mut db: Db) { db.top -= 1 }
+priv fn wrong_time(mut db: Db) { db.at += 1 }
+priv fn wrong_schema(mut db: Db) { db.schemas[0].attrs = []; db.schemas[1].t += 1 }
+priv fn wrong_low(mut db: Db) { db.runs[0].low += 1 }
+priv fn wrong_high(mut db: Db) { db.runs[0].top -= 1 }
+priv fn wrong_size(mut db: Db) { db.runs[0].size += 1 }
+priv fn wrong_place(mut db: Db) { db.runs[0].at += 1 }
+priv fn far_place(mut db: Db) { db.runs[0].at = std.u64.MAX }
+
+/// One run, and in memory facts of each sort: live, ended there, ended there twice, and ends of facts that are in the run.
+priv fn sorts(path: str) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start(path, true, Limits {})?
+    errdefer Db.close(move db)
+    let _ = db.declare(schema().slice(0, 9))?
+    for e in 1..4u64 { let _ = db.transact(user(e, ["ana", "bo", "cy"][e - 1]))? }
+    let tags: Vec<Op> = [add(1, "task/tag", text("a"))]
+    // So that this run is larger than the next one, and stays.
+    for i in 0..40u64 { tags.push(add(2, "task/tag", text("$i"))) }
+    let _ = db.transact(tags)?
+    db.limits.facts = 1
+    make_ready(mut db)?
+    db.limits = Limits { facts: 1000, block: 100 }
+    let _ = db.transact([add(9, "task/tag", text("x")), add(9, "task/percent", int(1)), del(1, "task/tag", text("a"))])?
+    let _ = db.transact([del(9, "task/tag", text("x")), add(9, "task/percent", int(2))])?
+    let _ = db.transact([add(9, "task/tag", text("x")), add(2, "user/name", text("Bo"))])?
+    let _ = db.transact([del(9, "task/tag", text("x")), add(8, "flag", .Bool { b: true })])?
+    db
+}
+
+const PLACE: str = "not where it must be"
+const SUM: str = "are not the ones of the log"
+const LIST: str = "the last list of runs"
+const TX: str = "is not in the index as"
+const WHAT: str = "wrong about what"
+const LENGTH: str = "the length of a run"
+
+priv fn oops(name: str, says: str, make: fn(mut Db) -> ()) -> Mistake { Mistake { name: name.clone(), says: says.clone(), make } }
+
+test "a mistake of clot in an index is reported, in memory and in a run, and reindex mends it" {
+    let cases = [oops("nothing", "", { _db => }),
+        oops("a fact lost", SUM, lose_fact), oops("a fact lost by entity", "by entity $SUM", lose_by_entity), oops("a fact lost by attribute", "by attribute $SUM", lose_by_attr),
+        oops("an end lost", SUM, lose_end), oops("an ended fact lost", SUM, lose_past), oops("a fact too many", SUM, one_more),
+        oops("past for live", PLACE, past_for_live), oops("live for past", PLACE, live_for_past), oops("past and live", PLACE, past_and_live),
+        oops("an end in the past", PLACE, end_in_past), oops("an end twice", PLACE, end_twice), oops("a copy of an old fact", PLACE, copy_of_old),
+        oops("another place", SUM, other_time), oops("another end", SUM, other_end), oops("crossed", PLACE, crossed), oops("a long number", PLACE, long_number),
+        oops("a transaction lost", TX, lose_tx), oops("a transaction too many", "not in the log", tx_too_many),
+        oops("its time", TX, tx_time), oops("its place", TX, tx_place), oops("its length", TX, tx_length), oops("its hash", TX, tx_hash),
+        oops("highest entity", LIST, wrong_top), oops("last time", LIST, wrong_time), oops("attributes", LIST, wrong_schema),
+        oops("lowest", WHAT, wrong_low), oops("highest", WHAT, wrong_high), oops("size", WHAT, wrong_size),
+        oops("place of a run", LENGTH, wrong_place), oops("far place", LENGTH, far_place)]
+    for c in cases { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let want: Vec<str> = []
+        {
+            let db = sorts("/m.clot")?
+            defer Db.close(move db)
+            assert db.runs.len() == 1 && db.tail.past.by_entity.len() == 3 && db.verify()?.is_empty()
+            want = answers(db)
+            let change = c.make
+            change(mut db)
+            let said = "${db.verify()?}"
+            if c.says != LIST && ((said == "[]") != (c.name == "nothing") || !said.contains(c.says)) { std.test.fail_msg("${c.name}, in memory: $said") }
+            // The next run has what is in memory now, with hashes that are right.
+            db.limits.facts = 1
+            make_ready(mut db)?
+            assert db.runs.len() == 2
+            let then = "${db.verify()?}"
+            // Who writes a run drops a key that comes twice.
+            if c.name == "an end twice" { continue }
+            if (then == "[]") != (c.name == "nothing") || !then.contains(c.says) { std.test.fail_msg("${c.name}, in a run: $then") }
+        }
+        {
+            let db = start("/m.clot", false, small())?
+            defer Db.close(move db)
+            assert db.verify()?.is_empty() == (c.name == "nothing")
+        }
+        assert reindex_said("/m.clot", small()) == ""
+        let db = start("/m.clot", false, small())?
+        defer Db.close(move db)
+        assert db.verify()?.is_empty() && answers(db) == want
+    } }
+}
+
+test "a key that can't be read, or where nobody finds it, is reported and not read" {
+    let keys = ["\u{1}\u{3}\u{7}", "\u{b}\u{1}\u{1}\u{1}", "\u{1}\u{1}\u{1}\u{1}\u{4}abc", "\u{1}\u{1}\u{1}\u{1}\u{4}abc\u{0}", "\u{1}\u{1}\u{1}\u{1}\u{6}", "\u{1}\u{1}\u{1}\u{1}\u{0}\u{1a}", "\u{1}\u{1}\u{1}\u{1}\u{5}\u{11}\u{1}", "\u{1}"]
+    let good = both_keys(fact_of(1, 1, text("x"), 1, 0), .None).0
+    assert is_key(good, BY_ENTITY) && !is_key(good, BY_TX) && !is_key("$good\u{1}\u{1}", BY_ENTITY) && !is_key("", BY_ENTITY) && !is_key(good[0..good.len() - 1], BY_ENTITY)
+    for k in keys { assert !is_key(k, BY_ENTITY) && !is_key(k, BY_ATTR) && !is_key(k, BY_TX) }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let names: Vec<str> = []
+        for i in 1..9u64 { names.push(both_keys(fact_of(i, 1, text("x"), 1, 0), .None).0.clone()) }
+        // Two leaves, and the key above the second one: as it is, and a little too low or too high for it.
+        for (n, sound) in [(5u64, true), (4, false), (6, false)] {
+            let w = write_run(fd, 0, 1000)
+            for k in names.slice(0, 4) { put_key(mut w, k)? }
+            shut(mut w, 0)?
+            for k in names.slice(4, 8) { put_key(mut w, k)? }
+            w.levels[0].from = both_keys(fact_of(n, 1, text("x"), 1, 0), .None).0
+            let .Some(root) = finish(mut w)? else { fail Error.Exists }
+            let x = Tree { sound: true, n: 0, first: "", last: "" }
+            let out: Vec<Damage> = []
+            verify_tree(fd, root, BY_ENTITY, "", .None, mut x, mut out)?
+            assert x.sound == sound && out.len() == (if sound { 0 } else { 1 }) && (!sound || x.n == 8)
+        }
+    }
+}
+
+// ---- Reindexing, and what stops it ----
+
+/// Damages the list of runs that the best mark names.
+priv fn bad_foot(mut b: Vec<u8>) { let i = (read_mark(b.view_of(), best_at(b)) ?? genesis(false)).foot.at + 5; b[i] = b[i] ^ 255 }
+/// Damages a leaf of the last run.
+priv fn bad_leaf(mut b: Vec<u8>) { let i = DATA; while i < b.len() { let n = u64_at(b.view_of(), i); if n >= IS_RUN { b[i + 20] = b[i + 20] ^ 255; return }; i += n + FRAME_EXTRA } }
+/// A cut while the older mark was written, on top of it.
+priv fn foot_and_mark(mut b: Vec<u8>) { bad_foot(mut b); let i = SLOT - best_at(b) + 60; b[i] = b[i] ^ 255 }
+priv fn foot_and_best_mark(mut b: Vec<u8>) { bad_foot(mut b); torn_mark(mut b) }
+priv fn foot_and_torn_run(mut b: Vec<u8>) { bad_foot(mut b); torn_run(mut b) }
+priv fn foot_and_run(mut b: Vec<u8>) { bad_foot(mut b); run_and_torn_mark(mut b) }
+priv fn foot_and_torn_frame(mut b: Vec<u8>) { bad_foot(mut b); torn_frame(mut b) }
+/// Transaction 8 is there, and its mark isn't.
+priv fn foot_and_frame(mut b: Vec<u8>) {
+    let best = read_mark(b.view_of(), best_at(b)) ?? genesis(false)
+    bad_foot(mut b)
+    b.push_bytes(frame(best.hash, Tx { t: 8, at: 0, attrs: [], datoms: [Datom { e: 1, a: 1, v: text("t7"), add: false }, Datom { e: 1, a: 1, v: text("t8"), add: true }] }).view_of())
+}
+
+/// A file with seven transactions in several runs and in memory, as `change` makes it.
+priv fn reindex_setup(change: fn(mut Vec<u8>) -> ()) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    cut_setup(tiny(), false)?
+    cut_run(tiny())?
+    let b = std.sys.Fs.read("/db/c.clot")?
+    change(mut b)
+    std.sys.Fs.write("/db/c.clot", b)?
+}
+
+priv fn reindex_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    try { reindex_with("/db/c.clot", tiny())? } catch { e => fail io(e) }
+    std.sys.Fs.write("/done", [1u8])?
+    let db = try { start("/db/c.clot", false, tiny())? } catch { e => fail io(e) }
+    defer Db.close(move db)
+    let t = try { db.transact([add(1, "user/name", text("t${db.t() + 1}"))])? } catch { e => fail io(e) }
+    std.sys.Fs.write(ACK, [t.to_u8()])?
+}
+
+/// Until `reindex` returned, the file opens or it can be asked again. From then on it opens. Nothing is lost.
+priv fn reindex_verify() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let (acked, done) = (std.sys.Fs.read(ACK)?[0].to_u64(), std.sys.Fs.exists("/done")?)
+    try {
+        try { let db = start("/db/c.clot", false, tiny())?; Db.close(move db) } catch { Error.Corrupt { at, why } => if done { fail Error.Corrupt { at, why } }, e => fail e }
+        if !done { reindex_with("/db/c.clot", tiny())? }
+        let db = start("/db/c.clot", false, tiny())?
+        defer Db.close(move db)
+        let right = db.t() >= acked && db.t() <= std.num.max(acked, 8) + 1 && is_whole(db)? && db.verify()?.is_empty()
+        let _ = db.declare(schema())?
+        right && is_whole(db)? && db.verify()?.is_empty()
+    } catch { e => { let _: Error = e; false } }
+}
+
+priv layer Reindexes(change: fn(mut Vec<u8>) -> ()): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { reindex_setup(change)? }
+    fn run() fails { std.sys.IoError } { reindex_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { reindex_verify()? }
+}
+
+test "a power cut at any write or flush of reindex loses nothing, and it can be done again" {
+    for c in [Left { name: "nothing wrong", change: as_it_is }, Left { name: "list of runs", change: bad_foot }, Left { name: "leaf", change: bad_leaf }] {
+        swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Reindexes(c.change) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+test "a power cut while reindex repairs what an earlier cut left" {
+    for c in [Left { name: "older mark", change: foot_and_mark }, Left { name: "best mark", change: foot_and_best_mark }, Left { name: "torn run", change: foot_and_torn_run }] {
+        swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Reindexes(c.change) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+test "a power cut while reindex takes over or cuts off what has no mark" {
+    for c in [Left { name: "run and mark", change: foot_and_run }, Left { name: "torn frame", change: foot_and_torn_frame }, Left { name: "frame", change: foot_and_frame }] {
+        swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Reindexes(c.change) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+
+test "a write, flush or read of reindex that fails is an error, and it can be done again" {
+    // Failed, by what it was: a write or flush, one after which the system drops what it had, a read.
+    let met: Vec<u64> = [0, 0, 0]
+    let want: Vec<str> = []
+    for kind in 0..3u64 { for at in 60..220u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        reindex_setup(bad_foot)?
+        let b = std.sys.Fs.read("/db/c.clot")?
+        std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
+        let said = reindex_said("/db/c.clot", tiny())
+        if !said.is_empty() { met[kind] += 1; assert said.starts_with("Error.Io") }
+        // It took off again what it had written.
+        if kind == 2 && !said.is_empty() { assert std.sys.Fs.read("/db/c.clot")?.len() == b.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if !said.is_empty() { assert reindex_said("/db/c.clot", tiny()) == "" }
+        let db = start("/db/c.clot", false, tiny())?
+        defer Db.close(move db)
+        let got = answers(db)
+        if want.is_empty() { want = got.clone() }
+        assert got == want && db.t() == 7 && is_whole(db)? && db.verify()?.is_empty()
+    } } }
+    // The ones before those are in the setup.
+    assert met == [30, 30, 36]
+}
+
+test "reindex refuses what it can't repair, and changes nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        // A log whose hashes are right and that doesn't follow, with a mark for it. A run is written before that is found.
+        let raw = new_file(false)
+        let last = genesis(false)
+        for t in 1..9u64 {
+            let d = Datom { e: std.num.min(t, 7), a: 0, v: int(t.to_i64() / 8), add: true }
+            let f = frame(last.hash, Tx { t, at: 7, attrs: if t == 1 { percent(9) } else { [] }, datoms: [d.clone(), Datom { e: if t == 8 { 6 } else { t }, a: 0, v: int(5), add: true }] })
+            raw.push_bytes(f.view_of())
+            last = Mark { t, end: last.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..last }
+        }
+        let b = raw.view_of().to_vec()
+        let m = bytes_of(last)
+        for i in 0..m.len() { b[i] = m.byte(i); b[SLOT + i] = m.byte(i) }
+        std.sys.Fs.write("/x.clot", b)?
+        assert reindex_said("/x.clot", tiny()).contains("transaction 8 does not follow") && std.sys.Fs.read("/x.clot")? == b
+        assert reindex_said("/none.clot", tiny()).starts_with("Error.Io") && !std.sys.Fs.exists("/none.clot")?
+        // Format 1 has no indexes, and stays as it is.
+        old_file("/o.clot")?
+        { let db = start("/o.clot", false, tiny())?; defer Db.close(move db); busy(mut db)?; assert db.verify()?.is_empty(); assert reindex_said("/o.clot", tiny()).starts_with("Error.Locked") }
+        let old = std.sys.Fs.read("/o.clot")?
+        assert reindex_said("/o.clot", tiny()) == "" && std.sys.Fs.read("/o.clot")? == old
+        old[old.len() - 5] = old[old.len() - 5] ^ 1
+        std.sys.Fs.write("/o.clot", old)?
+        assert reindex_said("/o.clot", tiny()).starts_with("Error.Corrupt") && std.sys.Fs.read("/o.clot")? == old
+        // A file without a transaction.
+        { let db = Db.create("/n.clot")?; Db.close(move db) }
+        let new = std.sys.Fs.read("/n.clot")?
+        assert reindex_said("/n.clot", tiny()) == "" && std.sys.Fs.read("/n.clot")? == new
+        // After a commit that failed nobody knows what is in the file.
+        let db = Db.open("/n.clot")?
+        defer Db.close(move db)
+        db.poisoned = true
+        assert (try { "${db.verify()?}" } catch { e => "$e" }).contains("Poisoned")
+    }
+}
