@@ -612,11 +612,14 @@ priv fn part_at(mut p: Part, fd: std.os.Fd, at: u64, len: u64) -> [u8] from { p 
     b[at - p.from..std.num.min(at - p.from + len, b.len)]
 }
 
-/// The frame at `prev.end` and its mark, if it is whole and follows `prev`.
-priv fn frame_in(mut p: Part, fd: std.os.Fd, prev: Mark, size: u64) -> Option<(Tx, Mark)> needs { std.sys.Fs } fails { Error } {
+/// The frame at `prev.end` and its mark, if it is whole, follows `prev`, and ends at `end` or before.
+priv fn frame_in(mut p: Part, fd: std.os.Fd, prev: Mark, end: u64) -> Option<(Tx, Mark)> needs { std.sys.Fs } fails { Error } {
     let head = part_at(mut p, fd, prev.end, 8)?
-    let len: u64 = if head.len < 8 { 0 } else { std.num.min(u64_at(head, 0), size) }
-    read_frame(part_at(mut p, fd, prev.end, std.num.min(len + FRAME_EXTRA, size - prev.end))?, prev)
+    if head.len < 8 || end - prev.end < FRAME_EXTRA { return .None }
+    let len = u64_at(head, 0)
+    // A damaged length must not bring the rest of the file into memory.
+    if len > end - prev.end - FRAME_EXTRA { return .None }
+    read_frame(part_at(mut p, fd, prev.end, len + FRAME_EXTRA)?, prev)
 }
 
 /// Where the frame that follows `prev` begins: behind it, or behind the runs after it. It is found by the hash that it

@@ -49,7 +49,8 @@ priv fn opened_answers(path: str, n: u64) -> Vec<str> needs { std.sys.Clock, std
 
 priv fn padded(v: Vec<bool>, size: u64, with: bool) -> Vec<bool> { let out = v.clone(); while out.len() < size { out.push(with) }; out }
 
-test "each damaged byte of a file with runs is repaired or reported, or nobody needs it" {
+/// Part `part` of three.
+priv fn assert_damage_is_met(part: u64) needs { std.test.Asserts } fails { Error, std.sys.IoError } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let roots: Vec<u64> = []
         {
@@ -78,9 +79,9 @@ test "each damaged byte of a file with runs is repaired or reported, or nobody n
         // Damage that `open` refused, that some answers were, that nothing said, and that a later change met.
         let (refused, said, silent, late): (u64, u64, u64, u64) = (0, 0, 0, 0)
         for i in 0..good.len() {
-            if i < DATA && i % SLOT > 136 && i % SLOT != SLOT - 1 { continue }
+            if i % 3 != part || (i < DATA && i % SLOT > 136 && i % SLOT != SLOT - 1) { continue }
             let b = good.clone()
-            b[i] = b[i] ^ [1u8, 128, 255][i % 3]
+            b[i] = b[i] ^ [1u8, 128, 255][i / 3 % 3]
             std.sys.Fs.write("/d.clot", b)?
             let got = try { opened_answers("/d.clot", 0)? } catch { Error.Corrupt { .. } => [], e => fail e }
             if got.is_empty() {
@@ -100,14 +101,18 @@ test "each damaged byte of a file with runs is repaired or reported, or nobody n
             if !odd_later.is_empty() { std.test.fail_msg("byte $i, later: $odd_later") }
         }
         // Most of what nothing said is in runs that were merged into others.
-        assert refused > 2000 && said > 3000 && silent > 1000 && silent < 4000 && late > 250
+        assert refused > 660 && said > 1000 && silent > 330 && silent < 1340 && late > 80
         for n in 0..good.len() {
-            if n > 136 && n < DATA && n % 512 != 0 { continue }
+            if n % 3 != part || (n > 136 && n < DATA && n % 512 > 2) { continue }
             std.sys.Fs.write("/d.clot", good.slice(0, n))?
             assert (try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }).starts_with("Error.Corrupt")
         }
     }
 }
+
+test "each damaged byte of a file with runs is repaired or reported, or nobody needs it, 1 of 3" { assert_damage_is_met(0)? }
+test "each damaged byte of a file with runs is repaired or reported, or nobody needs it, 2 of 3" { assert_damage_is_met(1)? }
+test "each damaged byte of a file with runs is repaired or reported, or nobody needs it, 3 of 3" { assert_damage_is_met(2)? }
 
 priv fn torn_run_and_mark(mut b: Vec<u8>) { torn_run(mut b); let i = SLOT - best_at(b) + 60; b[i] = b[i] ^ 255 }
 priv fn run_and_more(mut b: Vec<u8>) { whole_run(mut b); b.push(0) }

@@ -189,26 +189,44 @@ before it that are no larger, so there are few, and what a run took in stays in 
 - **Crash or damage?** Past the last mark, a bad frame is a commit that nobody was told about, and is cut off. Before
   it, a bad frame is lost data: `open` refuses and changes nothing.
 - **`open` doesn't check old history.** It checks the marks, the list of runs, and what was written after the last run. That
-  takes some milliseconds, whatever the size of the file. Damage further back is an `Error.Corrupt` for who reads it, since
-  each block of a run and each frame has its hash: never a wrong answer. But nobody hears of it until then. A `verify` that
-  reads the whole file doesn't exist yet, and neither does a way to make damaged runs again from the log. So don't throw an
-  older backup away because the file opens.
+  takes from some milliseconds to half a second, whatever the size of the file. Damage further back is an `Error.Corrupt` for
+  who reads it, since each block of a run and each frame has its hash: never a wrong answer. But nobody hears of it until then.
+- **`db.verify()` reads the whole file** and lists what is wrong and where: each damaged mark, transaction and block, and each
+  difference between the log and the runs, which would be a mistake of clot. It changes nothing. Run it before you throw an
+  older backup away: that the file opens is not enough. Runs that were merged into others are not checked, since nobody reads them.
+- **`Db.reindex(path)` repairs runs.** It makes all of them again from the log, for a file that doesn't open because its list of
+  runs is damaged, or where `verify` found damage in a run. Facts and `root()` stay the same, and after a crash it can be done
+  again. It can't repair the log: if a transaction is damaged it refuses, changes nothing, and you need a backup. The old runs
+  stay in the file unused, so it grows.
+
+```rust
+fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
+    let sound = try {
+        let db = clot.Db.open(path)?
+        defer clot.Db.close(move db)
+        db.verify()?.is_empty()          // else a list of `Damage { at, why }`
+    } catch { clot.Error.Corrupt { .. } => false, e => fail e }
+    if !sound { clot.Db.reindex(path)? } // fails with `Corrupt` if only a backup can help
+    sound
+}
+```
+
 - **Each frame has the BLAKE3 hash of the one before.** `db.root()` stands for the whole history. By default SQLite
   has [no checksums on its pages](https://www.sqlite.org/cksumvfs.html).
 - **After a failed flush** the handle stops for good, and `CommitUnknown` says that the commit may be there or not.
 - **Frames hold JSON**, so the data can be read without this program.
 - **A file from before runs** (format 1) opens and works as it did: `open` reads and checks all of it, all its facts are in
   memory, and older versions can still read it. It isn't converted. A new file is format 2, which older versions refuse.
-  `root()` is the same in both for the same facts.
+  `root()` is the same in both for the same facts. `verify` reads such a file once more, and `reindex` leaves it as it is.
 
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
 ([how they do it](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)). What can't be had in one file is
-their repair from other replicas: clot **finds** damage and doesn't mend it. Keep backups.
+their repair from other replicas: clot **finds** damage, and mends only what it can make again from the log. Keep backups.
 
 ## Tests
 
 `blood test` takes some seconds. It cuts the power before and after each write and flush (also while recovering),
-fails each write, flush and read, damages every byte of a file, cuts the file at each length, and compares random
+fails each write, flush and read, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
 that tries every value for every variable.
@@ -220,11 +238,12 @@ that tries every value for every variable.
   facts takes about 320 MB. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
   longer: mostly some 10 ms, and when it merges all runs 0.6 s with 2 million facts and 2.5 s with 10 million.
-- A lookup takes 15 to 40 microseconds, and `declare` 3 s for 2 million facts. In memory, as in format 1, it was 1 to 8
-  microseconds and 0.6 s.
+- A lookup takes 15 to 40 microseconds. In memory, as in format 1, it was 1 to 8.
+- With 2 million facts `verify` takes 3 s and `reindex` 11 s, in some 15 MB of memory. That `reindex` made a file of 394 MB
+  one of 664 MB.
 - A file is two to four times as large as one of format 1 with the same facts. Unused runs are never cleared away.
-- A damaged run also stops the commits that would merge it, until the file is restored from a backup.
-- `declare` checks every entity. It takes at most 1,000 reasons to refuse.
+- A damaged run also stops the commits that would merge it, until `reindex`.
+- `declare` checks all facts of the attributes that change, 0.3 s for a million. It takes at most 1,000 reasons to refuse.
 - Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
   doesn't know how many facts there are, so a query can be slower than it must be.
 - Nothing can be erased, which matters for personal data.

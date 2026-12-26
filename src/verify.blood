@@ -141,13 +141,14 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
         // Not if it is none in the log.
         if spot is .Some(s) && (s.t != t || s.from < m.end || s.from > db.mark.end || s.len > db.mark.end - s.from) { spot = .None }
         let at = if spot is .Some(s) { s.from } else { frame_after(mut p, db.fd, m, db.mark.end)? ?? m.end }
-        let .Some((tx, next)) = frame_in(mut p, db.fd, Mark { end: at, ..m }, db.mark.end)? else {
+        let end = if spot is .Some(s) { at + s.len } else { db.mark.end }
+        let .Some((tx, next)) = frame_in(mut p, db.fd, Mark { end: at, ..m }, end)? else {
             say(mut out, at, "transaction $t is damaged")
             whole = false
             let .Some(s) = spot else { return .None }
             let h: [u8; 32] = [0u8; 32]
             for i in 0..32u64 { h[i] = ((s.hash[i / 8] >> (8 * (i % 8))) & 255).to_u8() }
-            m = Mark { t, end: at + s.len, hash: h, ..m }
+            m = Mark { t, end, hash: h, ..m }
             continue
         }
         m = next.clone()
