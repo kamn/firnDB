@@ -1,0 +1,132 @@
+/// Pull: an entity as a map, in the shape that a pattern asks for.
+namespace clot
+
+priv const MAX_PATH: u64 = 1000
+
+priv enum Inner { None, Pattern { p: Vec<Pattern> }, Again { times: u64 } }
+
+/// `attr` is None for `:db/id`. `back`: from the value to the entities that have it.
+priv struct Pick { attr: Option<u64>, back: bool, name: str, limit: u64, default: Option<Cell>, inner: Inner }
+
+priv struct Pattern { all: bool, picks: Vec<Pick> }
+
+priv fn compile_pull(s: State, f: Form, line: u64) -> Pattern fails { Error } {
+    if s.history { fail bad(line, "(pull) has no meaning on a history: use a pattern") }
+    let .Vector { items, line: at } = f else { fail bad(line, "a pull pattern must be a [...]") }
+    if items.is_empty() { fail bad(at, "a pull pattern is empty") }
+    let p = Pattern { all: false, picks: [] }
+    for x in items {
+        if symbol(x) == "*" || x == (Form.Text { s: "*" }) || x == (Form.Keyword { s: "*" }) { p.all = true; continue }
+        let .Dict { items: kv, .. } = x else { p.picks.push(compile_pick(s, x, at)?); continue }
+        for i in 0..kv.len() / 2 {
+            let k = compile_pick(s, kv[2 * i], at)?
+            if !(k.attr is .Some(a) && s.attrs[a].kind == .Ref) { fail bad(at, ":${k.name} does not point to entities, so nothing can be nested in it") }
+            k.inner = match kv[2 * i + 1] {
+                .Int { n } => if n > 0 { .Again { times: n.to_u64() } } else { fail bad(at, "a recursion needs a number above 0") },
+                .Symbol { s: x } => if x == "..." { .Again { times: std.u64.MAX } } else { fail bad(at, "$x means nothing here") },
+                other => .Pattern { p: [compile_pull(s, other, at)?] },
+            }
+            p.picks.push(move k)
+        }
+    }
+    p
+}
+
+/// `:attr`, `:attr` with `_` before its name, `[:attr :as "x" :limit 5 :default 0]`, `(limit :attr 5)` or
+/// `(default :attr 0)`.
+priv fn compile_pick(s: State, f: Form, line: u64) -> Pick fails { Error } {
+    let items: Vec<Form> = match f {
+        .Vector { items: xs, .. } => xs.clone(),
+        .List { items: xs, .. } => if xs.len() == 3 && (symbol(xs[0]) == "limit" || symbol(xs[0]) == "default") { [xs[1].clone(), .Keyword { s: symbol(xs[0]) }, xs[2].clone()] } else { [] },
+        _ => [f.clone()],
+    }
+    if items.len() % 2 == 0 { fail bad(line, "a pull pattern has a part that is not an attribute with options") }
+    let .Keyword { s: full } = items[0] else { fail bad(line, "a pull pattern needs attributes, such as :user/name") }
+    let k = Pick { attr: .None, back: false, name: full.clone(), limit: std.u64.MAX, default: .None, inner: .None }
+    if full != "db/id" {
+        let attr = full.clone()
+        if s.attr_id(full) is .None {
+            let at: u64 = 0
+            for i in 0..full.len() { if full.byte(i) == '/' { at = i + 1 } }
+            if at < full.len() && full.byte(at) == '_' { attr = "${full[0..at]}${full[at + 1..full.len()]}"; k.back = true }
+        }
+        let a = attr_of(s, .Keyword { s: attr.clone() }, line)?
+        if k.back && s.attrs[a].kind != .Ref { fail bad(line, ":$attr does not point to entities, so it can't be followed back") }
+        k.attr = .Some(a)
+    }
+    for i in 0..items.len() / 2 {
+        let v = items[2 * i + 2].clone()
+        let .Keyword { s: option } = items[2 * i + 1] else { fail bad(line, "an option in a pull pattern must be a keyword") }
+        match option {
+            "as" => k.name = match v { .Text { s: x } => x.clone(), .Keyword { s: x } => x.clone(), _ => fail bad(line, ":as needs a text or a keyword") },
+            "default" => k.default = .Some(plain(v, line)?),
+            "limit" => k.limit = match v { .Nil => std.u64.MAX, .Int { n } => if n > 0 { n.to_u64() } else { fail bad(line, ":limit needs a number above 0, or nil") }, _ => fail bad(line, ":limit needs a number above 0, or nil") },
+            _ => fail bad(line, "a pull pattern has no option :$option"),
+        }
+    }
+    k
+}
+
+priv fn just_id(e: u64) -> Cell { .Dict { entries: [("db/id", .Ref { e })] } }
+
+/// `path` is the entities from the first one to this one's parent.
+priv fn pull_entity(s: State, p: Pattern, e: u64, path: Vec<u64>, mut m: Meter) -> Cell fails { Error } {
+    if path.len() > MAX_PATH { fail bad(0, "a pull is more than $MAX_PATH entities deep") }
+    let facts = s.facts(e)
+    let here = path.clone()
+    here.push(e)
+    let out: Vec<(str, Cell)> = []
+    if p.all {
+        out.push(("db/id", .Ref { e }))
+        for a in 0..s.attrs.len() {
+            if p.picks.any({ k => k.attr == .Some(a) && !k.back }) { continue }
+            let plain_pick = Pick { attr: .Some(a), back: false, name: s.attrs[a].name.clone(), limit: std.u64.MAX, default: .None, inner: .None }
+            if pull_pick(s, p, plain_pick, e, facts, here, mut m)? is .Some(c) { out.push((s.attrs[a].name.clone(), c)) }
+        }
+    }
+    for k in p.picks {
+        if k.attr is .None { if !p.all || k.name != "db/id" { out.push((k.name.clone(), .Ref { e })) }; continue }
+        if pull_pick(s, p, k, e, facts, here, mut m)? is .Some(c) { out.push((k.name.clone(), c)) }
+        else if k.default is .Some(d) { out.push((k.name.clone(), d.clone())) }
+    }
+    .Dict { entries: out }
+}
+
+/// What `k` finds at `e`, if anything. `p` is the pattern that `k` is in.
+priv fn pull_pick(s: State, p: Pattern, k: Pick, e: u64, facts: Vec<Fact>, here: Vec<u64>, mut m: Meter) -> Option<Cell> fails { Error } {
+    let .Some(a) = k.attr else { return .None }
+    let found: Vec<Cell> = []
+    if k.back {
+        let es = s.index.get_cloned(key(a, .Ref { e })) ?? []
+        es.sort()
+        for x in es { found.push(.Ref { e: x }) }
+    } else { for f in facts { if f.a == a { found.push(Cell.of(f.v)) } } }
+    found.truncate(std.num.min(k.limit, found.len()))
+    spend(mut m, found.len())?
+    let out: Vec<Cell> = []
+    for c in found {
+        let .Ref { e: to } = c else { out.push(c.clone()); continue }
+        let got: Cell = match k.inner {
+            .None => just_id(to),
+            .Pattern { p: inner } => pull_entity(s, inner[0], to, here, mut m)?,
+            .Again { times } => if here.contains(to) { just_id(to) } else if times == 0 { continue } else {
+                // The same pattern again, with one step less of this recursion.
+                let less = p.clone()
+                for i in 0..less.picks.len() {
+                    if less.picks[i].name == k.name && times != std.u64.MAX { less.picks[i].inner = .Again { times: times - 1 } }
+                }
+                pull_entity(s, less, to, here, mut m)?
+            },
+        }
+        if got != (.Dict { entries: [] }) { out.push(got) }
+    }
+    if out.is_empty() { return .None }
+    .Some(if k.back || s.attrs[a].many { .List { items: out } } else { out[0].clone() })
+}
+
+/// The entity `e` as a map: `s.pull("[:user/name {:task/_owner [*]}]", 1)`.
+pub fn State.pull(s: State, pattern: str, e: u64) -> Cell fails { Error } {
+    let p = compile_pull(s, read_edn(pattern)?, 1)?
+    let m = Meter { used: 0, max: 5_000_000 }
+    pull_entity(s, p, e, [], mut m)?
+}
