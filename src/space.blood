@@ -26,7 +26,7 @@ priv fn join(a: Vec<Piece>, b: Vec<Piece>) -> Vec<Piece> {
 priv fn add_piece(mut to: Vec<Piece>, from: u64, end: u64) { let n = to.len(); if n > 0 && to[n - 1].to == from { to[n - 1].to = end } else { to.push(Piece { from, to: end }) } }
 
 /// What is in `a` and not in `b`.
-// ponytail: looks at each pair. There are few pieces: some tens after 10 million facts.
+// ponytail: looks at each pair. There are few pieces: 50 were free after 2 million facts.
 priv fn without(a: Vec<Piece>, b: Vec<Piece>) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let taken = join(b, [])
