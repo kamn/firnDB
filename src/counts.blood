@@ -26,7 +26,7 @@ priv fn groups_of(s: State, prefix: str, each: bool) -> Groups from { s } needs 
     for i in 0..g.m.runs.len() + g.m.sets.len() {
         let r = Counter { raw: std.bytes.Bytes.new(), at: 0, key: std.bytes.Bytes.new(), from: 0, group: "", over: false }
         // From the first leaf only the keys with the prefix, and as they are read elsewhere: there may be only one.
-        if i >= g.m.runs.len() || has_run_key(mut g.m.runs[i])? { pass(mut g.m, i, mut r, prefix)? } else { r.over = true }
+        if has_head(mut g.m, i)? { pass(mut g.m, i, mut r, prefix)? } else { r.over = true }
         if !r.over { r.group = group_of(g, r) }
         g.counters.push(move r)
     }
