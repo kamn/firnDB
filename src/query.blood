@@ -64,6 +64,7 @@ priv fn write_cell(c: Cell, mut out: str) {
 // ---- What a query is compiled to ----
 
 /// A database to ask: one with a value for each attribute, or the past.
+@derive(Copy)
 pub enum Source { Now { s: view State }, Past { p: view Past } }
 
 priv enum Term { Any, Var { i: u64 }, Const { c: Cell } }
@@ -587,7 +588,7 @@ priv fn kinds(rules: Vec<Pred>, dbs: Vec<view State>, b: Body) -> Vec<Ty> {
 /// Finds the kinds of all variables, and refuses what can never be equal. Then it turns the numbers that
 /// name entities into entities.
 priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
-    for r in 0..rules.len() { rules[r].tys = Vec.filled(rules[r].arity, Ty.Open) }
+    for r in mut rules { r.tys = Vec.filled(r.arity, Ty.Open) }
     let steady = false
     for _round in 0..rules.len() * 4 + 4 {
         steady = true
@@ -604,7 +605,7 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
         }
         if steady { break }
     }
-    if !steady { for r in 0..rules.len() { rules[r].tys = Vec.filled(rules[r].arity, Ty.Any) } }
+    if !steady { for r in mut rules { r.tys = Vec.filled(r.arity, Ty.Any) } }
     for r in 0..rules.len() {
         for j in 0..rules[r].bodies.len() {
             let ks = kinds(rules, dbs, rules[r].bodies[j])
@@ -985,6 +986,7 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 // ---- Running ----
 
 /// How many rows were made so far, in all.
+@derive(Copy)
 priv struct Meter { used: u64, max: u64 }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
@@ -1387,7 +1389,7 @@ priv fn state_of(d: Source) -> view State from { d } { match d { .Now { s } => s
 /// the pattern of a pull.
 pub fn q(query: str, dbs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error } {
     let states: Vec<view State> = []
-    for d in dbs { states.push(state_of(d)) }
+    for i in 0..dbs.len() { states.push(state_of(dbs[i])) }
     let f = read_edn(query)?
     let ins: Vec<Form> = query_parts(f, line_of(f, 1))?.lookup("in") ?? [.Symbol { s: "$$" }]
     let given: Vec<Given> = []
