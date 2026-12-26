@@ -1424,15 +1424,17 @@ priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>
     }
 }
 
-priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Vec<Cell>>) {
-    let .Facts { f: facts } = s.of else { return }
-    let (from, to): (u64, u64) = if value_in(row, t) is .Int { n } {
-        if n < 1 || n.to_u64() <= s.after || n.to_u64() > s.t { return }
-        (n.to_u64() - 1, n.to_u64())
-    } else { (std.num.min(s.after, s.t), s.t) }
-    for i in from..to {
+priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Vec<Cell>>) needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return }
+    let prefix = ""
+    if value_in(row, t) is .Int { n } { if n < 1 { return }; prefix = of_tx(n.to_u64()) }
+    let m = walks(db, [BY_TX], 0, prefix)
+    while next_key(mut m)? is .Some((k, _)) {
+        let x = read_spot(k)
+        if x.t > s.t { return }
+        if x.t <= s.after { continue }
         let r = row.clone()
-        if unify(mut r, t, .Int { n: (i + 1).to_i64() }) && unify(mut r, at, .Instant { ms: facts.times[i] }) { out.push(r) }
+        if unify(mut r, t, .Int { n: x.t.to_i64() }) && unify(mut r, at, .Instant { ms: x.at }) { out.push(r) }
     }
 }
 
@@ -1545,7 +1547,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         let next: Vec<Vec<Cell>> = []
         if !cl.never { match cl.step {
             .Fact { src, .. } => for r in rows { let n = next.len(); match_facts(dbs[src], cl.step, r, mut next)?; spend(mut m, next.len() - n)? },
-            .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next); spend(mut m, next.len() - n + 1)? },
+            .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next)?; spend(mut m, next.len() - n + 1)? },
             .Row { src, .. } => for r in rows { match_rows(dbs[src], cl.step, r, mut m, mut next)? },
             .Fn { name, src, attrs, sub, args, out, .. } => {
                 let known: Map<Vec<Cell>, Cell> = Map.new()

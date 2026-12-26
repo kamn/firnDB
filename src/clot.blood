@@ -1,17 +1,30 @@
 /// An immutable fact database in one file. README.md says why it is built this way.
 /// Queries are in query.blood and pull.blood, decimals and instants in number.blood.
 ///
-/// File: two 4 KiB slots, then frames. A frame is `len:u64 | hash of the frame before | JSON of a Tx |
-/// BLAKE3 of all that`. A slot says "every frame up to here was acknowledged". A commit writes the
-/// frame, flushes, writes the older slot, flushes. So a bad frame before that mark is damage (refused),
+/// File: two 4 KiB slots, then frames, and runs between them. A frame is `len:u64 | hash of the frame before |
+/// JSON of a Tx | BLAKE3 of all that`. A slot has a mark: "every frame up to here was acknowledged". A commit
+/// writes the frame, flushes, writes the older mark, flushes. So a bad frame before that mark is damage (refused),
 /// and one after it is a commit nobody was told about (cut off).
+///
+/// A run is `len:u64 with the top bit set | sorted keys (runs.blood) | JSON of a Foot | len:u64 of that | BLAKE3 of
+/// that`. It has the facts of the frames before it, so that they don't have to be in memory. It is written, flushed
+/// and marked like a frame. The mark has the hash of the foot, the foot those of the roots, and so on down to each key.
+///
+/// A file of format 1 has no runs, and never gets one: all its facts are in memory, and older versions can read it.
 namespace clot
 
 const SLOT: u64 = 4096
 const DATA: u64 = 8192
-const SLOT_LEN: u64 = 88
 const FRAME_EXTRA: u64 = 72
-const MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", format 1
+const FOOT_EXTRA: u64 = 40
+const OLD_MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", format 1
+const MAGIC: u64 = 0x0000_0002_746f_6c63
+const IS_RUN: u64 = 0x8000_0000_0000_0000
+
+/// How much is in memory. After so many facts or bytes of frames, the next commit writes a run first. `cache` is for
+/// blocks of runs, and `block` is about how long one is in the file. Tests set them low.
+@derive(Copy)
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 8_000_000, block: u64 = 8192 }
 
 // ---- Data and its rules ----
 
@@ -113,34 +126,66 @@ pub struct State {
 
 /// The facts of a database, or the rows of a source that is none.
 @derive(Copy)
-priv enum Held { Facts { f: view Facts }, Rows { r: view Rows } }
+priv enum Held { Facts { db: view Db }, Rows { r: view Rows } }
 
 /// `since` or `history`: only for queries. "The value" of an attribute isn't in it or isn't one, so it
 /// has none of the lookups of `State`.
 @derive(Copy)
 pub struct Past { priv s: State }
 
-/// All facts there ever were. A value that changed a million times must not slow down who reads the last
+/// The facts of the last transactions. A value that changed a million times must not slow down who reads the last
 /// one, so what is true now is apart from what ended.
-priv struct Facts {
-    live: Keys,
-    past: Keys,
-    /// When each transaction was made, from transaction 1.
-    times: Vec<i64>,
-    /// The attributes, and from which transaction on they were so.
-    schemas: Vec<(u64, Vec<Attr>)>,
-}
+priv struct Tail { live: Keys, past: Keys, txs: std.BTreeSet<str> }
+
+priv fn no_tail() -> Tail { Tail { live: no_keys(), past: no_keys(), txs: std.BTreeSet.new() } }
+
+/// The attributes, and from which transaction on they were so.
+@derive(std.Json)
+priv struct Schema { t: u64, attrs: Vec<Attr> }
+
+// The trees of a run, and the sets of a tail.
+const BY_ENTITY: u64 = 0
+const BY_ATTR: u64 = 1
+const BY_TX: u64 = 2
+/// To add to one of the first two: the same for the facts that ended.
+const PAST: u64 = 3
+
+/// The roots of its trees, how many keys the first, third and fourth of them have, and between which its entities are.
+@derive(std.Json)
+priv struct Run { size: u64, low: u64, top: u64, trees: Vec<Option<Link>> }
+
+/// All there is to know about the transactions up to `t` to go on from there. `hash` is the one of the frame of `t`.
+@derive(std.Json)
+priv struct Foot { t: u64, hash: Sum, at: i64, top: u64, schemas: Vec<Schema>, runs: Vec<Run> }
 
 /// A fact that ended: what it was, and the place of its end in the transaction that did it.
 priv struct Ended { was: Hit, i: u64 }
 
-priv fn no_facts() -> Facts { Facts { live: no_keys(), past: no_keys(), times: [], schemas: [(0, [])] } }
-
 /// The facts right after transaction `t`, with the rules of that time.
-priv fn view_at(s: Facts, t: u64) -> State from { s } {
-    let i = s.schemas.len() - 1
-    while i > 0 && s.schemas[i].0 > t { i -= 1 }
-    State { attrs: s.schemas[i].1.view_of(), of: .Facts { f: s }, t, after: 0, history: false }
+priv fn view_at(db: Db, t: u64) -> State from { db } {
+    let i = db.schemas.len() - 1
+    while i > 0 && db.schemas[i].t > t { i -= 1 }
+    State { attrs: db.schemas[i].attrs.view_of(), of: .Facts { db }, t, after: 0, history: false }
+}
+
+/// Goes through the keys of `trees` that start with `prefix`, in the runs from `from` on and in memory.
+priv fn walks(db: Db, trees: Vec<u64>, from: u64, prefix: str) -> Merged from { db } {
+    let m = Merged { runs: [], sets: [], live: 0, low: .None, begun: false }
+    // Most entities are only in a few runs, since those who come later get higher numbers.
+    let e: Option<u64> = if trees[0] % PAST == BY_ENTITY && !prefix.is_empty() { let r = Reading { k: prefix, at: 0 }; .Some(next_number(mut r)) } else { .None }
+    for tree in trees {
+        for i in from..db.runs.len() {
+            if e is .Some(x) && (x < db.runs[i].low || x > db.runs[i].top) { continue }
+            if db.runs[i].trees[tree] is .Some(root) { m.runs.push(walk_run(db.fd, db.cache, root, prefix)) }
+        }
+        if tree < PAST { m.live = m.runs.len() }
+        m.sets.push(walk(set_of(db.tail, tree), prefix))
+    }
+    m
+}
+
+priv fn set_of(s: Tail, tree: u64) -> view std.BTreeSet<str> from { s } {
+    match tree { 0 => s.live.by_entity, 1 => s.live.by_attr, 2 => s.txs, 3 => s.past.by_entity, _ => s.past.by_attr }
 }
 
 priv fn kind_of(v: Value) -> Kind {
@@ -163,21 +208,20 @@ pub fn State.attr_id(s: State, name: str) -> Option<u64> {
     .None
 }
 
-/// Goes through the facts in view whose key starts with `prefix`: those that didn't end, then those that did.
-priv struct Scan { s: State, by_entity: bool, walks: Vec<Walk>, at: u64, end: Option<Hit> }
+/// Goes through the facts in view whose key starts with `prefix`, in the order of the keys.
+priv struct Scan { s: State, by_entity: bool, keys: Merged, end: Option<Hit> }
 
 priv fn scan(s: State, by_entity: bool, prefix: str) -> Scan from { s } {
-    let .Facts { f } = s.of else { return Scan { s, by_entity, walks: [], at: 0, end: .None } }
-    let walks: Vec<Walk> = [walk(f.live, by_entity, prefix)]
-    if s.t < f.times.len() || s.history { walks.push(walk(f.past, by_entity, prefix)) }
-    Scan { s, by_entity, walks, at: 0, end: .None }
+    let .Facts { db } = s.of else { return Scan { s, by_entity, keys: Merged { runs: [], sets: [], live: 0, low: .None, begun: true }, end: .None } }
+    let tree = if by_entity { BY_ENTITY } else { BY_ATTR }
+    let trees: Vec<u64> = if s.t < db.mark.t || s.history { [tree, PAST + tree] } else { [tree] }
+    Scan { s, by_entity, keys: walks(db, trees, 0, prefix), end: .None }
 }
 
 /// The next fact, or nothing after the last one.
 priv fn next_hit(mut c: Scan) -> Option<Hit> needs { std.sys.Fs } fails { Error } {
     if c.end is .Some(_) { return std.mem.take(mut c.end) }
-    while c.at < c.walks.len() {
-        let .Some(k) = next_key(mut c.walks[c.at]) else { c.at += 1; continue }
+    while next_key(mut c.keys)? is .Some((k, _)) {
         let r = Reading { k, at: 0 }
         let h = read_key(mut r, c.by_entity)
         if r.at == k.len() {
@@ -213,8 +257,6 @@ pub fn State.entities(s: State) -> Vec<u64> needs { std.sys.Fs } fails { Error }
     let out: Vec<u64> = []
     let c = scan(s, true, "")
     while next_hit(mut c)? is .Some(h) { if out.is_empty() || out[out.len() - 1] != h.e { out.push(h.e) } }
-    out.sort()
-    out.dedup()
     out
 }
 
@@ -235,41 +277,45 @@ priv fn having(s: State, a: u64, v: Value) -> Vec<u64> needs { std.sys.Fs } fail
     let out: Vec<u64> = []
     let c = scan(s, false, of_attr(a, .Some(v.clone())))
     while next_hit(mut c)? is .Some(h) { out.push(h.e) }
-    out.sort()
     out
 }
 
 priv fn hit_of(d: Datom, t: u64, i: u64) -> Hit { Hit { e: d.e, i, f: Fact { a: d.a, v: d.v.clone(), t, add: d.add } } }
 
 /// Puts datom `i` of transaction `t` in effect. False, with nothing changed, if it does not fit the facts.
-priv fn Facts.apply(mut s: Facts, d: Datom, t: u64, i: u64, mut ended: Vec<Ended>) -> bool {
-    let attrs: u64 = s.schemas[s.schemas.len() - 1].1.len()
-    if d.a >= attrs || d.e == 0 { return false }
+///
+/// The key of a fact in memory goes when the fact ends. One from before that is in a run, which can't change: the end
+/// goes with what is live, and stands behind the fact there until both meet in a merge.
+priv fn Db.apply(mut db: Db, d: Datom, t: u64, i: u64, mut ended: Vec<Ended>) -> bool needs { std.sys.Fs } fails { Error } {
+    if d.a >= db.schemas[db.schemas.len() - 1].attrs.len() || d.e == 0 { return false }
     let was: Option<Hit> = .None
     {
-        let w = walk(s.live, true, of_entity(d.e, .Some(d.a), .Some(d.v.clone())))
-        if next_key(mut w) is .Some(k) { let r = Reading { k, at: 0 }; was = .Some(read_key(mut r, true)) }
+        let c = scan(view_at(db, t), true, of_entity(d.e, .Some(d.a), .Some(d.v.clone())))
+        was = next_hit(mut c)?
     }
     if was is .Some(h) {
         if d.add { return false }
-        take_keys(mut s.live, h)
+        if h.f.t > db.covered { take_keys(mut db.tail.live, h, .None) } else { put_keys(mut db.tail.live, h, .Some((t, i))) }
         ended.push(Ended { was: h.clone(), i })
         return true
     }
-    if d.add { put_keys(mut s.live, hit_of(d, t, i), .None) }
+    if d.add { put_keys(mut db.tail.live, hit_of(d, t, i), .None) }
     d.add
 }
 
 /// Takes the datoms of transaction `t` out again. A fact that comes back is as old as it was.
-priv fn Facts.undo(mut s: Facts, datoms: Vec<Datom>, t: u64, ended: Vec<Ended>) {
-    for i in 0..datoms.len() { if datoms[i].add { take_keys(mut s.live, hit_of(datoms[i], t, i)) } }
-    for x in ended { put_keys(mut s.live, x.was, .None) }
+priv fn Db.undo(mut db: Db, datoms: Vec<Datom>, t: u64, ended: Vec<Ended>) {
+    for i in 0..datoms.len() { if datoms[i].add { take_keys(mut db.tail.live, hit_of(datoms[i], t, i), .None) } }
+    for x in ended { if x.was.f.t > db.covered { put_keys(mut db.tail.live, x.was, .None) } else { take_keys(mut db.tail.live, x.was, .Some((t, x.i))) } }
 }
 
-/// Transaction `t` is there to stay, so what it ended is past.
-priv fn Facts.settle(mut s: Facts, t: u64, at: i64, ended: Vec<Ended>) {
-    s.times.push(at)
-    for x in ended { put_keys(mut s.past, x.was, .Some((t, x.i))) }
+/// The transaction of `frame`, which `next` marks, is there to stay. So what it ended is past.
+priv fn Db.settle(mut db: Db, tx: Tx, ended: Vec<Ended>, next: Mark) {
+    for x in ended { if x.was.f.t > db.covered { put_keys(mut db.tail.past, x.was, .Some((tx.t, x.i))) } }
+    for d in tx.datoms { db.top = std.num.max(db.top, d.e) }
+    db.at = tx.at
+    let _ = db.tail.txs.insert(spot_key(Spot { t: tx.t, at: tx.at, from: db.mark.end, len: next.end - db.mark.end, hash: four(next.hash) }))
+    db.mark = next.clone()
 }
 
 /// What is wrong with a schema by itself.
@@ -351,10 +397,12 @@ priv fn State.taken(s: State, e: u64, f: Fact) -> bool needs { std.sys.Fs } fail
     false
 }
 
-/// Checks every entity. After any commit this finds nothing.
+/// Checks every entity, and stops after 1,000 reasons. After any commit this finds nothing.
 pub fn State.check_all(s: State) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
     let out: Vec<Broken> = check_schema(s.attrs)
-    for e in s.entities()? { s.check(e, mut out)? }
+    let c = scan(s, true, "")
+    let last: u64 = 0
+    while out.len() < 1000 && next_hit(mut c)? is .Some(h) { if h.e != last { last = h.e; s.check(last, mut out)? } }
     out
 }
 
@@ -432,8 +480,9 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> needs { std.sys.Fs } fa
 
 // ---- The file ----
 
-@derive(Copy)
-priv struct Mark { t: u64, end: u64, hash: [u8; 32] }
+/// Every frame up to `end` was acknowledged. `t` and `hash` are the ones of the last frame. `foot` is the one of the
+/// last run, and has the length 0 if there is none.
+priv struct Mark { t: u64, end: u64, hash: [u8; 32], foot: Link, old: bool }
 
 priv fn u64_at(b: [u8], at: u64) -> u64 {
     let n: u64 = 0
@@ -447,28 +496,40 @@ priv fn hash_at(b: [u8], at: u64) -> [u8; 32] {
     h
 }
 
+priv fn four(h: [u8; 32]) -> [u64; 4] { [u64_at(h, 0), u64_at(h, 8), u64_at(h, 16), u64_at(h, 24)] }
+
 priv fn Mark.bytes(m: Mark) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    b.push_u64_le(MAGIC)
+    b.push_u64_le(if m.old { OLD_MAGIC } else { MAGIC })
     b.push_u64_le(m.t)
     b.push_u64_le(m.end)
     b.push_bytes(m.hash)
+    if !m.old {
+        b.push_u64_le(m.foot.at)
+        b.push_u64_le(m.foot.len)
+        b.push_bytes(m.foot.hash.b)
+    }
     let h = std.hash.blake3(b.view_of())
     b.push_bytes(h)
     b
 }
 
 priv fn read_mark(b: [u8], at: u64) -> Option<Mark> {
-    if at + SLOT_LEN > b.len || u64_at(b, at) != MAGIC { return .None }
-    if std.hash.blake3(b[at..at + 56]) != hash_at(b, at + 56) { return .None }
-    .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24) })
+    if at + 136 > b.len { return .None }
+    let old = u64_at(b, at) == OLD_MAGIC
+    let sum = at + (if old { 56 } else { 104 })
+    if (!old && u64_at(b, at) != MAGIC) || std.hash.blake3(b[at..sum]) != hash_at(b, sum) { return .None }
+    let foot = if old { no_foot() } else { Link { at: u64_at(b, at + 56), len: u64_at(b, at + 64), hash: Sum { b: hash_at(b, at + 72) } } }
+    .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, old })
 }
 
-priv fn genesis() -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32] } }
+priv fn no_foot() -> Link { Link { at: 0, len: 0, hash: Sum { b: [0u8; 32] } } }
+
+priv fn genesis(old: bool) -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32], foot: no_foot(), old } }
 
 /// What a new file holds: the same mark in both slots.
-priv fn new_file() -> std.bytes.Bytes {
-    let b = genesis().bytes()
+priv fn new_file(old: bool) -> std.bytes.Bytes {
+    let b = genesis(old).bytes()
     b.resize(SLOT, 0)
     let one = b.clone()
     b.push_bytes(one.view_of())
@@ -476,8 +537,8 @@ priv fn new_file() -> std.bytes.Bytes {
 }
 
 /// Whether a power cut while the file was made can have left this. No fact was ever in such a file.
-priv fn is_unborn(b: [u8]) -> bool {
-    let want = new_file()
+priv fn is_unborn(b: [u8], old: bool) -> bool {
+    let want = new_file(old)
     if b.len > want.len() { return false }
     for i in 0..b.len { if b[i] != 0 && b[i] != want.byte(i) { return false } }
     true
@@ -494,17 +555,44 @@ priv fn frame(prev: [u8; 32], tx: Tx) -> std.bytes.Bytes {
     b
 }
 
-/// The frame at `at` and where it ends, if it is whole and follows `prev`.
-priv fn read_frame(b: [u8], at: u64, prev: Mark) -> Option<(Tx, Mark)> {
-    if b.len - at < FRAME_EXTRA { return .None }
-    let len = u64_at(b, at)
-    if len > b.len - at - FRAME_EXTRA || hash_at(b, at + 8) != prev.hash { return .None }
-    let sum = at + 40 + len
+/// The frame at the start of `b` and its mark, if it is whole and follows `prev`.
+priv fn read_frame(b: [u8], prev: Mark) -> Option<(Tx, Mark)> {
+    if b.len < FRAME_EXTRA { return .None }
+    let len = u64_at(b, 0)
+    if len > b.len - FRAME_EXTRA || hash_at(b, 8) != prev.hash { return .None }
+    let sum = 40 + len
     let hash = hash_at(b, sum)
-    if std.hash.blake3(b[at..sum]) != hash { return .None }
-    let tx = try { std.json.decode_bytes<Tx>(b[at + 40..sum])? } catch { std.json.Bad { .. } => return .None }
+    if std.hash.blake3(b[0..sum]) != hash { return .None }
+    let tx = try { std.json.decode_bytes<Tx>(b[40..sum])? } catch { std.json.Bad { .. } => return .None }
     if tx.t != prev.t + 1 { return .None }
-    .Some((move tx, Mark { t: prev.t + 1, end: sum + 32, hash }))
+    .Some((move tx, Mark { t: prev.t + 1, end: prev.end + sum + 32, hash, ..prev }))
+}
+
+/// A part of the file, for who reads it from the front to the back.
+priv struct Part { from: u64, b: std.bytes.Bytes }
+
+/// `len` bytes from `at` on, or fewer where the file ends.
+priv fn part_at(mut p: Part, fd: std.os.Fd, at: u64, len: u64) -> [u8] from { p } needs { std.sys.Fs } fails { Error } {
+    if at < p.from || at + len > p.from + p.b.len() {
+        p.b.clear()
+        p.from = at
+        try { let _ = std.sys.Fs.read_at(fd, at, std.num.max(len, 1_000_000), mut p.b)? } catch { e => fail Error.Io { what: "$e" } }
+    }
+    let b: [u8] = p.b.view_of()
+    b[at - p.from..std.num.min(at - p.from + len, b.len)]
+}
+
+/// Where the run at `at` ends, if there is one and it was written to its end. Its keys aren't read.
+priv fn end_of_run(mut p: Part, fd: std.os.Fd, at: u64, size: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if size - at < 8 + FOOT_EXTRA { return .None }
+    let len = u64_at(part_at(mut p, fd, at, 8)?, 0)
+    if len < IS_RUN || len - IS_RUN < FOOT_EXTRA || len - IS_RUN > size - at - 8 { return .None }
+    let end = at + 8 + (len - IS_RUN)
+    let foot = end - FOOT_EXTRA
+    let n = u64_at(part_at(mut p, fd, foot, 8)?, 0)
+    if n > foot - at - 8 { return .None }
+    let b = part_at(mut p, fd, foot - n, n + FOOT_EXTRA)?
+    if std.hash.blake3(b[0..n]) == hash_at(b, n + 8) { .Some(end) } else { .None }
 }
 
 // ---- The handle ----
@@ -512,121 +600,165 @@ priv fn read_frame(b: [u8], at: u64, prev: Mark) -> Option<(Tx, Mark)> {
 /// The only writer of its file. The compiler makes you `close` it.
 pub linear struct Db {
     priv fd: std.os.Fd,
-    priv facts: Facts,
-    /// Where each transaction ends, from the place where the first one begins.
-    priv log: Vec<Mark>,
+    priv cache: Mutex<Cache>,
+    /// The facts up to transaction `covered`, and those after it. Their frames begin at `start`.
+    priv runs: Vec<Run>,
+    priv tail: Tail,
+    priv covered: u64,
+    priv start: u64,
+    priv schemas: Vec<Schema>,
+    /// The time of the last transaction, and the highest entity.
+    priv at: i64,
+    priv top: u64,
     priv mark: Mark,
+    /// Where the next mark goes.
+    priv slot: u64,
+    priv limits: Limits,
     priv poisoned: bool,
 }
 
-priv struct Opened { facts: Facts, log: Vec<Mark> }
-
 /// Makes a database. It takes a path where there is nothing, or what a crash in `create` left.
-pub fn Db.create(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(path, true)? }
+pub fn Db.create(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(path, true, Limits {})? }
 
-/// Opens a database. It reads and checks every byte that was acknowledged. It never makes one: a file
-/// cut to nothing would look new, and its owner would get an empty database in place of an error.
-pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(path, false)? }
+/// Opens a database. It checks the marks and what was written after the last run, and not the history before that:
+/// who reads damage there gets an error. It never makes one: a file cut to nothing would look new, and its owner
+/// would get an empty database in place of an error.
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(path, false, Limits {})? }
 
-priv fn start(path: str, make: bool) -> Db needs { std.sys.Fs } fails { Error } {
+priv fn start(path: str, make: bool, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(path, if make { .ReadWriteCreate } else { .ReadWrite })? } catch { e => fail Error.Io { what: "$e" } }
-    errdefer std.sys.Fs.close_quiet(move fd)
-    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+    let db = Db {
+        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, start: DATA, schemas: [Schema { t: 0, attrs: [] }],
+        at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false,
+    }
+    errdefer Db.close(move db)
+    try { std.sys.Fs.lock(db.fd, .ExclusiveNonBlocking)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked,
         e => fail Error.Io { what: "$e" },
     }
-    let o = recover(fd, path, make)?
-    let Opened { facts, log } = move o
-    let mark = log[log.len() - 1]
-    Db { fd: move fd, facts: move facts, log: move log, mark, poisoned: false }
+    db.recover(path, make)?
+    db
 }
 
-priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.Fs } fails { Error } {
-    let buf = std.bytes.Bytes.new()
+priv fn Db.recover(mut db: Db, path: str, make: bool) needs { std.sys.Fs } fails { Error } {
+    let marks = std.bytes.Bytes.new()
+    let size: u64 = 0
     try {
-        let size = std.sys.Fs.size(fd)?
-        let _ = std.sys.Fs.read_at(fd, 0, size, mut buf)?
+        size = std.sys.Fs.size(db.fd)?
+        let _ = std.sys.Fs.read_at(db.fd, 0, DATA, mut marks)?
         if make {
-            if !is_unborn(buf.view_of()) { fail Error.Exists }
-            buf = new_file()
-            let _ = std.sys.Fs.write_at(fd, 0, buf.view_of())?
-            std.sys.Fs.sync(fd, .Stable)?
+            if size > DATA || !(is_unborn(marks.view_of(), false) || is_unborn(marks.view_of(), true)) { fail Error.Exists }
+            marks = new_file(false)
+            size = DATA
+            let _ = std.sys.Fs.write_at(db.fd, 0, marks.view_of())?
+            std.sys.Fs.sync(db.fd, .Stable)?
         }
         // The name has to last too. Always, since the process that made the file may have died first.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
     } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
-    let b: [u8] = buf.view_of()
 
-    let (s0, s1) = (read_mark(b, 0), read_mark(b, SLOT))
+    let (s0, s1) = (read_mark(marks.view_of(), 0), read_mark(marks.view_of(), SLOT))
     let both = s0 is .Some(_) && s1 is .Some(_)
-    let best: Mark = match (s0, s1) {
-        (.Some(x), .Some(y)) => if x.t > y.t { x } else { y },
-        (.Some(x), .None) => x,
-        (.None, .Some(y)) => y,
+    // The best mark, and the slot that the next one goes to: not over the best one, so that one good mark is there at
+    // all times. A run has a mark for the same `t` as the frame before it.
+    let (best, other): (Mark, u64) = match (s0, s1) {
+        // Two of the same are in a new file, and after a repair. Older versions put the mark of `t` in slot `t % 2`.
+        (.Some(x), .Some(y)) => if x.t == y.t && x.end == y.end { (x, (x.t + 1) % 2) } else if (x.t, x.end) > (y.t, y.end) { (x, 1) } else { (y, 0) },
+        (.Some(x), .None) => (x, 1),
+        (.None, .Some(y)) => (y, 0),
         (.None, .None) => fail Error.Corrupt { at: 0, why: "not a clot file, or both of its marks are damaged" },
     }
-    let facts = no_facts()
-    let m = genesis()
-    let log: Vec<Mark> = [m]
+    db.slot = other * SLOT
+    if size < best.end { fail Error.Corrupt { at: size, why: "the file ends before transaction ${best.t} does" } }
+    db.mark = genesis(best.old)
+    if best.foot.len > 0 { db.stand_on(best)? }
+
+    let p = Part { from: 0, b: std.bytes.Bytes.new() }
     let torn = false
-    while m.end < b.len {
-        let at = m.end
+    while db.mark.end < size {
+        let at = db.mark.end
         let acked = at < best.end
-        let .Some((tx, next)) = read_frame(b, at, m) else {
+        if !acked && !best.old && end_of_run(mut p, db.fd, at, size)? is .Some(end) {
+            // Nothing is written after a run or an unmarked frame until there is a mark for it.
+            if end < size || db.mark.t > best.t { fail Error.Corrupt { at, why: "the marks are older than the data" } }
+            torn = true
+            break
+        }
+        let head = part_at(mut p, db.fd, at, 8)?
+        let len: u64 = if head.len < 8 { 0 } else { std.num.min(u64_at(head, 0), size) }
+        let .Some((tx, next)) = read_frame(part_at(mut p, db.fd, at, std.num.min(len + FRAME_EXTRA, size - at))?, db.mark) else {
             // A crash leaves a bad frame only while both marks are whole: the frame is flushed first.
-            if acked || !both { fail Error.Corrupt { at, why: "transaction ${m.t + 1} is damaged" } }
+            if acked || !both { fail Error.Corrupt { at, why: "transaction ${db.mark.t + 1} is damaged" } }
             torn = true
             break
         }
         if next.t > best.t + 1 { fail Error.Corrupt { at, why: "the marks are older than the data" } }
-        let fits = facts.replay(tx)
-        if !fits { fail Error.Corrupt { at, why: "transaction ${next.t} does not follow from the ones before" } }
-        m = next
-        log.push(m)
-        if m.t == best.t && (m.end != best.end || m.hash != best.hash) {
-            fail Error.Corrupt { at, why: "transaction ${m.t} is not the one that was acknowledged" }
+        let _ = db.set_attrs(tx.attrs, tx.t)
+        let ended: Vec<Ended> = []
+        for i in 0..tx.datoms.len() { if !db.apply(tx.datoms[i], tx.t, i, mut ended)? { fail Error.Corrupt { at, why: "transaction ${next.t} does not follow from the ones before" } } }
+        db.settle(tx, ended, next)
+        if next.t == best.t && (next.end != best.end || next.hash != best.hash) {
+            fail Error.Corrupt { at, why: "transaction ${next.t} is not the one that was acknowledged" }
         }
     }
+    let m = db.mark
     if m.t < best.t { fail Error.Corrupt { at: m.end, why: "transactions ${m.t + 1} to ${best.t} are missing" } }
 
-    try {
-        if torn {
-            std.sys.Fs.truncate(fd, m.end)?
-            std.sys.Fs.sync(fd, .Stable)?
-        }
-        if m.t > best.t || !both {
-            // Into the slot that is not `best`, so that one good mark is there at all times.
-            let best_first = if s0 is .Some(x) { x.t == best.t } else { false }
-            std.sys.Fs.sync(fd, .Stable)?
-            let _ = std.sys.Fs.write_at(fd, if best_first { SLOT } else { 0 }, m.bytes().view_of())?
-            std.sys.Fs.sync(fd, .Stable)?
-        }
-    } catch { e => fail Error.Io { what: "$e" } }
-    Opened { facts: move facts, log: move log }
+    if torn { cut_off(db.fd, m.end)? }
+    if m.t > best.t || !both {
+        try { std.sys.Fs.sync(db.fd, .Stable)? } catch { e => fail Error.Io { what: "$e" } }
+        db.write_mark(m)?
+    }
 }
 
-priv fn Facts.replay(mut s: Facts, tx: Tx) -> bool {
-    let _ = s.set_attrs(tx.attrs, tx.t)
-    let ended: Vec<Ended> = []
-    for i in 0..tx.datoms.len() { if !s.apply(tx.datoms[i], tx.t, i, mut ended) { return false } }
-    s.settle(tx.t, tx.at, ended)
-    true
+/// Takes over what the last run knows about the transactions that it covers.
+priv fn Db.stand_on(mut db: Db, best: Mark) needs { std.sys.Fs } fails { Error } {
+    let l = best.foot
+    let b = std.bytes.Bytes.new()
+    try { let _ = std.sys.Fs.read_at(db.fd, l.at, l.len, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+    if sum_of(b.view_of()) != l.hash { fail Error.Corrupt { at: l.at, why: "the list of indexes is damaged" } }
+    let f = try { std.json.decode_bytes<Foot>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of indexes can't be read: $e" } }
+    db.start = l.at + l.len + FOOT_EXTRA
+    db.mark = Mark { t: f.t, end: db.start, hash: f.hash.b, ..best }
+    let Foot { t, at, top, schemas, runs, .. } = move f
+    db.covered = t
+    db.at = at
+    db.top = top
+    db.schemas = move schemas
+    db.runs = move runs
+}
+
+priv fn cut_off(fd: std.os.Fd, end: u64) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.truncate(fd, end)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => fail Error.Io { what: "$e" } }
+}
+
+/// Writes `m` over the older mark. What it stands for must have been flushed.
+priv fn Db.write_mark(mut db: Db, m: Mark) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = std.sys.Fs.write_at(db.fd, db.slot, m.bytes().view_of())?
+        std.sys.Fs.sync(db.fd, .Stable)?
+    } catch { e => fail Error.Io { what: "$e" } }
+    db.slot = SLOT - db.slot
 }
 
 /// Adds or replaces attributes from transaction `t` on. False if they were so already.
-priv fn Facts.set_attrs(mut s: Facts, attrs: Vec<Attr>, t: u64) -> bool {
-    let old = s.schemas[s.schemas.len() - 1].1.clone()
+priv fn Db.set_attrs(mut db: Db, attrs: Vec<Attr>, t: u64) -> bool {
+    let old = db.schemas[db.schemas.len() - 1].attrs.clone()
     let new = old.clone()
     for a in attrs {
         if (new.find_index { b => b.name == a.name }) is .Some(i) { new[i] = a.clone() } else { new.push(a.clone()) }
     }
     if new == old { return false }
-    s.schemas.push((t, move new))
+    db.schemas.push(Schema { t, attrs: move new })
     true
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
-    let Db { fd, .. } = move db
+    let Db { fd, cache, .. } = move db
+    let _ = Mutex.into_inner(move cache)
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -638,18 +770,29 @@ pub fn Db.root(db: Db) -> [u8; 32] { db.mark.hash }
 
 pub fn Db.now(db: Db) -> State from { db } { db.as_of(db.mark.t) }
 
+/// Where the frame of transaction `t` is.
+priv fn spot_of(db: Db, t: u64) -> Spot needs { std.sys.Fs } fails { Error } {
+    let m = walks(db, [BY_TX], 0, of_tx(t))
+    let .Some((k, _)) = next_key(mut m)? else { fail Error.Corrupt { at: 0, why: "transaction $t is in no index: this is a mistake in clot" } }
+    read_spot(k)
+}
+
 /// What transaction `t` changed, if there is one of that number. It is read from the file and checked.
 pub fn Db.tx(db: Db, t: u64) -> Option<Tx> needs { std.sys.Fs } fails { Error } {
     if t == 0 || t > db.mark.t { return .None }
-    let (prev, own) = (db.log[t - 1], db.log[t])
+    let s = spot_of(db, t)?
     let b = std.bytes.Bytes.new()
-    try { let _ = std.sys.Fs.read_at(db.fd, prev.end, own.end - prev.end, mut b)? } catch { e => fail Error.Io { what: "$e" } }
-    if read_frame(b.view_of(), 0, prev) is .Some((tx, m)) && m.hash == own.hash { return .Some(tx.clone()) }
-    fail Error.Corrupt { at: prev.end, why: "transaction $t is damaged" }
+    try { let _ = std.sys.Fs.read_at(db.fd, s.from, s.len, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+    if b.len() == s.len && four(hash_at(b.view_of(), s.len - 32)) == s.hash {
+        // Its own hash covers the one of the frame before.
+        let prev = Mark { t: t - 1, end: 0, hash: hash_at(b.view_of(), 8), ..db.mark }
+        if read_frame(b.view_of(), prev) is .Some((tx, m)) && m.end == s.len { return .Some(tx.clone()) }
+    }
+    fail Error.Corrupt { at: s.from, why: "transaction $t is damaged" }
 }
 
 /// The database as it was right after transaction `t`, with the rules of that time.
-pub fn Db.as_of(db: Db, t: u64) -> State from { db } { view_at(db.facts, std.num.min(t, db.mark.t)) }
+pub fn Db.as_of(db: Db, t: u64) -> State from { db } { view_at(db, std.num.min(t, db.mark.t)) }
 
 /// The facts of now that began after transaction `t`.
 pub fn Db.since(db: Db, t: u64) -> Past from { db } { Past { s: State { after: t, ..db.now() } } }
@@ -658,20 +801,18 @@ pub fn Db.since(db: Db, t: u64) -> Past from { db } { Past { s: State { after: t
 pub fn Db.history(db: Db) -> Past from { db } { Past { s: State { history: true, ..db.now() } } }
 
 /// The last transaction made at `at` (milliseconds since 1970) or before, for `as_of` and `since`.
-pub fn Db.t_at(db: Db, at: i64) -> u64 needs { std.sys.Fs } fails { Error } { db.facts.times.count { x => x <= at } }
+pub fn Db.t_at(db: Db, at: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (lo, hi): (u64, u64) = (0, db.mark.t)
+    while lo < hi { let mid = hi - (hi - lo) / 2; if spot_of(db, mid)?.at <= at { lo = mid } else { hi = mid - 1 } }
+    lo
+}
 
 /// An entity id that no fact in the history uses.
-pub fn Db.fresh(db: Db) -> u64 {
-    let top: u64 = 0
-    for keys in [db.facts.live.by_entity.last_cloned(), db.facts.past.by_entity.last_cloned()] {
-        if keys is .Some(k) { let r = Reading { k, at: 0 }; top = std.num.max(top, next_number(mut r)) }
-    }
-    top + 1
-}
+pub fn Db.fresh(db: Db) -> u64 { db.top + 1 }
 
 /// Adds attributes, or replaces the rules of ones that are there. Refused if a fact of today breaks them.
 pub fn Db.declare(mut db: Db, attrs: Vec<Attr>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    make_ready(mut db)?
     let t = db.mark.t + 1
     let bad: Vec<Broken> = []
     for i in 0..attrs.len() {
@@ -682,48 +823,108 @@ pub fn Db.declare(mut db: Db, attrs: Vec<Attr>) -> u64 needs { std.sys.Clock, st
         }
     }
     if !bad.is_empty() { fail .Rejected { broken: bad } }
-    let new = db.facts.set_attrs(attrs, t)
+    let new = db.set_attrs(attrs, t)
     try {
-        let broken = view_at(db.facts, t).check_all()?
+        let broken = view_at(db, t).check_all()?
         if !broken.is_empty() { fail Error.Rejected { broken } }
         db.commit(attrs.clone(), [], [])?
-    } catch { e => { if new { db.facts.schemas.truncate(db.facts.schemas.len() - 1) }; fail e } }
+    } catch { e => { if new { db.schemas.truncate(db.schemas.len() - 1) }; fail e } }
 }
 
 /// Makes all of `ops` true at once, or none. When it returns, they are on the disk.
 pub fn Db.transact(mut db: Db, ops: Vec<Op>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    make_ready(mut db)?
     let datoms = db.now().plan(ops)?
     if datoms.is_empty() { return db.mark.t }
     let t = db.mark.t + 1
     let ended: Vec<Ended> = []
     try {
-        for i in 0..datoms.len() { let _ = db.facts.apply(datoms[i], t, i, mut ended) }
-        let broken = view_at(db.facts, t).check_changed(datoms)?
+        for i in 0..datoms.len() { let _ = db.apply(datoms[i], t, i, mut ended)? }
+        let broken = view_at(db, t).check_changed(datoms)?
         if !broken.is_empty() { fail Error.Rejected { broken } }
         db.commit([], datoms.clone(), ended)?
-    } catch { e => { db.facts.undo(datoms, t, ended); fail e } }
+    } catch { e => { db.undo(datoms, t, ended); fail e } }
 }
 
 priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, ended: Vec<Ended>) -> u64
     needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let before: i64 = if db.facts.times.is_empty() { 0 } else { db.facts.times[db.facts.times.len() - 1] }
     let t = db.mark.t + 1
-    let tx = Tx { t, at: std.num.max(before, std.sys.Clock.wall().ns / 1_000_000), attrs: move attrs, datoms: move datoms }
+    let tx = Tx { t, at: std.num.max(db.at, std.sys.Clock.wall().ns / 1_000_000), attrs: move attrs, datoms: move datoms }
     let f = frame(db.mark.hash, tx)
-    let next = Mark { t, end: db.mark.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32) }
+    let next = Mark { t, end: db.mark.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..db.mark }
     // After a failed flush the system may drop the bytes and report success the next time, so this
     // handle never writes again.
     db.poisoned = true
     try {
         let _ = std.sys.Fs.write_at(db.fd, db.mark.end, f.view_of())?
         std.sys.Fs.sync(db.fd, .Stable)?
-        let _ = std.sys.Fs.write_at(db.fd, (t % 2) * SLOT, next.bytes().view_of())?
-        std.sys.Fs.sync(db.fd, .Stable)?
     } catch { e => fail Error.CommitUnknown { what: "$e" } }
+    try { db.write_mark(next)? } catch { e => fail Error.CommitUnknown { what: "$e" } }
     db.poisoned = false
-    db.facts.settle(t, tx.at, ended)
-    db.log.push(next)
-    db.mark = next
+    db.settle(tx, ended, next)
     t
+}
+
+/// Every change comes here first. If enough is in memory, it goes to a run.
+priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    if db.mark.old || (tail_size(db) < db.limits.facts && db.mark.end - db.start < db.limits.bytes) { return }
+    db.poisoned = true
+    let stuck = false
+    let (runs, m) = try { write_index(db, mut stuck)? } catch { e => {
+        // Nothing of it counts yet. If only a read failed, the file can be as it was, and the handle goes on.
+        if !stuck { cut_off(db.fd, db.mark.end)?; db.poisoned = false }
+        fail e
+    } }
+    db.write_mark(m)?
+    db.poisoned = false
+    db.runs = move runs
+    db.tail = no_tail()
+    db.covered = m.t
+    db.start = m.end
+    db.mark = m
+}
+
+priv fn tail_size(db: Db) -> u64 { db.tail.live.by_entity.len() + db.tail.past.by_entity.len() + db.tail.txs.len() }
+
+/// Writes a run of what is in memory, and flushes it. Gives the runs that count from then on, and the mark for it.
+/// `stuck`: it was a write or a flush that failed.
+priv fn write_index(db: Db, mut stuck: bool) -> (Vec<Run>, Mark) needs { std.sys.Fs } fails { Error } {
+    let w = write_run(db.fd, db.mark.end + 8, db.limits.block)
+    try { fill_run(db, mut w)? } catch { e => { stuck = w.stuck; fail e } }
+}
+
+priv fn fill_run(db: Db, mut w: Writer) -> (Vec<Run>, Mark) needs { std.sys.Fs } fails { Error } {
+    let from = db.runs.len()
+    let run = Run { size: 0, low: std.u64.MAX, top: 0, trees: [] }
+    for tree in 0..PAST + 2 {
+        let m = walks(db, [tree], from, "")
+        while next_key(mut m)? is .Some((k, _)) {
+            put_key(mut w, k)?
+            if tree % PAST != BY_ATTR { run.size += 1 }
+            if tree % PAST == BY_ENTITY {
+                let r = Reading { k, at: 0 }
+                let e = next_number(mut r)
+                run.low = std.num.min(run.low, e)
+                run.top = std.num.max(run.top, e)
+            }
+        }
+        run.trees.push(finish(mut w)?)
+    }
+    let runs: Vec<Run> = db.runs.slice(0, from)
+    runs.push(move run)
+    let foot = Foot { t: db.mark.t, hash: Sum { b: db.mark.hash }, at: db.at, top: db.top, schemas: db.schemas.clone(), runs: runs.clone() }
+    let json = std.json.encode<Foot>(foot)
+    let l = Link { at: w.at, len: json.len(), hash: sum_of(std.bytes.of_str(json).view_of()) }
+    w.out.push_str(json)
+    w.out.push_u64_le(l.len)
+    w.out.push_bytes(l.hash.b)
+    flush(mut w)?
+    let m = Mark { end: w.at, foot: l, ..db.mark }
+    // Its length comes last.
+    w.at = db.mark.end
+    w.out.push_u64_le(IS_RUN | (m.end - db.mark.end - 8))
+    flush(mut w)?
+    try { std.sys.Fs.sync(db.fd, .Stable)? } catch { e => { w.stuck = true; fail Error.Io { what: "$e" } } }
+    (runs, m)
 }

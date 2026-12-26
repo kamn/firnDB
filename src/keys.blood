@@ -2,6 +2,7 @@
 ///
 ///   by entity      e | a | value | t | i
 ///   by attribute   a | value | e | t | i
+///   transactions   t | when it was made | where its frame is | how long that is | its hash, as four numbers
 ///
 /// `i` is the place of the datom in its transaction, so that the facts of an entity can be put in the order
 /// in which they came. The key of a fact that ended is the same, and then the `t` and `i` of its end.
@@ -129,6 +130,31 @@ priv fn read_key(mut r: Reading, by_entity: bool) -> Hit {
     Hit { e, i: next_number(mut r), f: Fact { a, v: move v, t, add: true } }
 }
 
+/// Transaction `t`, made at `at`, and its frame in the file.
+@derive(Copy)
+priv struct Spot { t: u64, at: i64, from: u64, len: u64, hash: [u64; 4] }
+
+priv fn of_tx(t: u64) -> str {
+    let k: Vec<u8> = []
+    push_number(mut k, t)
+    text_of(k)
+}
+
+priv fn spot_key(s: Spot) -> str {
+    let k: Vec<u8> = Vec.with_capacity(80)
+    push_number(mut k, s.t)
+    push_signed(mut k, s.at)
+    for n in [s.from, s.len, s.hash[0], s.hash[1], s.hash[2], s.hash[3]] { push_number(mut k, n) }
+    text_of(k)
+}
+
+priv fn read_spot(k: str) -> Spot {
+    let r = Reading { k, at: 0 }
+    let s = Spot { t: next_number(mut r), at: next_signed(mut r), from: next_number(mut r), len: next_number(mut r), hash: [0u64; 4] }
+    for i in 0..4u64 { s.hash[i] = next_number(mut r) }
+    s
+}
+
 /// The same keys in both orders.
 priv struct Keys { by_entity: std.BTreeSet<str>, by_attr: std.BTreeSet<str> }
 
@@ -140,8 +166,8 @@ priv fn put_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>) {
     let _ = s.by_attr.insert(move a)
 }
 
-priv fn take_keys(mut s: Keys, h: Hit) {
-    let (e, a) = both_keys(h, .None)
+priv fn take_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>) {
+    let (e, a) = both_keys(h, end)
     let _ = s.by_entity.remove(e)
     let _ = s.by_attr.remove(a)
 }
@@ -154,10 +180,10 @@ priv fn no_block() -> Block { Block { text: "", ends: [] } }
 priv fn key_at(b: Block, i: u64) -> view str { b.text[if i == 0 { 0 } else { b.ends[i - 1] }..b.ends[i]] }
 
 /// Goes through the keys that start with `prefix`, in order.
-priv struct Walk { keys: view Keys, by_entity: bool, prefix: str, block: Block, i: u64, more: bool }
+priv struct Walk { set: view std.BTreeSet<str>, prefix: str, block: Block, i: u64, more: bool }
 
-priv fn walk(keys: Keys, by_entity: bool, prefix: str) -> Walk from { keys } {
-    Walk { keys, by_entity, prefix: prefix.clone(), block: no_block(), i: 0, more: true }
+priv fn walk(set: std.BTreeSet<str>, prefix: str) -> Walk from { set } {
+    Walk { set, prefix: prefix.clone(), block: no_block(), i: 0, more: true }
 }
 
 @derive(Copy)
@@ -168,12 +194,11 @@ priv struct Stop {}
 priv fn has_key(mut w: Walk) -> bool {
     if w.i < w.block.ends.len() { return true }
     if !w.more { return false }
-    let set: view std.BTreeSet<str> = if w.by_entity { w.keys.by_entity } else { w.keys.by_attr }
     let n = w.block.ends.len()
     let from: std.Bound<str> = if n == 0 { .Included { value: w.prefix.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
     let size: u64 = if n == 0 { 4 } else { std.num.min(4 * n, 256) }
     let b = no_block()
-    w.more = try { set.for_each_range(from, .Unbounded, { k =>
+    w.more = try { w.set.for_each_range(from, .Unbounded, { k =>
         if !k.starts_with(w.prefix) { fail Stop {} }
         b.text.push(k)
         b.ends.push(b.text.len())
@@ -182,11 +207,4 @@ priv fn has_key(mut w: Walk) -> bool {
     w.block = move b
     w.i = 0
     !w.block.ends.is_empty()
-}
-
-/// The next key, or nothing after the last one.
-priv fn next_key(mut w: Walk) -> Option<view str> {
-    if !has_key(mut w) { return .None }
-    w.i += 1
-    .Some(key_at(w.block, w.i - 1))
 }

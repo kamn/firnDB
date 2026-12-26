@@ -71,8 +71,7 @@ test "a run gives the keys that were written, for any prefix, through a cache of
                 let .Some(r) = root else { return false }
                 let cache = Mutex.new(new_cache(SMALL))
                 defer { let _ = Mutex.into_inner(move cache) }
-                let d = Disk { fd, cache }
-                let asks: Vec<str> = ["", "\u{7f}", "\u{1}", "\u{1}\u{1}"]
+                                let asks: Vec<str> = ["", "\u{7f}", "\u{1}", "\u{1}\u{1}"]
                 for _i in 0..30u64 {
                     let k = keys[t.pick(keys.len())].clone()
                     let n = t.pick(k.len() + 1)
@@ -82,7 +81,7 @@ test "a run gives the keys that were written, for any prefix, through a cache of
                     asks.push(k)
                 }
                 for p in asks {
-                    let w = walk_run(d, r, p)
+                    let w = walk_run(fd, cache, r, p)
                     if read_run(mut w)? != starting(keys, p) { std.test.fail_msg("other keys for ${std.text.fmt_quoted(p)}"); return false }
                     if !is_sound(cache) { std.test.fail_msg("the cache is wrong about itself"); return false }
                 }
@@ -97,6 +96,19 @@ test "a run gives the keys that were written, for any prefix, through a cache of
 
 // ---- Facts that end after they were written ----
 
+priv fn merge(fd: std.os.Fd, cache: Mutex<Cache>, roots: Vec<Link>, keys: Keys, by_entity: bool, prefix: str) -> Merged from { fd, cache, keys } {
+    let m = Merged { runs: [], sets: [], live: 0, low: .None, begun: false }
+    for r in roots { m.runs.push(walk_run(fd, cache, r, prefix)) }
+    m.live = roots.len()
+    if by_entity { m.sets.push(walk(keys.by_entity, prefix)) } else { m.sets.push(walk(keys.by_attr, prefix)) }
+    m
+}
+
+/// The next fact, and the `t` and `i` of its end if it has one.
+priv fn next_fact(mut m: Merged, by_entity: bool) -> Option<(Hit, Option<(u64, u64)>)> needs { std.sys.Fs } fails { Error } {
+    if next_key(mut m)? is .Some((k, _)) { .Some(read_all(k, by_entity)) } else { .None }
+}
+
 /// What a fact is worth to a question: one of the present, of a moment, or all.
 priv fn seen(found: (Hit, Option<(u64, u64)>), at: Option<u64>) -> bool {
     let .Some(t) = at else { return true }
@@ -108,7 +120,7 @@ priv fn seen(found: (Hit, Option<(u64, u64)>), at: Option<u64>) -> bool {
 /// is live until a merge of runs brings the two together.
 priv fn end_fact(mut live: Keys, mut past: Keys, h: Hit, end: (u64, u64), covered: u64) {
     if h.f.t <= covered { put_keys(mut live, h, .Some(end)); return }
-    take_keys(mut live, h)
+    take_keys(mut live, h, .None)
     put_keys(mut past, h, .Some(end))
 }
 
@@ -121,8 +133,7 @@ test "runs and memory are one set of facts, also when a fact ends after its run 
                 defer std.sys.Fs.close_quiet(move fd)
                 let cache = Mutex.new(new_cache(SMALL))
                 defer { let _ = Mutex.into_inner(move cache) }
-                let d = Disk { fd, cache }
-                let all: Vec<(Hit, Option<(u64, u64)>)> = []
+                                let all: Vec<(Hit, Option<(u64, u64)>)> = []
                 let (live, past) = (no_keys(), no_keys())
                 // The roots of each order, of what is live and of what is past.
                 let roots: Vec<Vec<Link>> = [[], [], [], []]
@@ -167,8 +178,8 @@ test "runs and memory are one set of facts, also when a fact ends after its run 
                             for part in 0..2u64 {
                                 // Who asks for the present doesn't read the past.
                                 if part == 1 && time == last { continue }
-                                let m = merge(d, roots[2 * part + o], if part == 0 { live } else { past }, by_entity, p)
-                                while next_fact(mut m)? is .Some(f) { if seen(f, when) { got.push(f.clone()) } }
+                                let m = merge(fd, cache, roots[2 * part + o], if part == 0 { live } else { past }, by_entity, p)
+                                while next_fact(mut m, by_entity)? is .Some(f) { if seen(f, when) { got.push(f.clone()) } }
                             }
                             got.sort_by { x, y => std.Ord.cmp(both_keys(x.0, .None).0, both_keys(y.0, .None).0) }
                             let want: Vec<(Hit, Option<(u64, u64)>)> = []
@@ -196,7 +207,7 @@ priv fn some_keys(n: u64) -> Vec<str> {
 }
 
 /// What a walk says: its keys, or its error.
-priv fn told(d: Disk, r: Link, p: str) -> str needs { std.sys.Fs } { try { let w = walk_run(d, r, p); "${read_run(mut w)?}" } catch { e => "$e" } }
+priv fn told(fd: std.os.Fd, cache: Mutex<Cache>, r: Link, p: str) -> str needs { std.sys.Fs } { try { let w = walk_run(fd, cache, r, p); "${read_run(mut w)?}" } catch { e => "$e" } }
 
 test "each damaged byte of a run is an error for who reads it, and never another answer" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
@@ -211,17 +222,16 @@ test "each damaged byte of a run is an error for who reads it, and never another
         for i in 0..size {
             let cache = Mutex.new(new_cache(SMALL))
             defer { let _ = Mutex.into_inner(move cache) }
-            let d = Disk { fd, cache }
-            let b = std.bytes.Bytes.new()
+                        let b = std.bytes.Bytes.new()
             let _ = std.sys.Fs.read_at(fd, i, 1, mut b)?
             for x in [1u8, 128u8] {
                 let _ = std.sys.Fs.write_at(fd, i, [b.byte(0) ^ x])?
-                assert told(d, r, "").starts_with("Error.Corrupt")
-                let said = told(d, r, one)
+                assert told(fd, cache, r, "").starts_with("Error.Corrupt")
+                let said = told(fd, cache, r, one)
                 if said != few { assert said.starts_with("Error.Corrupt"); hurt += 1 }
                 // The damaged block was not kept.
                 let _ = std.sys.Fs.write_at(fd, i, b.view_of())?
-                assert told(d, r, one) == few && told(d, r, "") == all
+                assert told(fd, cache, r, one) == few && told(fd, cache, r, "") == all
                 cache.with({ mut c => c = new_cache(SMALL) })
             }
         }
@@ -229,10 +239,9 @@ test "each damaged byte of a run is an error for who reads it, and never another
         // A file that was cut, and a link to something else.
         let cache = Mutex.new(new_cache(SMALL))
         defer { let _ = Mutex.into_inner(move cache) }
-        let d = Disk { fd, cache }
-        assert told(d, Link { len: r.len + 1, ..r }, "").starts_with("Error.Corrupt") && told(d, Link { at: 0, ..r }, "").starts_with("Error.Corrupt")
+                assert told(fd, cache, Link { len: r.len + 1, ..r }, "").starts_with("Error.Corrupt") && told(fd, cache, Link { at: 0, ..r }, "").starts_with("Error.Corrupt")
         std.sys.Fs.truncate(fd, size - 1)?
-        assert told(d, r, "").starts_with("Error.Corrupt")
+        assert told(fd, cache, r, "").starts_with("Error.Corrupt")
     }
 }
 
@@ -247,9 +256,8 @@ test "each failed read of a run is an error, and the same walk goes on after it"
             let .Some(r) = write_all_keys(fd, mut size, keys)? else { fail Error.Exists }
             let cache = Mutex.new(new_cache(SMALL))
             defer { let _ = Mutex.into_inner(move cache) }
-            let d = Disk { fd, cache }
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
-            let w = walk_run(d, r, "")
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+            let w = walk_run(fd, cache, r, "")
             let got: Vec<str> = []
             let failed: u64 = 0
             loop {
@@ -266,9 +274,9 @@ test "each failed read of a run is an error, and the same walk goes on after it"
             cache.with({ mut c => c = new_cache(SMALL) })
             let counted: Vec<u64> = []
             while counted.len() < 2 {
-                let m = merge(d, [r, more], tail, true, "")
+                let m = merge(fd, cache, [r, more], tail, true, "")
                 let n: u64 = 0
-                try { while next_fact(mut m)? is .Some(_) { n += 1 }; counted.push(n) } catch { Error.Io { .. } => { failed += 1 }, e => fail e }
+                try { while next_fact(mut m, true)? is .Some(_) { n += 1 }; counted.push(n) } catch { Error.Io { .. } => { failed += 1 }, e => fail e }
             }
             assert counted == [62, 62] && failed < 2
             met += failed

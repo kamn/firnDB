@@ -238,7 +238,7 @@ test "what was written is read back, and one handle has the file" {
 
 test "a transaction is read from the file, and a failed or damaged read is an error" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        cut_setup()?
+        cut_setup(Limits {})?
         let db = Db.open("/db/c.clot")?
         defer Db.close(move db)
         assert db.tx(3)?.is_some() && db.tx(4)? == .None && db.tx(0)? == .None && db.tx(std.u64.MAX)? == .None
@@ -252,7 +252,8 @@ test "a transaction is read from the file, and a failed or damaged read is an er
         }
         assert failed == 1
         // The file is checked again at each read, so damage after it was opened is found too.
-        let (from, to) = (db.log[1].end, db.log[2].end)
+        let spot = spot_of(db, 2)?
+        let (from, to) = (spot.from, spot.from + spot.len)
         let met: u64 = 0
         for i in from..to {
             let b = std.bytes.Bytes.new()
@@ -340,16 +341,16 @@ test "a decimal in a file that is not in its one form is still one value" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let long: Value = .Decimal { d: Decimal { digits: 1500, scale: 3 } }
         let attrs: Vec<Attr> = [Attr { name: "d", kind: .Decimal, many: true }]
-        let once = new_file()
-        once.push_bytes(frame(genesis().hash, Tx { t: 1, at: 0, attrs: attrs.clone(), datoms: [Datom { e: 1, a: 0, v: long.clone(), add: true }] }).view_of())
+        let once = new_file(true)
+        once.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs: attrs.clone(), datoms: [Datom { e: 1, a: 0, v: long.clone(), add: true }] }).view_of())
         std.sys.Fs.write("/d.clot", once.view_of().to_vec())?
         {
             let db = Db.open("/d.clot")?
             defer Db.close(move db)
             assert db.now().get(1, "d")? == .Some(dec("1.5")) && db.now().find("d", dec("1.5"))? == [1]
         }
-        let twice = new_file()
-        twice.push_bytes(frame(genesis().hash, Tx { t: 1, at: 0, attrs, datoms: [Datom { e: 1, a: 0, v: long, add: true }, Datom { e: 1, a: 0, v: dec("1.5"), add: true }] }).view_of())
+        let twice = new_file(true)
+        twice.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs, datoms: [Datom { e: 1, a: 0, v: long, add: true }, Datom { e: 1, a: 0, v: dec("1.5"), add: true }] }).view_of())
         std.sys.Fs.write("/d.clot", twice.view_of().to_vec())?
         assert (try { let x = Db.open("/d.clot")?; Db.close(move x); "" } catch { e => "$e" }).contains("Corrupt")
         for bad in ["1.5", "\"x\"", "\"0.0000000000000000001\"", "null"] { assert (try { let _ = std.json.decode<Decimal>(bad)?; "" } catch { e => "$e" }).contains("Bad") }
@@ -389,11 +390,15 @@ const ACK: str = "/ack"
 
 priv fn io(e: Error) -> std.sys.IoError { std.sys.io(.Invalid, "$e") }
 
+/// So low that each transaction finds enough in memory for a run, that a run has several levels, and that the cache
+/// has room for a few blocks of them.
+priv fn tiny() -> Limits { Limits { facts: 3, cache: 3000, block: 100 } }
+
 /// A file with three transactions, and the number of the last one that `transact` returned.
-priv fn cut_setup() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn cut_setup(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/db")?
     try {
-        let db = Db.create("/db/c.clot")?
+        let db = start("/db/c.clot", true, l)?
         defer Db.close(move db)
         let _ = db.declare(schema())?
         let _ = db.transact(user(1, "ana"))?
@@ -402,35 +407,59 @@ priv fn cut_setup() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.write(ACK, [3u8])?
 }
 
-priv fn cut_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let db = try { Db.open("/db/c.clot")? } catch { e => fail io(e) }
+priv fn cut_run(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let db = try { start("/db/c.clot", false, l)? } catch { e => fail io(e) }
     defer Db.close(move db)
     // What `open` shows is a promise too.
     std.sys.Fs.write(ACK, [db.t().to_u8()])?
-    for _i in 0..3u64 {
-        let t = try { let next = db.t() + 1; db.transact([add(1, "user/name", text("t$next"))])? } catch { e => fail io(e) }
+    for _i in 0..(if l.facts < 10 { 5 } else { 3u64 }) {
+        // Where there are runs, one of them has many blocks and is longer than what a disk writes at once.
+        let ops: Vec<Op> = [add(1, "user/name", text("t${db.t() + 1}"))]
+        if l.facts < 10 { ops.push(add(1, "task/tag", text("${db.t() + 1}".repeat(600)))) }
+        let t = try { db.transact(ops)? } catch { e => fail io(e) }
         std.sys.Fs.write(ACK, [t.to_u8()])?
     }
 }
 
 /// All that was acknowledged is there, at most one more is, and the database still works.
-priv fn cut_verify() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn cut_verify(l: Limits) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let acked: u64 = if std.sys.Fs.exists(ACK)? { std.sys.Fs.read(ACK)?[0].to_u64() } else { 0 }
     try {
-        let db = Db.open("/db/c.clot")?
+        let db = start("/db/c.clot", false, l)?
         defer Db.close(move db)
         let t = db.t()
-        let right = t >= acked && t <= acked + 1 && db.now().check_all()?.is_empty()
-        if t >= 3 { right = right && db.now().get(1, "user/name")? == .Some(text("t$t")) }
+        let right = t >= acked && t <= acked + 1 && db.now().check_all()?.is_empty() && is_whole(db)?
         let _ = db.declare(schema())?
-        right && db.t() == t + 1
+        right && db.t() == t + 1 && is_whole(db)?
     } catch { e => { let _: Error = e; false } }
 }
 
-priv layer Commits: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } { cut_setup()? }
-    fn run() fails { std.sys.IoError } { cut_run()? }
-    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+/// Whether each transaction of `cut_setup` and `cut_run` has its name in the past, in the history and in the log.
+priv fn is_whole(db: Db) -> bool needs { std.sys.Fs } fails { Error } {
+    let names: Vec<str> = []
+    for f in db.history().s.facts(1)? { if f.a == 1 { names.push("${f.v} ${f.t} ${f.add}") } }
+    let want: Vec<str> = []
+    for t in 2..db.t() + 1 {
+        let .Some(x) = db.tx(t)? else { return false }
+        if x.datoms.is_empty() { continue }
+        let name = if t == 2 { "ana" } else { "t$t" }
+        if t > 2 { want.push("${text(if t == 3 { "ana" } else { "t${t - 1}" })} $t false") }
+        want.push("${text(name)} $t true")
+        if db.as_of(t).all(1, "user/name")? != [text(name)] || db.as_of(t).all(1, "task/tag")?.len() > t { return false }
+    }
+    names == want
+}
+
+/// Transactions on the file of `cut_setup`, after a power cut left it as `change` makes it.
+priv layer Cuts(l: Limits, change: fn(mut Vec<u8>) -> ()): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        cut_setup(l)?
+        let b = std.sys.Fs.read("/db/c.clot")?
+        change(mut b)
+        std.sys.Fs.write("/db/c.clot", b)?
+    }
+    fn run() fails { std.sys.IoError } { cut_run(l)? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_verify(l)? }
 }
 
 /// `create` until it has answered once, then two transactions.
@@ -446,7 +475,7 @@ priv fn birth_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError 
 }
 
 priv fn birth_verify() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(ACK)? { return cut_verify()? }
+    if std.sys.Fs.exists(ACK)? { return cut_verify(Limits {})? }
     std.sys.Fs.make_dir_all("/db")?
     // `create` did not answer. Either it can be done again, or it was done.
     try { let db = Db.create("/db/c.clot")?; let new = db.t() == 0; Db.close(move db); new } catch { e => { let _: Error = e; false } }
@@ -459,64 +488,86 @@ priv layer Births: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn verify() -> bool fails { std.sys.IoError } { birth_verify()? }
 }
 
-/// Power fails while it recovers from a power cut that tore a frame.
-priv layer TornFrame: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } {
-        cut_setup()?
-        let b = std.sys.Fs.read("/db/c.clot")?
-        for i in 0..100u64 { b.push(b[DATA + i]) }
-        std.sys.Fs.write("/db/c.clot", b)?
-    }
-    fn run() fails { std.sys.IoError } { cut_run()? }
-    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+priv fn as_it_is(mut _b: Vec<u8>) { }
+
+priv fn torn_frame(mut b: Vec<u8>) { for i in 0..100u64 { b.push(b[DATA + i]) } }
+
+/// The place of the newer mark.
+priv fn best_at(b: Vec<u8>) -> u64 {
+    let (x, y) = (read_mark(b.view_of(), 0) ?? genesis(false), read_mark(b.view_of(), SLOT) ?? genesis(false))
+    if (x.t, x.end) > (y.t, y.end) { 0 } else { SLOT }
 }
 
-/// The same, for one that tore the mark of transaction 3.
-priv layer TornMark: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } {
-        cut_setup()?
-        let b = std.sys.Fs.read("/db/c.clot")?
-        b[SLOT + 60] = b[SLOT + 60] ^ 255
-        std.sys.Fs.write("/db/c.clot", b)?
-    }
-    fn run() fails { std.sys.IoError } { cut_run()? }
-    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+/// The older one says that the last transaction, or the last run, was never finished.
+priv fn torn_mark(mut b: Vec<u8>) { let i = best_at(b) + 60; b[i] = b[i] ^ 255 }
+
+/// A run that was written, with nothing in it that anybody could read, or the first `len` bytes of it.
+priv fn add_run(mut b: Vec<u8>, len: u64) {
+    let r = std.bytes.Bytes.new()
+    r.push_u64_le(IS_RUN | (700 + 2 + FOOT_EXTRA))
+    for _i in 0..700u64 { r.push_byte(7) }
+    r.push_str("{}")
+    r.push_u64_le(2)
+    r.push_bytes(std.hash.blake3([123, 125]))
+    for i in 0..std.num.min(len, r.len()) { b.push(r.byte(i)) }
 }
+const RUN_LEN: u64 = 750
+
+priv fn torn_run(mut b: Vec<u8>) { add_run(mut b, 720) }
+priv fn whole_run(mut b: Vec<u8>) { add_run(mut b, RUN_LEN) }
+
+/// The length of a run is written last, but nothing says that it gets to the disk last.
+priv fn hollow_run(mut b: Vec<u8>) { let at = b.len(); add_run(mut b, RUN_LEN); for i in at..at + 8 { b[i] = 0 } }
+
+priv fn run_and_torn_mark(mut b: Vec<u8>) { whole_run(mut b); let i = SLOT - best_at(b) + 60; b[i] = b[i] ^ 255 }
 
 /// The process died between the write of frame 4 and its flush: only the system's cache has it. The
 /// next process finds it, and must flush it before it marks it.
 priv layer Unflushed: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
-        cut_setup()?
+        cut_setup(Limits {})?
         let b = std.sys.Fs.read("/db/c.clot")?
-        let best = read_mark(b.view_of(), SLOT) ?? genesis()
+        let best = read_mark(b.view_of(), SLOT) ?? genesis(true)
         let v: Vec<Datom> = [Datom { e: 1, a: 1, v: text("t3"), add: false }, Datom { e: 1, a: 1, v: text("t4"), add: true }]
         let f = frame(best.hash, Tx { t: 4, at: 0, attrs: [], datoms: v })
         let fd = std.sys.Fs.open("/db/c.clot", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         let _ = std.sys.Fs.write_at(fd, best.end, f.view_of())?
     }
-    fn run() fails { std.sys.IoError } { cut_run()? }
-    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+    fn run() fails { std.sys.IoError } { cut_run(Limits {})? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_verify(Limits {})? }
 }
 
 priv fn swept(name: str, s: std.sim.CutSweep) needs { std.test.Asserts } {
     if !s.passed() || s.edges() < 12 { std.test.fail_msg("$name: ${s.edges()} edges, first bad ${s.first_bad()}") }
 }
 
-test "a power cut at any write or flush of a commit loses nothing acknowledged" {
-    swept("commits", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Commits } { std.sim.sim_fs_cut_sweep()? })
+/// What is found when the power comes back, and how it got there.
+priv struct Left { name: str, change: fn(mut Vec<u8>) -> () }
+
+test "a power cut at any write or flush of a commit, also while an earlier cut is repaired, loses nothing acknowledged" {
+    let cases = [Left { name: "commits", change: as_it_is }, Left { name: "torn frame", change: torn_frame }, Left { name: "torn mark", change: torn_mark }]
+    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(Limits {}, c.change) } { std.sim.sim_fs_cut_sweep()? }) }
 }
+
+// Each of these transactions writes a run first.
+test "a power cut at any write or flush of an index step loses nothing acknowledged" {
+    for c in [Left { name: "runs", change: as_it_is }] { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+
+test "a power cut while an index step that was cut is repaired" {
+    let cases = [Left { name: "mark of a run", change: torn_mark }, Left { name: "torn run", change: torn_run }, Left { name: "hollow run", change: hollow_run }]
+    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+
+test "a power cut while a run without a mark is cut off" {
+    let cases = [Left { name: "whole run", change: whole_run }, Left { name: "whole run, torn mark", change: run_and_torn_mark }]
+    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+
 test "a power cut while the file is made" {
     swept("births", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Births } { std.sim.sim_fs_cut_sweep()? })
 }
-test "a power cut while a torn frame is cut off" {
-    swept("torn frame", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, TornFrame } { std.sim.sim_fs_cut_sweep()? })
-}
-test "a power cut while a torn mark is written again" {
-    swept("torn mark", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, TornMark } { std.sim.sim_fs_cut_sweep()? })
-}
-
 test "a power cut while a commit that was never flushed is taken over" {
     swept("unflushed", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Unflushed } { std.sim.sim_fs_cut_sweep()? })
 }
@@ -527,7 +578,7 @@ test "after a failed write or flush the handle stops, and the file opens with al
     for at in 1..60u64 {
         for drop in [false, true] {
             provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-                cut_setup()?
+                cut_setup(Limits {})?
                 let db = Db.open("/db/c.clot")?
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop })
                 let acked: u64 = 3
@@ -555,6 +606,8 @@ test "after a failed write or flush the handle stops, and the file opens with al
 
 // ---- Damage ----
 
+const MARK_LEN: u64 = 136
+
 /// Opens `bytes`: the content must be `want`, or the damage must be reported and the file left alone.
 /// True if it was reported.
 priv fn damaged(bytes: Vec<u8>, want: str, what: str) -> bool needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
@@ -574,7 +627,7 @@ priv fn damaged(bytes: Vec<u8>, want: str, what: str) -> bool needs { std.sys.Fs
 
 test "damage to any byte, and any cut, is repaired or reported: never other data" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        cut_setup()?
+        cut_setup(Limits {})?
         let good = std.sys.Fs.read("/db/c.clot")?
         let want = {
             let db = Db.open("/db/c.clot")?
@@ -584,7 +637,7 @@ test "damage to any byte, and any cut, is repaired or reported: never other data
         let marks: u64 = 0
         for i in 0..good.len() {
             // The empty part of a slot is all alike: the first and last of it will do.
-            let pad = i < DATA && i % SLOT > SLOT_LEN && i % SLOT != SLOT - 1
+            let pad = i < DATA && i % SLOT > MARK_LEN && i % SLOT != SLOT - 1
             if pad { continue }
             for x in [1u8, 128u8, 255u8] {
                 let b = good.clone()
@@ -595,7 +648,7 @@ test "damage to any byte, and any cut, is repaired or reported: never other data
         }
         assert marks > 500
         for n in 0..good.len() {
-            if n > SLOT_LEN && n < DATA && n % 512 != 0 { continue }
+            if n > MARK_LEN && n < DATA && n % 512 != 0 { continue }
             assert damaged(good.slice(0, n), want, "cut to $n")?
         }
         let both = good.clone()
