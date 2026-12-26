@@ -170,7 +170,7 @@ priv fn view_at(db: Db, t: u64) -> State from { db } {
 
 /// Goes through the keys of `trees` that start with `prefix`, in the runs from `from` on and in memory.
 priv fn walks(db: Db, trees: Vec<u64>, from: u64, prefix: str) -> Merged from { db } {
-    let m = Merged { runs: [], sets: [], live: 0, low: .None, begun: false }
+    let m = Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: false }
     // Most entities are only in a few runs, since those who come later get higher numbers.
     let e: Option<u64> = if trees[0] % PAST == BY_ENTITY && !prefix.is_empty() { let r = Reading { k: prefix, at: 0 }; .Some(next_number(mut r)) } else { .None }
     for tree in trees {
@@ -212,7 +212,7 @@ pub fn State.attr_id(s: State, name: str) -> Option<u64> {
 priv struct Scan { s: State, by_entity: bool, keys: Merged, end: Option<Hit> }
 
 priv fn scan(s: State, by_entity: bool, prefix: str) -> Scan from { s } {
-    let .Facts { db } = s.of else { return Scan { s, by_entity, keys: Merged { runs: [], sets: [], live: 0, low: .None, begun: true }, end: .None } }
+    let .Facts { db } = s.of else { return Scan { s, by_entity, keys: Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: true }, end: .None } }
     let tree = if by_entity { BY_ENTITY } else { BY_ATTR }
     let trees: Vec<u64> = if s.t < db.mark.t || s.history { [tree, PAST + tree] } else { [tree] }
     Scan { s, by_entity, keys: walks(db, trees, 0, prefix), end: .None }

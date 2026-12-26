@@ -97,7 +97,7 @@ test "a run gives the keys that were written, for any prefix, through a cache of
 // ---- Facts that end after they were written ----
 
 priv fn merge(fd: std.os.Fd, cache: Mutex<Cache>, roots: Vec<Link>, keys: Keys, by_entity: bool, prefix: str) -> Merged from { fd, cache, keys } {
-    let m = Merged { runs: [], sets: [], live: 0, low: .None, begun: false }
+    let m = Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: false }
     for r in roots { m.runs.push(walk_run(fd, cache, r, prefix)) }
     m.live = roots.len()
     if by_entity { m.sets.push(walk(keys.by_entity, prefix)) } else { m.sets.push(walk(keys.by_attr, prefix)) }

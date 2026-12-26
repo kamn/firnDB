@@ -69,7 +69,10 @@ priv fn keep(mut c: Cache, at: u64, move n: Unpacked) {
 priv fn load(fd: std.os.Fd, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
     let raw = std.bytes.Bytes.new()
     try { let _ = std.sys.Fs.read_at(fd, l.at, l.len, mut raw)? } catch { e => fail Error.Io { what: "$e" } }
-    if raw.len() == l.len && sum_of(raw.view_of()) == l.hash && unpack(raw.view_of()) is .Some(n) { return n.clone() }
+    if raw.len() == l.len && sum_of(raw.view_of()) == l.hash {
+        let block = unpack(raw.view_of())
+        if move block is .Some(n) { return n }
+    }
     fail Error.Corrupt { at: l.at, why: "a block of an index is damaged" }
 }
 
@@ -162,7 +165,8 @@ priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error }
                 // Without the lock, so that nobody waits for the disk of another one.
                 let n = load(w.fd, l)?
                 s = look(n, lo, w.prefix)
-                w.cache.with({ mut c => keep(mut c, l.at, n.clone()) })
+                let rest: Option<Unpacked> = .Some(move n)
+                w.cache.with({ mut c => let .Some(x) = std.mem.replace(mut rest, .None) else { return }; keep(mut c, l.at, move x) })
             }
             if s is .Down { to, then: next } { l = to; if next is .Some(_) { then = next.clone() } }
             if s is .Leaf { keys, more } {
@@ -182,44 +186,55 @@ priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error }
 /// run or in memory. That key starts with the one of the fact, so it is the next one in the order of all.
 ///
 /// The first `live` runs and the first set are of what is live, and the others of what is past. `low` is which
-/// one has the next key, once that was looked for.
-priv struct Merged { runs: Vec<RunWalk>, sets: Vec<Walk>, live: u64, low: Option<u64>, begun: bool }
+/// one has the next key, once that was looked for, and `second` which other one has the key after it or the same.
+priv struct Merged { runs: Vec<RunWalk>, sets: Vec<Walk>, live: u64, low: Option<u64>, second: Option<u64>, begun: bool }
 
 priv fn head(m: Merged, i: u64) -> view str {
     let n = m.runs.len()
     if i < n { key_at(m.runs[i].block, m.runs[i].i) } else { key_at(m.sets[i - n].block, m.sets[i - n].i) }
 }
 
-/// Which one has the lowest key that is left. All of them go on from `passed` first, so equal keys are one key.
-priv fn lowest(mut m: Merged, passed: str) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+priv fn has_head(mut m: Merged, i: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let n = m.runs.len()
-    let best: Option<u64> = .None
-    for i in 0..n + m.sets.len() {
-        if !(if i < n { has_run_key(mut m.runs[i])? } else { has_key(mut m.sets[i - n]) }) { continue }
-        if head(m, i) == passed {
-            if i < n { m.runs[i].i += 1 } else { m.sets[i - n].i += 1 }
-            if !(if i < n { has_run_key(mut m.runs[i])? } else { has_key(mut m.sets[i - n]) }) { continue }
-        }
-        if best is .Some(j) && !(head(m, i) < head(m, j)) { continue }
-        best = .Some(i)
+    if i < n { has_run_key(mut m.runs[i])? } else { has_key(mut m.sets[i - n]) }
+}
+
+priv fn step(mut m: Merged, i: u64) { let n = m.runs.len(); if i < n { m.runs[i].i += 1 } else { m.sets[i - n].i += 1 } }
+
+/// Finds the lowest key that is left, after `passed`. Equal keys are one key.
+priv fn go_on(mut m: Merged, passed: str) needs { std.sys.Fs } fails { Error } {
+    // Mostly the same one goes on, since what is written together is often close together.
+    if m.low is .Some(i) {
+        step(mut m, i)
+        if has_head(mut m, i)? && !(m.second is .Some(j) && !(head(m, i) < head(m, j))) { return }
     }
-    best
+    m.low = .None
+    m.second = .None
+    for i in 0..m.runs.len() + m.sets.len() {
+        if !has_head(mut m, i)? { continue }
+        if head(m, i) == passed { step(mut m, i); if !has_head(mut m, i)? { continue } }
+        if m.low is .Some(j) && !(head(m, i) < head(m, j)) {
+            if !(m.second is .Some(k) && !(head(m, i) < head(m, k))) { m.second = .Some(i) }
+        } else {
+            m.second = m.low
+            m.low = .Some(i)
+        }
+    }
 }
 
 /// The next key, and whether it is one of the past: from there, or an end that just met its fact, which the key says
 /// too. After an error the walk is over: make another.
 priv fn next_key(mut m: Merged) -> Option<(str, bool)> needs { std.sys.Fs } fails { Error } {
-    if !m.begun { m.low = lowest(mut m, "")?; m.begun = true }
+    if !m.begun { go_on(mut m, "")?; m.begun = true }
     let .Some(i) = m.low else { return .None }
     let k: str = head(m, i).to_owned()
     let past = if i < m.runs.len() { i >= m.live } else { i > m.runs.len() }
-    let next = lowest(mut m, k)?
-    if next is .Some(j) && head(m, j).starts_with(k) {
+    go_on(mut m, k)?
+    if m.low is .Some(j) && head(m, j).starts_with(k) {
         k = head(m, j).to_owned()
         past = true
-        next = lowest(mut m, k)?
+        go_on(mut m, k)?
     }
-    m.low = next
     .Some((k, past))
 }
 
