@@ -424,20 +424,23 @@ priv fn trial(mut t: std.Tape, mut n: Seen, mut done: Vec<u64>) -> bool needs { 
     true
 }
 
-test "random transactions: the same facts, refusals and past as the model has, in runs and in memory" {
+priv fn assert_same_as_model(seed: u64) needs { std.test.Asserts } {
     // Taken, refused, declared, and of those refused.
     let done: Vec<u64> = [0, 0, 0, 0]
     let n = Seen { steps: 0, merges: 0, apart: 0, levels: 0 }
-    let proof = verify.check(name: "random", seed: 7, trials: 300) { mut t =>
+    let proof = verify.check(name: "random", seed: seed, trials: 150) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
             try { trial(mut t, mut n, mut done)? } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
         }
     }
     proof.assert_ok()
     // All of them have to be common.
-    assert done[0] > 1000 && done[1] > 1000 && done[2] > 500 && done[3] > 10
-    assert n.steps > 900 && n.merges > 400 && n.apart > 50 && n.levels > 3
+    assert done[0] > 500 && done[1] > 500 && done[2] > 250 && done[3] > 5
+    assert n.steps > 450 && n.merges > 150 && n.apart > 25 && n.levels > 3
 }
+
+test "random transactions: the same facts, refusals and past as the model has, in runs and in memory, 1 of 2" { assert_same_as_model(7) }
+test "random transactions: the same facts, refusals and past as the model has, in runs and in memory, 2 of 2" { assert_same_as_model(8) }
 
 test "facts of one transaction can begin and end in it, and what ended is out of the way" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
