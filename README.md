@@ -106,6 +106,17 @@ fn questions(db: clot.Db) fails { clot.Error } {
 
 Inputs never become query text, so an input can't change the query. In a Blood string, write `$$name` for `$name`.
 
+`now()`, `as_of(t)`, `since(t)` and `history()` are views. They copy nothing and cost nothing to make, however old `t` is. The
+compiler refuses to change the database while one is still used: keep `db.t()`, and ask for `as_of` of it afterwards.
+
+```rust
+fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+    let t = db.t()
+    let _ = db.transact([.Add { e, attr: "task/percent", v: .Int { n: 95 } }])?
+    db.as_of(t).get(e, "task/percent") == db.now().get(e, "task/percent")   // false, if it was not 95 before
+}
+```
+
 **What is stricter than in Datomic**
 
 | | Datomic | clot |
@@ -163,7 +174,8 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 ## A file that survives
 
 Facts never change, so the log *is* the database, and nothing that was written is written over, except two small
-marks at the start. The indexes are made in memory from the log.
+marks at the start. When it is opened, all facts are put in memory as sorted keys, by entity and by attribute. What is true
+now is apart from what ended, so a value that changed a million times is as quick to read as another one.
 
 - **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return.
 - **Crash or damage?** Past the last mark, a bad frame is a commit that nobody was told about, and is cut off. Before
@@ -181,7 +193,7 @@ their repair from other replicas: clot **finds** damage and doesn't mend it. Kee
 
 `blood test` takes some seconds. It cuts the power before and after each write and flush (also while recovering),
 fails each write and flush, damages every byte of a file, cuts the file at each length, and compares random
-transactions with a full check. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
+transactions, their refusals and every moment of the past with a simpler model. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
 that tries every value for every variable.
 
 ## Limits
