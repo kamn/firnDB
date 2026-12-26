@@ -1396,7 +1396,7 @@ test "random queries agree with brute force, in any order of clauses" {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             try {
                 // In runs, in memory, or in both.
-                let l = [Limits {}, tiny(), Limits { facts: 12, cache: 3000, block: 100 }][t.pick(3)]
+                let l = [Limits {}, tiny(), Limits { facts: 12, cache: 1200, block: 100 }][t.pick(3)]
                 let db = start("/q.clot", true, l)?
                 defer Db.close(move db)
                 let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }, Attr { name: "m", kind: .Decimal, many: true }, Attr { name: "w", kind: .Instant, many: true },

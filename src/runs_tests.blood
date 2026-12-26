@@ -3,7 +3,7 @@ namespace clot
 const FILE: str = "/runs"
 
 /// About four blocks of the size that these tests write.
-const SMALL: u64 = 3000
+const SMALL: u64 = 1300
 
 priv fn open_file() -> std.os.Fd needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.open(FILE, .ReadWriteCreate)? } catch { e => fail Error.Io { what: "$e" } }

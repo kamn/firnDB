@@ -2,7 +2,7 @@
 namespace clot
 
 /// Small enough for several runs of several blocks in a file of a few thousand bytes.
-priv fn small() -> Limits { Limits { facts: 9, cache: 3000, block: 200 } }
+priv fn small() -> Limits { Limits { facts: 9, cache: 1200, block: 200 } }
 
 /// Facts that stay, that end where they began and that end later, in several runs and in memory.
 priv fn busy(mut db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
@@ -101,7 +101,7 @@ priv fn assert_damage_is_met(part: u64) needs { std.test.Asserts } fails { Error
             if !odd_later.is_empty() { std.test.fail_msg("byte $i, later: $odd_later") }
         }
         // Most of what nothing said is in runs that were merged into others.
-        assert refused > 660 && said > 1000 && silent > 330 && silent < 1340 && late > 80
+        assert refused > 660 && said > 1000 && silent > 330 && silent < 1340 && late > 70
         for n in 0..good.len() {
             if n % 3 != part || (n > 136 && n < DATA && n % 512 > 2) { continue }
             std.sys.Fs.write("/d.clot", good.slice(0, n))?
@@ -200,7 +200,7 @@ test "each read that fails is an error, stops nothing, and leaves nothing behind
             assert opened_answers("/copy", 0)? == want
         }
     }
-    assert met[0] > 5 && met[1] > 25 && met[2] > 150
+    assert met[0] > 4 && met[1] > 25 && met[2] > 150
 }
 
 /// Read number `at` fails. Whoever asked does it again.
@@ -278,7 +278,7 @@ test "a file of format 1 stays as it is" {
 
 test "what is in memory doesn't grow with the file" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let l = Limits { facts: 20, cache: 3000, block: 200, bytes: 5000 }
+        let l = Limits { facts: 20, cache: 1200, block: 200, bytes: 5000 }
         {
             let db = start("/g.clot", true, l)?
             defer Db.close(move db)

@@ -360,12 +360,12 @@ priv fn put_in(mut w: Writer, level: u64, k: str, n: u64, to: Option<Link>) need
     if w.levels[level].n >= least && w.levels[level].raw.len() + size > w.limit {
         w.levels[level].raw = fill_up(w.levels[level].raw, w.limit)
         shut(mut w, level)?
-        shared = 0
     }
     if w.levels[level].n == 0 {
         w.levels[level].raw.push_byte(if level == 0 { 0 } else { 1 })
         w.levels[level].from = k[0..n].clone()
         w.levels[level].last = ""
+        shared = 0
     }
     push_varint(mut w.levels[level].raw, shared)
     push_varint(mut w.levels[level].raw, k.len() - shared)
