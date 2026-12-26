@@ -1,0 +1,279 @@
+/// Files with runs: what a crash can leave, damage, and reads that fail.
+namespace clot
+
+/// Small enough for several runs of several blocks in a file of a few thousand bytes.
+priv fn small() -> Limits { Limits { facts: 9, cache: 3000, block: 200 } }
+
+/// Facts that stay, that end where they began and that end later, in several runs and in memory.
+priv fn busy(mut db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let _ = db.declare(schema().slice(0, 9))?
+    for e in 1..4u64 { let _ = db.transact(user(e, ["ana", "bo", "cy"][e - 1]))? }
+    for i in 0..5u64 { let _ = db.transact([add(4 + i, "task/owner", .Ref { e: 1 + i % 3 }), add(4 + i, "task/tag", text("tag $i")), add(4 + i % 2, "task/percent", int(i.to_i64()))])? }
+    let _ = db.transact([add(1, "user/name", text("Ana")), del(4, "task/tag", text("tag 0")), del(5, "task/tag", text("tag 1"))])?
+    let _ = db.transact([add(2, "user/name", text("Bo"))])?
+}
+
+priv fn more(mut db: Db, i: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    db.transact([add(3, "user/name", text("cy $i")), add(1, "task/tag", text("$i")), add(1, "task/percent", int(i.to_i64()))])?
+}
+
+/// All that can be asked, each as its answer or its error.
+priv fn answers(db: Db) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["${db.t()} ${db.fresh()} ${std.enc.hex_str(db.root())}"]
+    out.push(try { insides(db.now())? } catch { e => "$e" })
+    out.push(try { insides(db.history().s)? } catch { e => "$e" })
+    out.push(try { "${db.t_at(0)?} ${db.t_at(std.i64.MAX)?}" } catch { e => "$e" })
+    out.push(try { "${db.now().q("[:find ?n ?p :where [?e :task/owner ?u] [?u :user/name ?n] [?e :task/percent ?p]]", [])?}" } catch { e => "$e" })
+    out.push(try { "${db.history().q("[:find ?tx ?at :where [?tx :db/txInstant ?at]]", [])?}" } catch { e => "$e" })
+    for t in 1..db.t() + 1 {
+        out.push(try { "${db.tx(t)?}" } catch { e => "$e" })
+        if t % 5 == 3 { out.push(try { insides(db.as_of(t))? } catch { e => "$e" }) }
+    }
+    out
+}
+
+/// The first answer that is neither the one in `want` nor an error that starts with `error`. `n` counts the errors.
+priv fn wrong_one(got: Vec<str>, want: Vec<str>, error: str, mut n: u64) -> str {
+    if got.len() != want.len() { return "${got.len()} answers" }
+    for i in 0..got.len() { if got[i].starts_with(error) { n += 1 } else if got[i] != want[i] { return "answer $i: ${got[i]}\n and not ${want[i]}" } }
+    ""
+}
+
+/// Opens `path`, does `n` more transactions, and gives all answers.
+priv fn opened_answers(path: str, n: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start(path, false, small())?
+    defer Db.close(move db)
+    for i in 0..n { let _ = more(mut db, i)? }
+    answers(db)
+}
+
+priv fn padded(v: Vec<bool>, size: u64, with: bool) -> Vec<bool> { let out = v.clone(); while out.len() < size { out.push(with) }; out }
+
+test "each damaged byte of a file with runs is repaired or reported, or nobody needs it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let roots: Vec<u64> = []
+        {
+            let db = start("/b.clot", true, small())?
+            defer Db.close(move db)
+            busy(mut db)?
+            assert db.runs.len() == 2 && db.runs.all({ r => r.trees[BY_ENTITY] is .Some(_) }) && db.runs[0].trees[PAST] is .Some(_) && tail_size(db) > 0
+            for r in db.runs { for x in r.trees { if x is .Some(l) { roots.push(l.at + l.len) } } }
+        }
+        let good = std.sys.Fs.read("/b.clot")?
+        std.sys.Fs.write("/d.clot", good)?
+        // Runs that were merged into others. Nobody reads those, nor how long a run is, nor what follows its keys,
+        // unless it is the last one.
+        let spare: Vec<bool> = padded([], DATA, false)
+        while spare.len() < good.len() {
+            let from = spare.len()
+            let n = u64_at(good.view_of(), from)
+            if n < IS_RUN { spare = padded(spare, from + n + FRAME_EXTRA, false); continue }
+            let end = from + 8 + (n - IS_RUN)
+            spare = padded(spare, from + 8, true)
+            for x in roots { if from < x && x < end { spare = padded(spare, x, false) } }
+            spare = padded(spare, end, true)
+        }
+        let want = opened_answers("/d.clot", 0)?
+        let later = opened_answers("/d.clot", 2)?
+        // Damage that `open` refused, that some answers were, that nothing said, and that a later change met.
+        let (refused, said, silent, late): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for i in 0..good.len() {
+            if i < DATA && i % SLOT > 136 && i % SLOT != SLOT - 1 { continue }
+            let b = good.clone()
+            b[i] = b[i] ^ [1u8, 128, 255][i % 3]
+            std.sys.Fs.write("/d.clot", b)?
+            let got = try { opened_answers("/d.clot", 0)? } catch { Error.Corrupt { .. } => [], e => fail e }
+            if got.is_empty() {
+                assert std.sys.Fs.read("/d.clot")? == b && i >= DATA
+                refused += 1
+                continue
+            }
+            let n: u64 = 0
+            let odd = wrong_one(got, want, "Error.Corrupt", mut n)
+            if !odd.is_empty() { std.test.fail_msg("byte $i: $odd") }
+            if n > 0 { said += 1 } else if i >= DATA { silent += 1; assert spare[i] }
+            if i % 4 != 0 { continue }
+            // A new run is made of the damaged ones, or it isn't made.
+            std.sys.Fs.write("/d.clot", b)?
+            let then = try { opened_answers("/d.clot", 2)? } catch { Error.Corrupt { .. } => [], e => fail e }
+            let odd_later = if then.is_empty() { late += 1; "" } else { wrong_one(then, later, "Error.Corrupt", mut n) }
+            if !odd_later.is_empty() { std.test.fail_msg("byte $i, later: $odd_later") }
+        }
+        // Most of what nothing said is in runs that were merged into others.
+        assert refused > 2000 && said > 3000 && silent > 1000 && silent < 4000 && late > 250
+        for n in 0..good.len() {
+            if n > 136 && n < DATA && n % 512 != 0 { continue }
+            std.sys.Fs.write("/d.clot", good.slice(0, n))?
+            assert (try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }).starts_with("Error.Corrupt")
+        }
+    }
+}
+
+priv fn torn_run_and_mark(mut b: Vec<u8>) { torn_run(mut b); let i = SLOT - best_at(b) + 60; b[i] = b[i] ^ 255 }
+priv fn run_and_more(mut b: Vec<u8>) { whole_run(mut b); b.push(0) }
+priv fn two_runs(mut b: Vec<u8>) { whole_run(mut b); whole_run(mut b) }
+
+test "what is after the last mark is cut off, or shows that a mark was lost" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        cut_setup(tiny(), false)?
+        let good = std.sys.Fs.read("/db/c.clot")?
+        let want = opened_answers("/db/c.clot", 0)?
+        let fine = [Left { name: "nothing", change: as_it_is }, Left { name: "torn mark", change: torn_mark }, Left { name: "torn run", change: torn_run },
+            Left { name: "hollow run", change: hollow_run }, Left { name: "whole run", change: whole_run },
+            // The mark of a run was being written: all that is in the run is in the frames too.
+            Left { name: "whole run, torn mark", change: run_and_torn_mark }]
+        for c in fine {
+            let b = good.clone()
+            let change = c.change
+            change(mut b)
+            std.sys.Fs.write("/d.clot", b)?
+            assert opened_answers("/d.clot", 0)? == want && std.sys.Fs.read("/d.clot")?.len() == good.len()
+            assert opened_answers("/d.clot", 3)?.len() > want.len() + 2
+        }
+        // One crash can't do both of these. And nothing is written after a run before it has its mark.
+        let odd = [Left { name: "torn run, torn mark", change: torn_run_and_mark }, Left { name: "run and more", change: run_and_more }, Left { name: "two runs", change: two_runs }]
+        for c in odd {
+            let b = good.clone()
+            let change = c.change
+            change(mut b)
+            std.sys.Fs.write("/d.clot", b)?
+            let said = try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }
+            if !said.starts_with("Error.Corrupt") || std.sys.Fs.read("/d.clot")? != b { std.test.fail_msg("${c.name}: $said") }
+        }
+    }
+}
+
+test "each read that fails is an error, stops nothing, and leaves nothing behind" {
+    let want: Vec<str> = []
+    // Where the failed read was: in `open`, in a change, in an answer.
+    let met: Vec<u64> = [0, 0, 0]
+    for at in 0..300u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            {
+                let db = start("/b.clot", true, small())?
+                defer Db.close(move db)
+                busy(mut db)?
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+            let failed: u64 = 0
+            try { let db = start("/b.clot", false, small())?; Db.close(move db) } catch { Error.Io { .. } => { failed = 1; met[0] += 1 }, e => fail e }
+            // The fault is in here only if it wasn't above. So `open` can be asked again.
+            let db = try { start("/b.clot", false, small())? } catch { Error.Io { .. } => start("/b.clot", false, small())?, e => fail e }
+            defer Db.close(move db)
+            for i in 0..4u64 {
+                let (t, root) = (db.t(), db.root())
+                let said = try { let _ = more(mut db, i)?; "" } catch { e => "$e" }
+                if said.is_empty() { continue }
+                assert said.starts_with("Error.Io") && db.t() == t && db.root() == root && std.sys.Fs.size(db.fd)? == db.mark.end
+                met[1] += 1
+                failed += 1
+                let _ = more(mut db, i)?
+            }
+            let got = answers(db)
+            let n: u64 = 0
+            if want.is_empty() { want = got.clone() }
+            let odd = wrong_one(got, want, "Error.Io", mut n)
+            if !odd.is_empty() { std.test.fail_msg("read $at: $odd") }
+            if n > 0 { met[2] += 1; failed += 1 }
+            // This fault is behind us, so all is well from here on.
+            assert failed < 2 && (failed == 0 || answers(db) == want)
+            if failed == 0 { continue }
+            std.sys.Fs.write("/copy", std.sys.Fs.read("/b.clot")?)?
+            assert opened_answers("/copy", 0)? == want
+        }
+    }
+    assert met[0] > 5 && met[1] > 25 && met[2] > 150
+}
+
+/// Read number `at` fails. Whoever asked does it again.
+priv layer Retries(at: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } { cut_setup(tiny(), false)? }
+    fn run() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+        let db = try { start("/db/c.clot", false, tiny())? } catch { e => fail io(e) }
+        defer Db.close(move db)
+        for _i in 0..3u64 {
+            let ops: Vec<Op> = [add(1, "user/name", text("t${db.t() + 1}")), add(1, "task/tag", text("${db.t() + 1}".repeat(300)))]
+            let t = try { db.transact(ops)? } catch { e => {
+                let _: Error = e
+                // It was taken off again, with all that was written.
+                if db.poisoned || std.sys.Fs.size(db.fd)? != db.mark.end { fail std.sys.io(.Invalid, "a failed read left something behind") }
+                try { db.transact(ops)? } catch { x => fail io(x) }
+            } }
+            std.sys.Fs.write(ACK, [t.to_u8()])?
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        cut_verify(tiny())?
+    }
+}
+
+test "a power cut after a read that failed in an index step" {
+    // Those from 11 to 14 are the ones of the first merge, so there are more writes and flushes than without them.
+    for at in [11u64, 14] {
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Retries(at) } { std.sim.sim_fs_cut_sweep()? }
+        swept("read $at", s)
+        assert s.edges() == 46
+    }
+}
+
+test "a file of format 1 stays as it is" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        // The marks, by the transactions that they are for.
+        let marks: Vec<Mark> = [genesis(true)]
+        let frames = std.bytes.Bytes.new()
+        old_file("/o.clot")?
+        for round in 0..3u64 {
+            let db = start("/o.clot", false, tiny())?
+            defer Db.close(move db)
+            for _i in 0..3u64 {
+                let _ = if db.t() == 0 { db.declare(schema())? } else { db.transact([add(1, "user/name", text("n${db.t()}"))])? }
+                let .Some(x) = db.tx(db.t())? else { fail Error.Exists }
+                let last = marks[marks.len() - 1].clone()
+                let f = frame(last.hash, x)
+                frames.push_bytes(f.view_of())
+                marks.push(Mark { t: x.t, end: last.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..last })
+            }
+            assert db.runs.is_empty() && db.tail.txs.len() == db.t() && db.t() == 3 * round + 3
+            // Byte for byte what the first version writes: the mark of `t` in slot `t % 2`, with the first magic.
+            let want = bytes_of(marks[db.t() - db.t() % 2])
+            want.resize(SLOT, 0)
+            want.push_bytes(bytes_of(marks[db.t() - 1 + db.t() % 2]).view_of())
+            want.resize(DATA, 0)
+            want.push_bytes(frames.view_of())
+            assert std.sys.Fs.read("/o.clot")? == want.view_of().to_vec() && want.byte(4) == 1 && bytes_of(marks[1]).len() == 88
+        }
+        // A new file has the other one, so that older versions refuse it, and the same root for the same facts.
+        let db = start("/n.clot", true, tiny())?
+        defer Db.close(move db)
+        let _ = db.declare(schema())?
+        for t in 1..9u64 { let _ = db.transact([add(1, "user/name", text("n$t"))])? }
+        assert std.sys.Fs.read("/n.clot")?[4] == 2 && db.root() == marks[9].hash && !db.runs.is_empty()
+        // What a crash in `create` left of either is no database yet.
+        std.sys.Fs.write("/o.clot", new_file(true).view_of().to_vec().slice(0, 4100))?
+        let again = Db.create("/o.clot")?
+        assert again.t() == 0 && !again.mark.old
+        Db.close(move again)
+    }
+}
+
+test "what is in memory doesn't grow with the file" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let l = Limits { facts: 20, cache: 3000, block: 200, bytes: 5000 }
+        {
+            let db = start("/g.clot", true, l)?
+            defer Db.close(move db)
+            let _ = db.declare(schema())?
+            for i in 0..450u64 {
+                // Facts, nothing but transactions, and texts that are long.
+                let t = if i % 3 == 0 { db.declare(schema())? } else { db.transact([add(1 + i, "user/name", text("n$i")), add(1, "flag", .Bool { b: i % 2 == 0 }), add(2, "task/tag", text(if i % 100 == 1 { "$i".repeat(2000) } else { "$i" }))])? }
+                assert t == i + 2 && tail_size(db) < 26 && db.mark.end - db.start < 15000 && db.runs.len() < 12 && db.schemas.len() == 2
+            }
+            assert db.tx(300)? is .Some(_) && db.now().all(2, "task/tag")?.len() == 300 && db.now().check_all()?.is_empty()
+        }
+        let db = start("/g.clot", false, l)?
+        defer Db.close(move db)
+        assert db.t() == 451 && tail_size(db) < 26 && db.fresh() == 451
+    }
+}

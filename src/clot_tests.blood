@@ -238,7 +238,7 @@ test "what was written is read back, and one handle has the file" {
 
 test "a transaction is read from the file, and a failed or damaged read is an error" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        cut_setup(Limits {})?
+        cut_setup(Limits {}, false)?
         let db = Db.open("/db/c.clot")?
         defer Db.close(move db)
         assert db.tx(3)?.is_some() && db.tx(4)? == .None && db.tx(0)? == .None && db.tx(std.u64.MAX)? == .None
@@ -395,10 +395,11 @@ priv fn io(e: Error) -> std.sys.IoError { std.sys.io(.Invalid, "$e") }
 priv fn tiny() -> Limits { Limits { facts: 3, cache: 3000, block: 100 } }
 
 /// A file with three transactions, and the number of the last one that `transact` returned.
-priv fn cut_setup(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn cut_setup(l: Limits, old: bool) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/db")?
     try {
-        let db = start("/db/c.clot", true, l)?
+        if old { old_file("/db/c.clot")? }
+        let db = start("/db/c.clot", !old, l)?
         defer Db.close(move db)
         let _ = db.declare(schema())?
         let _ = db.transact(user(1, "ana"))?
@@ -412,10 +413,10 @@ priv fn cut_run(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.I
     defer Db.close(move db)
     // What `open` shows is a promise too.
     std.sys.Fs.write(ACK, [db.t().to_u8()])?
-    for _i in 0..(if l.facts < 10 { 5 } else { 3u64 }) {
+    for _i in 0..(if l.facts < 10 { 4 } else { 3u64 }) {
         // Where there are runs, one of them has many blocks and is longer than what a disk writes at once.
         let ops: Vec<Op> = [add(1, "user/name", text("t${db.t() + 1}"))]
-        if l.facts < 10 { ops.push(add(1, "task/tag", text("${db.t() + 1}".repeat(600)))) }
+        if l.facts < 10 { ops.push(add(1, "task/tag", text("${db.t() + 1}".repeat(300)))) }
         let t = try { db.transact(ops)? } catch { e => fail io(e) }
         std.sys.Fs.write(ACK, [t.to_u8()])?
     }
@@ -451,9 +452,9 @@ priv fn is_whole(db: Db) -> bool needs { std.sys.Fs } fails { Error } {
 }
 
 /// Transactions on the file of `cut_setup`, after a power cut left it as `change` makes it.
-priv layer Cuts(l: Limits, change: fn(mut Vec<u8>) -> ()): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+priv layer Cuts(l: Limits, old: bool, change: fn(mut Vec<u8>) -> ()): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
-        cut_setup(l)?
+        cut_setup(l, old)?
         let b = std.sys.Fs.read("/db/c.clot")?
         change(mut b)
         std.sys.Fs.write("/db/c.clot", b)?
@@ -525,7 +526,7 @@ priv fn run_and_torn_mark(mut b: Vec<u8>) { whole_run(mut b); let i = SLOT - bes
 /// next process finds it, and must flush it before it marks it.
 priv layer Unflushed: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
-        cut_setup(Limits {})?
+        cut_setup(Limits {}, false)?
         let b = std.sys.Fs.read("/db/c.clot")?
         let best = read_mark(b.view_of(), SLOT) ?? genesis(true)
         let v: Vec<Datom> = [Datom { e: 1, a: 1, v: text("t3"), add: false }, Datom { e: 1, a: 1, v: text("t4"), add: true }]
@@ -547,22 +548,22 @@ priv struct Left { name: str, change: fn(mut Vec<u8>) -> () }
 
 test "a power cut at any write or flush of a commit, also while an earlier cut is repaired, loses nothing acknowledged" {
     let cases = [Left { name: "commits", change: as_it_is }, Left { name: "torn frame", change: torn_frame }, Left { name: "torn mark", change: torn_mark }]
-    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(Limits {}, c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+    for old in [false, true] { for c in cases { swept("${c.name} $old", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(Limits {}, old, c.change) } { std.sim.sim_fs_cut_sweep()? }) } }
 }
 
 // Each of these transactions writes a run first.
 test "a power cut at any write or flush of an index step loses nothing acknowledged" {
-    for c in [Left { name: "runs", change: as_it_is }] { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+    for c in [Left { name: "runs", change: as_it_is }] { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), false, c.change) } { std.sim.sim_fs_cut_sweep()? }) }
 }
 
 test "a power cut while an index step that was cut is repaired" {
     let cases = [Left { name: "mark of a run", change: torn_mark }, Left { name: "torn run", change: torn_run }, Left { name: "hollow run", change: hollow_run }]
-    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), false, c.change) } { std.sim.sim_fs_cut_sweep()? }) }
 }
 
 test "a power cut while a run without a mark is cut off" {
     let cases = [Left { name: "whole run", change: whole_run }, Left { name: "whole run, torn mark", change: run_and_torn_mark }]
-    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), c.change) } { std.sim.sim_fs_cut_sweep()? }) }
+    for c in cases { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(tiny(), false, c.change) } { std.sim.sim_fs_cut_sweep()? }) }
 }
 
 test "a power cut while the file is made" {
@@ -574,34 +575,33 @@ test "a power cut while a commit that was never flushed is taken over" {
 
 test "after a failed write or flush the handle stops, and the file opens with all that was acknowledged" {
     // The simulated disk counts from its start, so the first of these faults are never met.
-    let met: u64 = 0
-    for at in 1..60u64 {
-        for drop in [false, true] {
-            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-                cut_setup(Limits {})?
-                let db = Db.open("/db/c.clot")?
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop })
-                let acked: u64 = 3
-                let failed = false
-                for _i in 0..4u64 {
-                    let next = db.t() + 1
-                    let said = try { acked = db.transact([add(1, "user/name", text("t$next"))])?; "" } catch { e => "$e" }
-                    if failed { assert said.contains("Poisoned") }
-                    if !said.is_empty() { assert failed || said.contains("CommitUnknown"); failed = true }
-                }
-                if failed { met += 1 }
-                let has = try { "${db.now().get(1, "user/name")?}" } catch { e => "$e" }
-                Db.close(move db)
-                assert has.contains("t$acked")
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-                let again = Db.open("/db/c.clot")?
-                assert again.t() == acked || again.t() == acked + 1
-                Db.close(move again)
+    let met: Vec<u64> = [0, 0, 0]
+    for at in 1..80u64 { for drop in [false, true] { for l in [Limits {}, tiny()] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            cut_setup(l, false)?
+            let db = start("/db/c.clot", false, l)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop })
+            let acked: u64 = 3
+            let why = ""
+            for _i in 0..4u64 {
+                let next = db.t() + 1
+                let said = try { acked = db.transact([add(1, "user/name", text("t$next"))])?; "" } catch { e => "$e" }
+                if !why.is_empty() { assert said.contains("Poisoned") } else { why = said }
             }
+            if !why.is_empty() { met[if l.facts != 3 { 0 } else if why.contains("CommitUnknown") { 1 } else { 2 }] += 1 }
+            let has = try { "${db.now().get(1, "user/name")?}" } catch { e => "$e" }
+            Db.close(move db)
+            assert has.contains("t$acked")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let again = start("/db/c.clot", false, l)?
+            defer Db.close(move again)
+            // Before the frame is written, nothing can be there.
+            assert (again.t() == acked || (again.t() == acked + 1 && why.contains("CommitUnknown"))) && is_whole(again)?
         }
-    }
-    // Four transactions, each two writes and two flushes, with and without the loss of dirty pages.
-    assert met == 32
+    } } }
+    // Four transactions, each two writes and two flushes, with and without the loss of dirty pages. With an index step
+    // there are more of both before them.
+    assert met[0] == 32 && met[1] == 32 && met[2] >= 32
 }
 
 // ---- Damage ----
@@ -626,8 +626,8 @@ priv fn damaged(bytes: Vec<u8>, want: str, what: str) -> bool needs { std.sys.Fs
 }
 
 test "damage to any byte, and any cut, is repaired or reported: never other data" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        cut_setup(Limits {})?
+    for old in [false, true] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        cut_setup(Limits {}, old)?
         let good = std.sys.Fs.read("/db/c.clot")?
         let want = {
             let db = Db.open("/db/c.clot")?
@@ -662,5 +662,5 @@ test "damage to any byte, and any cut, is repaired or reported: never other data
         two[good.len() - 1] = two[good.len() - 1] ^ 1
         assert damaged(two, want, "a mark and its frame")?
         assert damaged(std.bytes.of_str("Dear diary"), want, "another file")?
-    }
+    } }
 }

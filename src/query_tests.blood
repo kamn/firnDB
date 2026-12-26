@@ -67,7 +67,7 @@ priv fn people_ops() -> Vec<Op> {
 
 /// A database with the people in transaction 2.
 priv fn people_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = Db.create("/p.clot")?
+    let db = start("/p.clot", true, tiny())?
     try { let _ = db.declare(people())?; let _ = db.transact(people_ops())? } catch { e => { Db.close(move db); fail e } }
     db
 }
@@ -388,7 +388,7 @@ test "not and or" {
 
 // 1 tea 1.50 since day 1. 2 pot 10 since day 2, until day 3. 3 cup 1.5, and 3 of them. 4 has a price of 0.
 priv fn shop_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = Db.create("/s.clot")?
+    let db = start("/s.clot", true, tiny())?
     try {
         let _ = db.declare([Attr { name: "name", kind: .Text }, Attr { name: "price", kind: .Decimal }, Attr { name: "n", kind: .Int }, Attr { name: "code", kind: .Decimal, unique: true },
             Attr { name: "from", kind: .Instant }, Attr { name: "to", kind: .Instant }, Attr { name: "next", kind: .Ref }])?
@@ -1126,7 +1126,9 @@ test "random queries agree with brute force, in any order of clauses" {
     let proof = verify.check(name: "query", seed: 11, trials: 600) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             try {
-                let db = Db.create("/q.clot")?
+                // In runs, in memory, or in both.
+                let l = [Limits {}, tiny(), Limits { facts: 12, cache: 3000, block: 100 }][t.pick(3)]
+                let db = start("/q.clot", true, l)?
                 defer Db.close(move db)
                 let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }, Attr { name: "m", kind: .Decimal, many: true }, Attr { name: "w", kind: .Instant, many: true }])?
                 let _ = db.transact([add(1, "here", .Bool { b: true }), add(2, "here", .Bool { b: true }), add(3, "here", .Bool { b: true })])?
@@ -1146,6 +1148,7 @@ test "random queries agree with brute force, in any order of clauses" {
                     ops.push(add(tx.to_u64() + 6, "here", .Bool { b: true }))
                     let _ = db.transact(ops)?
                 }
+                if t.pick(4) == 0 { db.limits = tiny(); make_ready(mut db)? }
                 let mode = t.pick(4)
                 let facts: Vec<Mini> = match mode { 0 => now.clone(), 1 => log.clone(), 2 => now.filter { f => f.t > 3 }, _ => log.filter { f => f.t == 3 } }
 
