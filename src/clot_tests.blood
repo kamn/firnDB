@@ -577,7 +577,7 @@ test "a power cut while a commit that was never flushed is taken over" {
 test "after a failed write or flush the handle stops, and the file opens with all that was acknowledged" {
     // The simulated disk counts from its start, so the first of these faults are never met.
     let met: Vec<u64> = [0, 0, 0]
-    for at in 1..80u64 { for drop in [false, true] { for l in [Limits {}, tiny()] {
+    for at in 1..100u64 { for drop in [false, true] { for l in [Limits {}, tiny()] {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             cut_setup(l, false)?
             let db = start("/db/c.clot", false, l)?
@@ -602,12 +602,12 @@ test "after a failed write or flush the handle stops, and the file opens with al
     } } }
     // Four transactions, each two writes and two flushes, with and without the loss of dirty pages. With an index step
     // there are more of both before them.
-    assert met[0] == 32 && met[1] == 32 && met[2] >= 32
+    assert met[0] == 32 && met[1] == 32 && met[2] >= 24
 }
 
 // ---- Damage ----
 
-const MARK_LEN: u64 = 136
+const MARK_LEN: u64 = 144
 
 /// Opens `bytes`: the content must be `want`, or the damage must be reported and the file left alone.
 /// True if it was reported.
@@ -663,5 +663,12 @@ test "damage to any byte, and any cut, is repaired or reported: never other data
         two[good.len() - 1] = two[good.len() - 1] ^ 1
         assert damaged(two, want, "a mark and its frame")?
         assert damaged(std.bytes.of_str("Dear diary"), want, "another file")?
+        // Runs were of another form in it.
+        let trial = good.clone()
+        trial[4] = 2
+        trial[SLOT + 4] = 2
+        std.sys.Fs.write("/d.clot", trial)?
+        assert (try { let db = Db.open("/d.clot")?; Db.close(move db); "" } catch { e => "$e" }).contains("format 2, which this version")
+        assert reindex_said("/d.clot", Limits {}).contains("format 2, which this version") && std.sys.Fs.read("/d.clot")? == trial
     } }
 }

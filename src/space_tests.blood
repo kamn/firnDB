@@ -1,0 +1,243 @@
+/// The space of runs that were merged into others is used again, and never too early.
+namespace clot
+
+priv fn some_pieces(mut t: std.Tape) -> Vec<Piece> { let v: Vec<Piece> = []; for _i in 0..t.pick(6) { let from = t.pick(30); v.push(Piece { from, to: from + t.pick(8) }) }; v }
+priv fn has(v: Vec<Piece>, x: u64) -> bool { v.any { p => p.from <= x && x < p.to } }
+
+test "pieces are joined and taken away as sets of bytes are" {
+    let proof = verify.check(name: "pieces", seed: 31, trials: 2000) { mut t =>
+        let (a, b) = (some_pieces(mut t), some_pieces(mut t))
+        let (both, less) = (join(a, b), without(join(a, []), b))
+        // In order, none is empty, and those of a union don't touch.
+        for v in [both.clone(), less.clone()] { for i in 0..v.len() { if v[i].from >= v[i].to || (i > 0 && v[i].from < v[i - 1].to) { return false } } }
+        for i in 1..std.num.max(both.len(), 1) { if both[i].from == both[i - 1].to { return false } }
+        for x in 0..40u64 { if has(both, x) != (has(a, x) || has(b, x)) || has(less, x) != (has(a, x) && !has(b, x)) { return false } }
+        let n: u64 = 0
+        for x in 0..40u64 { if has(less, x) { n += 1 } }
+        n == length_of(less)
+    }
+    proof.assert_ok()
+}
+
+/// A run before each change, and it fits in what is free, or not, or in part.
+priv fn always() -> Limits { Limits { facts: 1, cache: 3000, block: 100 } }
+
+/// One more transaction, or by turns one that is refused, which leaves a run without a commit after it. Every fifth has a text that is longer than a block.
+priv fn turn(mut db: Db, i: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if i % 4 == 3 { let _ = try { db.transact([del(77, "task/tag", text("none"))])? } catch { Error.Rejected { .. } => 0, e => fail e }; return }
+    let ops: Vec<Op> = [add(1, "user/name", text("t${db.t() + 1}"))]
+    if i % 5 == 0 { ops.push(add(1, "task/tag", text("${db.t() + 1}".repeat(100)))) }
+    let _ = db.transact(ops)?
+}
+
+test "at any time each of the marks alone leads to all facts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        cut_setup(always(), false)?
+        let db = start("/db/c.clot", false, always())?
+        defer Db.close(move db)
+        // How often a run was written in front of the end, and how often the marks lead to two lists.
+        let (inside, apart): (u64, u64) = (0, 0)
+        for i in 0..40u64 {
+            let (list, end) = (db.mark.list, db.mark.end)
+            turn(mut db, i)?
+            if db.lists[0] != db.lists[1] { apart += 1 }
+            if i % 4 == 3 && db.mark.list > list && db.mark.end == end { inside += 1 }
+            let want = answers(db)
+            let b = std.sys.Fs.read("/db/c.clot")?
+            assert db.verify()?.is_empty() && b.len() == db.mark.end
+            for slot in [0u64, SLOT] {
+                let c = b.clone()
+                c[slot + 60] = c[slot + 60] ^ 255
+                std.sys.Fs.write("/d.clot", c)?
+                let other = start("/d.clot", false, always())?
+                defer Db.close(move other)
+                if answers(other) != want || !other.verify()?.is_empty() { std.test.fail_msg("$i, without the mark at $slot: ${other.verify()?}") }
+            }
+            // It may write over nothing that the older mark leads to. Only the newer one was there before.
+            std.sys.Fs.write("/d.clot", b)?
+            reindex_with("/d.clot", always())?
+            let c = std.sys.Fs.read("/d.clot")?
+            for j in 0..DATA { c[j] = b[j] }
+            for slot in [0u64, SLOT] {
+                let x = c.clone()
+                x[slot + 60] = x[slot + 60] ^ 255
+                // Without what is behind the end, which can't be there beside a damaged mark.
+                std.sys.Fs.write("/d.clot", x.slice(0, b.len()))?
+                let other = start("/d.clot", false, always())?
+                defer Db.close(move other)
+                if answers(other) != want { std.test.fail_msg("$i, reindex, without the mark at $slot") }
+            }
+        }
+        assert inside > 3 && apart > 5
+    }
+}
+
+/// `n` turns on a file where space is free already.
+priv fn turns_setup() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    cut_setup(always(), false)?
+    let db = try { start("/db/c.clot", false, always())? } catch { e => fail io(e) }
+    defer Db.close(move db)
+    for i in 0..8u64 { try { turn(mut db, i)? } catch { e => fail io(e) } }
+    if free_in(db).is_empty() { fail std.sys.io(.Invalid, "nothing is free") }
+    std.sys.Fs.write(ACK, [db.t().to_u8()])?
+}
+
+priv fn turns_run(from: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let db = try { start("/db/c.clot", false, always())? } catch { e => fail io(e) }
+    defer Db.close(move db)
+    std.sys.Fs.write(ACK, [db.t().to_u8()])?
+    for i in from..from + 3 {
+        try { turn(mut db, i)? } catch { e => fail io(e) }
+        std.sys.Fs.write(ACK, [db.t().to_u8()])?
+    }
+}
+
+priv fn turns_verify() -> bool needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let db = start("/db/c.clot", false, always())?
+        defer Db.close(move db)
+        if !db.verify()?.is_empty() || std.sys.Fs.size(db.fd)? != db.mark.end { return false }
+        for i in 0..5u64 { turn(mut db, i)? }
+        is_whole(db)? && db.verify()?.is_empty() && db.now().check_all()?.is_empty()
+    } catch { std.sys.IoError { .. } => false, e => { let _: Error = e; false } }
+}
+
+/// Turns from `from` on.
+priv layer Turns(from: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { turns_setup()? }
+    fn run() fails { std.sys.IoError } { turns_run(from)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let acked = std.sys.Fs.read(ACK)?[0].to_u64()
+        let db = try { start("/db/c.clot", false, always())? } catch { e => fail io(e) }
+        let t = db.t()
+        Db.close(move db)
+        t >= acked && t <= acked + 1 && turns_verify()
+    }
+}
+
+test "a power cut at any write or flush into space that is used again, 1 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Turns(0) } { std.sim.sim_fs_cut_sweep()? }
+    swept("turns", s)
+    assert s.edges() > 25
+}
+test "a power cut at any write or flush into space that is used again, 2 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Turns(1) } { std.sim.sim_fs_cut_sweep()? }
+    swept("turns", s)
+    assert s.edges() > 25
+}
+test "a power cut at any write or flush into space that is used again, 3 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Turns(2) } { std.sim.sim_fs_cut_sweep()? }
+    swept("turns", s)
+    assert s.edges() > 25
+}
+test "a power cut at any write or flush into space that is used again, 4 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Turns(3) } { std.sim.sim_fs_cut_sweep()? }
+    swept("turns", s)
+    assert s.edges() > 25
+}
+
+test "a write, flush or read that fails while space is used again leaves nothing free that isn't" {
+    let met: Vec<u64> = [0, 0, 0]
+    for kind in 0..3u64 { for at in 80..240u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        turns_setup()?
+        let failed: u64 = 0
+        let acked: u64 = 0
+        {
+            let db = start("/db/c.clot", false, always())?
+            defer Db.close(move db)
+            std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
+            acked = db.t()
+            for i in 0..5u64 {
+                let (free, runs) = (free_in(db), parts_of(db.runs))
+                let said = try { turn(mut db, i)?; "" } catch { e => "$e" }
+                if said.is_empty() { acked = db.t(); continue }
+                failed += 1
+                // Reads go on after that, and find the old runs.
+                if failed == 1 { met[kind] += 1; assert (db.poisoned == (kind < 2)) && (db.mark.t == acked) }
+                if said.starts_with("Error.Io") { assert (free_in(db) == free && parts_of(db.runs) == runs) || kind == 2 }
+                assert is_whole(db)?
+                if kind == 2 { assert failed == 1 && db.verify()?.is_empty() }
+            }
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let again = start("/db/c.clot", false, always())?
+        let t = again.t()
+        Db.close(move again)
+        assert t >= acked && t <= acked + 1 && turns_verify()
+    } } }
+    assert met == [66, 66, 74]
+}
+
+test "however long the work is, the file stays below the log and two and a half times the runs" {
+    let proof = verify.check(name: "size", seed: 32, trials: 6) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            try {
+                let l = Limits { facts: 20 + t.pick(20), cache: 3000, block: 100 }
+                let log: u64 = 0
+                { let db = start("/s.clot", true, l)?; defer Db.close(move db); let _ = db.declare(schema())?; log = spot_of(db, 1)?.len }
+                let (worst, most, pieces): (u64, u64, u64) = (0, 0, 0)
+                let i: u64 = 0
+                while i < 900 {
+                    let db = start("/s.clot", false, l)?
+                    defer Db.close(move db)
+                    for _j in 0..1 + t.pick(200) {
+                        i += 1
+                        let e = 1 + t.pick(1 + i / 4)
+                        let ops: Vec<Op> = [add(e, "user/name", text("n${t.pick(50)}")), add(e, "task/percent", int(t.pick(100).to_i64()))]
+                        if t.pick(5) == 0 { ops.push(add(e, "task/tag", text("tag ".repeat(t.pick(60))))) }
+                        let before = db.t()
+                        if db.transact(ops)? > before { log += spot_of(db, before + 1)?.len }
+                        let runs = length_of(parts_of(db.runs))
+                        most = std.num.max(most, runs)
+                        if db.runs.is_empty() || most < 5000 { continue }
+                        let rest = db.mark.end - DATA - log
+                        worst = std.num.max(worst, 100 * rest / most)
+                    }
+                    if !db.verify()?.is_empty() { return false }
+                    pieces = std.num.max(pieces, free_in(db).len())
+                }
+                // More than at once in runs is only there while the largest ones are merged, and some of it is lost at the ends.
+                if worst < 150 || worst > 250 || pieces > 80 { std.test.fail_msg("$worst% of the runs, $pieces pieces free"); return false }
+                true
+            } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+        }
+    }
+    proof.assert_ok()
+}
+
+priv fn free_run(mut db: Db) { db.free = join(db.free, [db.runs[0].parts[0]]) }
+priv fn free_log(mut db: Db) { db.free = join(db.free, [Piece { from: DATA + 5, to: DATA + 6 }]) }
+priv fn lost(mut db: Db) { let p = db.free[0]; db.free = without(db.free, [Piece { from: p.from, to: p.from + 1 }]) }
+priv fn two_in_one(mut db: Db) { db.runs[1].parts = join(db.runs[1].parts, [db.runs[0].parts[0]]) }
+
+test "verify reports space that is said to be free and isn't, and space that nobody knows of" {
+    let cases = [oops("nothing", "", { _db => }), oops("a run", "two things", free_run), oops("the log", "two things", free_log), oops("lost", "nothing is said", lost), oops("two runs", "two things", two_in_one)]
+    for c in cases { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/b.clot", true, small())?
+        defer Db.close(move db)
+        busy(mut db)?
+        for i in 0..6u64 { let _ = more(mut db, i)? }
+        assert db.runs.len() > 1 && !db.free.is_empty()
+        let change = c.make
+        change(mut db)
+        let said = "${db.verify()?}"
+        if (said == "[]") != (c.name == "nothing") || !said.contains(c.says) { std.test.fail_msg("${c.name}: $said") }
+    } }
+}
+
+test "a second reindex takes the space that the first one left" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        {
+            let db = start("/b.clot", true, small())?
+            defer Db.close(move db)
+            busy(mut db)?
+            for i in 0..30u64 { let _ = more(mut db, i)? }
+        }
+        let sizes: Vec<u64> = [std.sys.Fs.read("/b.clot")?.len()]
+        for _i in 0..4u64 { reindex_with("/b.clot", small())?; sizes.push(std.sys.Fs.read("/b.clot")?.len()) }
+        assert sizes.all { n => n <= sizes[0] }
+        let db = start("/b.clot", false, small())?
+        defer Db.close(move db)
+        assert db.verify()?.is_empty()
+    }
+}

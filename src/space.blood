@@ -1,0 +1,71 @@
+/// Where in the file there is room. What is before the end of the log is the log itself, the runs in use, the last list
+/// of runs, or free: a run that was merged into another one leaves its space to later runs.
+///
+/// A mark leads to a list of runs, which says what is free too. Only what is free in the list of both marks is written
+/// over, so that after a crash the older mark still has all that it leads to.
+namespace clot
+
+/// The bytes from `from` on and before `to`.
+@derive(std.Json, Copy, Eq, Show)
+priv struct Piece { from: u64, to: u64 }
+
+/// What is in `a`, in `b` or in both, in order. Pieces that touch are one.
+priv fn join(a: Vec<Piece>, b: Vec<Piece>) -> Vec<Piece> {
+    let all = a.clone()
+    all.append_move(b.clone())
+    all.sort_by { x, y => std.Ord.cmp(x.from, y.from) }
+    let out: Vec<Piece> = []
+    for p in all {
+        let n = out.len()
+        if n > 0 && p.from <= out[n - 1].to { out[n - 1].to = std.num.max(out[n - 1].to, p.to) } else if p.from < p.to { out.push(p) }
+    }
+    out
+}
+
+/// Adds a piece that is behind the others.
+priv fn add_piece(mut to: Vec<Piece>, from: u64, end: u64) { let n = to.len(); if n > 0 && to[n - 1].to == from { to[n - 1].to = end } else { to.push(Piece { from, to: end }) } }
+
+/// What is in `a` and not in `b`.
+// ponytail: looks at each pair. There are few pieces: some tens after 10 million facts.
+priv fn without(a: Vec<Piece>, b: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let taken = join(b, [])
+    for p in a {
+        let from = p.from
+        for x in taken {
+            if x.to <= from || x.from >= p.to { continue }
+            if x.from > from { out.push(Piece { from, to: x.from }) }
+            from = x.to
+        }
+        if from < p.to { out.push(Piece { from, to: p.to }) }
+    }
+    out
+}
+
+priv fn length_of(a: Vec<Piece>) -> u64 { let n: u64 = 0; for p in a { n += p.to - p.from }; n }
+
+priv fn parts_of(runs: Vec<Run>) -> Vec<Piece> { let out: Vec<Piece> = []; for r in runs { out = join(out, r.parts) }; out }
+
+/// Where the last list of runs is.
+priv fn foot_place(l: Link) -> Vec<Piece> { if l.len == 0 { [] } else { [Piece { from: l.at, to: l.at + l.len + FOOT_EXTRA }] } }
+
+/// What is free by the last list of runs. The list can't know its own place: it was written after `reach`, or into
+/// something that it calls free.
+priv fn free_in(db: Db) -> Vec<Piece> {
+    let l = db.mark.foot
+    without(if l.at > db.reach { join(db.free, [Piece { from: db.reach, to: l.at }]) } else { db.free.clone() }, foot_place(l))
+}
+
+/// Where the next run can be written: in what is free, if both marks lead to the same list, and from `end` on.
+priv fn room_in(db: Db, end: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = if db.lists[0] == db.lists[1] { free_in(db) } else { [] }
+    // The length of what is written at the end goes before it.
+    out.push(Piece { from: end + 8, to: std.u64.MAX })
+    out
+}
+
+/// Where the file ends if nothing is written into the last piece of `room`, which began behind `end`.
+priv fn end_in(room: Vec<Piece>, end: u64) -> u64 { let x = room[room.len() - 1].from; if x > end + 8 { x } else { end } }
+
+/// The same after `w` was there.
+priv fn end_of(w: Writer, end: u64) -> u64 { if w.i + 1 == w.room.len() { w.at + w.out.len() } else { end_in(w.room, end) } }

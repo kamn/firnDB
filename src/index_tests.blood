@@ -52,34 +52,24 @@ priv fn padded(v: Vec<bool>, size: u64, with: bool) -> Vec<bool> { let out = v.c
 /// Part `part` of three.
 priv fn assert_damage_is_met(part: u64) needs { std.test.Asserts } fails { Error, std.sys.IoError } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let roots: Vec<u64> = []
+        // Nobody reads what is free, nor what follows the last list of runs, unless it was never marked.
+        let spare: Vec<bool> = []
         {
             let db = start("/b.clot", true, small())?
             defer Db.close(move db)
             busy(mut db)?
             assert db.runs.len() == 2 && db.runs.all({ r => r.trees[BY_ENTITY] is .Some(_) }) && db.runs[0].trees[PAST] is .Some(_) && tail_size(db) > 0
-            for r in db.runs { for x in r.trees { if x is .Some(l) { roots.push(l.at + l.len) } } }
+            spare = unused(db, std.sys.Fs.read("/b.clot")?)
+            for p in foot_place(db.mark.foot) { for i in p.to - FOOT_EXTRA..p.to { spare[i] = true } }
         }
         let good = std.sys.Fs.read("/b.clot")?
         std.sys.Fs.write("/d.clot", good)?
-        // Runs that were merged into others. Nobody reads those, nor how long a run is, nor what follows its keys,
-        // unless it is the last one.
-        let spare: Vec<bool> = padded([], DATA, false)
-        while spare.len() < good.len() {
-            let from = spare.len()
-            let n = u64_at(good.view_of(), from)
-            if n < IS_RUN { spare = padded(spare, from + n + FRAME_EXTRA, false); continue }
-            let end = from + 8 + (n - IS_RUN)
-            spare = padded(spare, from + 8, true)
-            for x in roots { if from < x && x < end { spare = padded(spare, x, false) } }
-            spare = padded(spare, end, true)
-        }
         let want = opened_answers("/d.clot", 0)?
         let later = opened_answers("/d.clot", 2)?
         // Damage that `open` refused, that some answers were, that nothing said, and that a later change met.
         let (refused, said, silent, late): (u64, u64, u64, u64) = (0, 0, 0, 0)
         for i in 0..good.len() {
-            if i % 3 != part || (i < DATA && i % SLOT > 136 && i % SLOT != SLOT - 1) { continue }
+            if i % 3 != part || (i < DATA && i % SLOT > 144 && i % SLOT != SLOT - 1) { continue }
             let b = good.clone()
             b[i] = b[i] ^ [1u8, 128, 255][i / 3 % 3]
             std.sys.Fs.write("/d.clot", b)?
@@ -103,7 +93,7 @@ priv fn assert_damage_is_met(part: u64) needs { std.test.Asserts } fails { Error
         // Most of what nothing said is in runs that were merged into others.
         assert refused > 660 && said > 1000 && silent > 330 && silent < 1340 && late > 80
         for n in 0..good.len() {
-            if n % 3 != part || (n > 136 && n < DATA && n % 512 > 2) { continue }
+            if n % 3 != part || (n > 144 && n < DATA && n % 512 > 2) { continue }
             std.sys.Fs.write("/d.clot", good.slice(0, n))?
             assert (try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }).starts_with("Error.Corrupt")
         }
@@ -228,11 +218,11 @@ priv layer Retries(at: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.s
 }
 
 test "a power cut after a read that failed in an index step" {
-    // Those from 11 to 14 are the ones of the first merge, so there are more writes and flushes than without them.
-    for at in [11u64, 14] {
+    // Those from 12 to 15 are the ones of the first merge, so there are more writes and flushes than without them.
+    for at in [12u64, 15] {
         let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Retries(at) } { std.sim.sim_fs_cut_sweep()? }
         swept("read $at", s)
-        assert s.edges() == 46
+        assert s.edges() == 55
     }
 }
 
@@ -267,7 +257,7 @@ test "a file of format 1 stays as it is" {
         defer Db.close(move db)
         let _ = db.declare(schema())?
         for t in 1..9u64 { let _ = db.transact([add(1, "user/name", text("n$t"))])? }
-        assert std.sys.Fs.read("/n.clot")?[4] == 2 && db.root() == marks[9].hash && !db.runs.is_empty()
+        assert std.sys.Fs.read("/n.clot")?[4] == 3 && db.root() == marks[9].hash && !db.runs.is_empty()
         // What a crash in `create` left of either is no database yet.
         std.sys.Fs.write("/o.clot", new_file(true).view_of().to_vec().slice(0, 4100))?
         let again = Db.create("/o.clot")?

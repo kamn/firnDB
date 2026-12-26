@@ -10,7 +10,8 @@ const MOST: u64 = 1000
 
 /// Reads the whole file, and changes nothing. It finds each damaged mark, frame and block of a run that is in use, and
 /// each difference between the log and its indexes, up to 1,000 of them. What needs a damaged part isn't compared.
-/// `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
+/// It also checks that each byte belongs to one thing: the log, a run in use, the last list of runs, or what is free. What
+/// is free isn't read. `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
 pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
     let out: Vec<Damage> = []
@@ -20,7 +21,7 @@ pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     let older = verify_marks(db, mut p, mut out)?
     // For each order whether all its trees can be read.
     let sound: Vec<bool> = [true, true, true]
-    let firsts = verify_runs(db, mut p, size, mut sound, mut out)?
+    let firsts = verify_runs(db, mut sound, mut out)?
     let events = verify_log(db, mut p, older, firsts, sound[BY_TX], mut out)?
     if events is .Some(want) && sound[BY_TX] {
         for tree in [BY_ENTITY, BY_ATTR] {
@@ -47,19 +48,20 @@ priv fn verify_marks(db: Db, mut p: Part, mut out: Vec<Damage>) -> Option<Mark> 
     older
 }
 
-/// What there is in a tree. `sound`: nothing in it is wrong.
-priv struct Tree { sound: bool, n: u64, first: str, last: str }
+/// What there is in a tree. `sound`: nothing in it is wrong. `parts` is where its blocks must be, and `size` what they take.
+priv struct Tree { sound: bool, n: u64, first: str, last: str, parts: Vec<Piece> = [Piece { from: 0, to: 0xffff_ffff_ffff_ffff }], size: u64 = 0 }
 
 /// Checks each block of the runs in use, and what is known about each run. Gives the first transaction of each one, and
 /// of what is in memory.
-priv fn verify_runs(db: Db, mut p: Part, end: u64, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+priv fn verify_runs(db: Db, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
     let firsts: Vec<u64> = []
     for i in 0..db.runs.len() {
         let r = db.runs[i].clone()
-        let (size, low, top, whole, first): (u64, u64, u64, bool, u64) = (0, std.u64.MAX, 0, true, 0)
+        let (size, low, top, whole, first, bytes): (u64, u64, u64, bool, u64, u64) = (0, std.u64.MAX, 0, true, 0, 0)
         for tree in 0..r.trees.len() {
-            let x = Tree { sound: true, n: 0, first: "", last: "" }
+            let x = Tree { sound: true, n: 0, first: "", last: "", parts: r.parts.clone() }
             if r.trees[tree] is .Some(root) { verify_tree(db.fd, root, tree % PAST, "", .None, mut x, mut out)? }
+            bytes += x.size
             if !x.sound { sound[tree % PAST] = false; whole = false; continue }
             if tree % PAST != BY_ATTR { size += x.n }
             if x.n == 0 { continue }
@@ -67,11 +69,10 @@ priv fn verify_runs(db: Db, mut p: Part, end: u64, mut sound: Vec<bool>, mut out
             if tree == BY_TX { first = next_number(mut a) }
             if tree % PAST == BY_ENTITY { low = std.num.min(low, next_number(mut a)); top = std.num.max(top, next_number(mut b)) }
         }
-        if whole && (size != r.size || low != r.low || top != r.top || first == 0) { say(mut out, r.at, "the list of runs is wrong about what is in this one") }
+        if whole && (size != r.size || low != r.low || top != r.top || first == 0 || bytes != length_of(r.parts)) {
+            say(mut out, if r.parts.is_empty() { db.mark.foot.at } else { r.parts[0].from }, "the list of runs is wrong about what is in this one")
+        }
         firsts.push(first)
-        // A reindex can leave several in one.
-        if i > 0 && db.runs[i - 1].at == r.at { continue }
-        if r.at >= end || end_of_run(mut p, db.fd, r.at, end)? is .None { say(mut out, r.at, "the length of a run or its list of runs is damaged") }
     }
     firsts.push(db.covered + 1)
     firsts
@@ -81,6 +82,8 @@ priv fn verify_runs(db: Db, mut p: Part, end: u64, mut sound: Vec<bool>, mut out
 priv fn verify_tree(fd: std.os.Fd, l: Link, order: u64, from: view str, to: Option<view str>, mut x: Tree, mut out: Vec<Damage>) needs { std.sys.Fs } fails { Error } {
     let n = try { load(fd, l)? } catch { Error.Corrupt { at, why } => { x.sound = false; say(mut out, at, why); return }, e => fail e }
     let count = n.keys.ends.len()
+    x.size += l.len
+    if !x.parts.any({ p => p.from <= l.at && l.at + l.len <= p.to }) { x.sound = false; say(mut out, l.at, "a block of an index is where the list of runs has none") }
     for i in 0..count {
         let k = key_at(n.keys, i)
         if i < n.links.len() {
@@ -132,6 +135,7 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
     let m = genesis(db.mark.old)
     let keys = walks(db, [BY_TX], 0, "")
     let owner = owners(db, [BY_TX])
+    let log: Vec<Piece> = []
     // The older mark stands for a transaction too.
     let known = older is .None || (older is .Some(o) && o.t == 0 && o.hash == m.hash)
     while m.t < db.mark.t {
@@ -149,9 +153,11 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
             let h: [u8; 32] = [0u8; 32]
             for i in 0..32u64 { h[i] = ((s.hash[i / 8] >> (8 * (i % 8))) & 255).to_u8() }
             m = Mark { t, end, hash: h, ..m }
+            add_piece(mut log, at, end)
             continue
         }
         m = next.clone()
+        add_piece(mut log, at, m.end)
         if led && !(key is .Some((k, from)) && k == spot_key(Spot { t, at: tx.at, from: at, len: m.end - at, hash: four(m.hash) }) && owner[from] == run_of(firsts, t)) {
             say(mut out, at, "transaction $t is not in the index as it is in the log")
             led = false
@@ -166,14 +172,32 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
         if older is .Some(o) && o.t == t { known = o.hash == m.hash && o.end >= m.end }
         if t == db.covered && whole {
             let l = db.mark.foot
-            let want = foot_of(m, tx.at, top, schemas, db.runs)
-            if l.len != want.len() || part_at(mut p, db.fd, l.at, l.len)? != std.bytes.of_str(want).view_of() { say(mut out, l.at, "the last list of runs is damaged, or it says something else than the log") }
+            let want = std.bytes.of_str(foot_of(m, tx.at, top, schemas, db.runs, db.free, db.reach))
+            want.push_u64_le(l.len)
+            want.push_bytes(l.hash.b)
+            if part_at(mut p, db.fd, l.at, want.len())? != want.view_of() { say(mut out, l.at, "the last list of runs is damaged, or it says something else than the log") }
         }
     }
     if led && next_raw(mut keys)? is .Some(_) { say(mut out, db.mark.end, "the index has transactions that are not in the log") }
     if m.hash != db.mark.hash { say(mut out, m.end, "transaction ${m.t} is not the one that was acknowledged") }
+    verify_space(db, log, mut out)
     if whole && !known { say(mut out, db.slot, "the older mark is not one of this log") }
     if whole { .Some(sum) } else { .None }
+}
+
+/// Checks that the log, the runs, the last list and what is free are all of the file, and that no byte is in two of them.
+priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
+    let all = log.clone()
+    for r in db.runs { all.append_move(r.parts.clone()) }
+    all.append_move(free_in(db))
+    all.append_move(foot_place(db.mark.foot))
+    all.push(Piece { from: db.mark.end, to: db.mark.end })
+    all.sort_by { x, y => std.Ord.cmp((x.from, x.to), (y.from, y.to)) }
+    let at = DATA
+    for x in all {
+        if x.from != at { say(mut out, x.from, if x.from < at { "two things are in one place" } else { "nothing is said about what is before this" }) }
+        at = std.num.max(at, x.to)
+    }
 }
 
 /// Checks that each fact stands where readers look for it, and gives the sum of what began and ended.
