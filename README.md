@@ -1,7 +1,7 @@
 # clot
 
 An immutable fact database in one file, written in Blood. Like Datomic, it keeps every fact that was ever true and
-can show the database as it was at any transaction. Unlike Datomic, the rules of the data are in the file, and no
+can show the database as it was at any transaction, and answers Datalog queries. Unlike Datomic, the rules of the data are in the file, and no
 commit can skip them.
 
 **This is a first version, on a pre-alpha language. Don't keep the only copy of anything in it.**
@@ -13,6 +13,7 @@ fn tour() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
     let _ = db.declare([
         clot.Attr { name: "user/email", kind: .Text, unique: true, rules: [.Length { min: 3, max: 254 }, .Needs { attr: "user/name" }] },
         clot.Attr { name: "user/name", kind: .Text },
+        clot.Attr { name: "user/boss", kind: .Ref },
         clot.Attr { name: "task/owner", kind: .Ref, rules: [.Target { attr: "user/email" }] },
         clot.Attr { name: "task/percent", kind: .Int, rules: [.Range { min: 0, max: 100 }] },
     ])?
@@ -50,6 +51,63 @@ give the same answer on each machine, and any program can read them. References 
 attributes and removing what isn't there are errors too. There are no floats: NaN isn't equal to itself, which
 breaks uniqueness.
 
+## Queries
+
+Datalog, in the notation of [Datomic](https://docs.datomic.com/query/query-data-reference.html) and
+[Datahike](https://github.com/replikativ/datahike). `q` returns a `Cell`: nil, a value, a list or a map.
+
+```rust
+fn questions(db: clot.Db) fails { clot.Error } {
+    let s = db.now()
+    // Who has a task that is more than half done?
+    let _names = s.q("[:find [?n ...] :in $ ?min :where [?t :task/percent ?p] [(> ?p ?min)] [?t :task/owner ?u] [?u :user/name ?n]]", [.Int { n: 50 }])?   // ["Ana"]
+    // The history of one value: what, when, and whether it began or ended.
+    let _log = db.history().q("[:find ?p ?ms ?began :where [_ :task/percent ?p ?tx ?began] [?tx :db/txInstant ?ms]]", [])?
+    // Everyone above entity 3, with rules. A circle in the data is no problem.
+    let up = "[[(up ?a ?b) [?a :user/boss ?b]] [(up ?a ?b) [?a :user/boss ?c] (up ?c ?b)]]"
+    let _above = s.q("[:find [?b ...] :in $ % ?a :where (up ?a ?b)]", [.Text { s: up }, .Ref { e: 3 }])?
+    // One entity as a map, and the tasks that point to it.
+    let _ana = s.pull("[:user/name {:task/_owner [:task/percent]}]", 1)?   // {:user/name "Ana", :task/_owner [{:task/percent 90}]}
+}
+```
+
+| Part | What there is |
+|---|---|
+| Clauses | `[e a v tx op]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?ms]` |
+| Tests | `= != < <= > >=`, `missing?`, `starts-with?`, `ends-with?`, `includes?` |
+| Functions | `+ - * / quot rem mod inc dec str lower-case upper-case ground identity tuple untuple get-else get-some`, and `q` for a query in a query |
+| `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)` |
+| Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows` |
+| Pull | `*`, `:db/id`, `:a/_b` (backwards), nesting, `...` or a number for recursion, `:as`, `:default`, `:limit` |
+| Time | `now()`, `as_of(t)`, `since(t)`, `history()`. `clot.q` asks several at once |
+
+Inputs never become query text, so an input can't change the query. In a Blood string, write `$$name` for `$name`.
+
+**What is stricter than in Datomic**
+
+| | Datomic | clot |
+|---|---|---|
+| A value of the wrong kind in a pattern | An empty answer | An error with its line, before any data is read. A misspelt attribute too |
+| A transaction number used as an entity | Fits | An error |
+| Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order. A filter written before a division protects it |
+| `?x .` or `[?x ?y]` with several answers | Takes one of them | An error |
+| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given |
+| `pull` | At most 1,000 values for each attribute | All, unless you give a `:limit` |
+| The same query twice | Rows in any order | The same rows in the same order |
+
+**What to know**
+
+- An entity comes in as `.Ref`, not `.Int`. A keyword such as `:open` is the text `open`.
+- Whole numbers only: `/` is `quot`. `avg`, `median`, `variance` and `stddev` give real numbers, the last two of the
+  whole population.
+- An aggregate over no rows gives no row, so `(count ?x) .` is nil and not 0. Without an aggregate, `:with` keeps
+  rows that look the same.
+- Aggregates see each different row once: use `:with ?e` to add up the ages of people of the same age.
+- `pull`, `get-else`, `missing?` and `[:user/email "..."]` need one value for each attribute, so on `history()` they
+  are errors. On `since(t)`, `[:user/email "..."]` finds only an email that was recorded after `t`.
+- `as_of(t)` knows only the attributes that were declared by then.
+- A pull stops with an error at a path of more than 1,000 entities.
+
 ## A file that survives
 
 Facts never change, so the log *is* the database, and nothing that was written is written over, except two small
@@ -71,13 +129,15 @@ their repair from other replicas: clot **finds** damage and doesn't mend it. Kee
 
 `blood test` takes some seconds. It cuts the power before and after each write and flush (also while recovering),
 fails each write and flush, damages every byte of a file, cuts the file at each length, and compares random
-transactions with a full check.
+transactions with a full check. Random queries, with rules and `not`, are compared with a second way of answering
+that tries every value for every variable.
 
 ## Limits
 
 - One process at a time, for reading too.
 - All facts are in memory, and `open` reads the whole file.
 - Each commit waits for two full flushes. Put many facts in one transaction.
-- No query language yet: `get`, `all`, `find`, `facts` and `as_of`.
+- Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
+  doesn't know how many facts there are, so a query can be slower than it must be.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.
