@@ -430,7 +430,7 @@ test "random transactions: the same facts, refusals and past as the model has, i
     proof.assert_ok()
     // All of them have to be common.
     assert done[0] > 1000 && done[1] > 1000 && done[2] > 500 && done[3] > 10
-    assert n.steps > 1000 && n.apart > 50
+    assert n.steps > 900 && n.merges > 400 && n.apart > 50 && n.levels > 3
 }
 
 test "facts of one transaction can begin and end in it, and what ended is out of the way" {

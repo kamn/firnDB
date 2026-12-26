@@ -887,7 +887,10 @@ priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
 
 priv fn tail_size(db: Db) -> u64 { db.tail.live.by_entity.len() + db.tail.past.by_entity.len() + db.tail.txs.len() }
 
-/// Writes a run of what is in memory, and flushes it. Gives the runs that count from then on, and the mark for it.
+priv fn ends_alone(k: str, by_entity: bool) -> bool { let r = Reading { k, at: 0 }; let _ = read_key(mut r, by_entity); r.at < k.len() }
+
+/// Writes a run of what is in memory and of the newest runs that are no larger than it, and flushes it. Gives the runs
+/// that count from then on, and the mark for it.
 /// `stuck`: it was a write or a flush that failed.
 priv fn write_index(db: Db, mut stuck: bool) -> (Vec<Run>, Mark) needs { std.sys.Fs } fails { Error } {
     let w = write_run(db.fd, db.mark.end + 8, db.limits.block)
@@ -895,12 +898,18 @@ priv fn write_index(db: Db, mut stuck: bool) -> (Vec<Run>, Mark) needs { std.sys
 }
 
 priv fn fill_run(db: Db, mut w: Writer) -> (Vec<Run>, Mark) needs { std.sys.Fs } fails { Error } {
-    let from = db.runs.len()
+    // Each run that is taken makes it larger. So there are few runs, and a key is written again only a few times.
+    let (from, gathered) = (db.runs.len(), tail_size(db))
+    while from > 0 && db.runs[from - 1].size <= gathered { from -= 1; gathered += db.runs[from].size }
     let run = Run { size: 0, low: std.u64.MAX, top: 0, trees: [] }
     for tree in 0..PAST + 2 {
-        let m = walks(db, [tree], from, "")
-        while next_key(mut m)? is .Some((k, _)) {
+        // A fact and its end that meet are past from then on. To find those, who writes the past reads what is live again.
+        let m = walks(db, if tree < PAST { [tree] } else { [tree - PAST, tree] }, from, "")
+        while next_key(mut m)? is .Some((k, past)) {
+            if past != (tree >= PAST) { continue }
             put_key(mut w, k)?
+            // All facts are here, so none of them can end without having begun.
+            if from == 0 && tree < BY_TX && ends_alone(k, tree == BY_ENTITY) { fail Error.Corrupt { at: w.at, why: "an index has the end of a fact that never began: this is a mistake in clot" } }
             if tree % PAST != BY_ATTR { run.size += 1 }
             if tree % PAST == BY_ENTITY {
                 let r = Reading { k, at: 0 }
