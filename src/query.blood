@@ -138,6 +138,8 @@ priv struct Program {
     elems: Vec<Elem>,
     form: FindShape,
     keys: Vec<str>,
+    /// Whether no row comes twice, if the query starts from one. See `comes_once`.
+    once: bool,
     order: Vec<(u64, bool)>,
     offset: u64,
     limit: u64,
@@ -1035,6 +1037,54 @@ priv fn clause_vars(step: Step, needs: bool) -> Vec<u64> {
     out
 }
 
+/// Whether each row that body `b` finds comes only once, for the variables in its head alone. It starts from one row, in
+/// which the first `n_in` variables have a value. It holds if who knows the head knows the whole row, and with it which fact
+/// or answer each clause has taken. If in doubt it is false.
+priv fn comes_once(dbs: Vec<view State>, b: Body, order: Vec<u64>, n_in: u64) -> bool {
+    let known: Vec<bool> = Vec.filled(b.vars.len(), false)
+    for i in 0..n_in { known[i] = true }
+    for h in b.head { known[h] = true }
+    let news = true
+    while news {
+        news = false
+        for cl in b.clauses {
+            let gives: Vec<u64> = match cl.step {
+                // An entity has one value of most attributes, and a value of some belongs to one entity.
+                .Fact { src, e, attr, a, v, .. } => {
+                    let (one, unique) = if attr is .Some(i) { (!dbs[src].attrs[i].many, dbs[src].attrs[i].unique) } else { (false, false) }
+                    let (who, what) = (has_value(known, e), has_value(known, v))
+                    let one_fact = (one && who) || (unique && what) || (who && what && (attr is .Some(_) || has_value(known, a)))
+                    if one_fact && !dbs[src].history { clause_vars(cl.step, false) } else { [] }
+                },
+                .Time { t, .. } => if has_value(known, t) { clause_vars(cl.step, false) } else { [] },
+                .Fn { args, out, .. } => if args.all({ a => has_value(known, a) }) { out_vars(out) } else { [] },
+                _ => [],
+            }
+            for v in gives { if !known[v] { known[v] = true; news = true } }
+        }
+    }
+    if known.any({ k => !k }) { return false }
+    let bound: Vec<bool> = Vec.filled(b.vars.len(), false)
+    for i in 0..n_in { bound[i] = true }
+    for c in order {
+        let step: view Step = b.clauses[c].step
+        // What gives no new value takes only the first match.
+        let adds = clause_vars(step, false).any { v => !bound[v] }
+        let sure = match step {
+            .Fact { src, e, attr, a, v, .. } => !adds || (!dbs[src].history && if attr is .Some(i) {
+                !(e is .Any && v is .Any) && (!(e is .Any) || dbs[src].attrs[i].unique) && (!(v is .Any) || !dbs[src].attrs[i].many)
+            } else { !(e is .Any || a is .Any || v is .Any) }),
+            .Time { t, .. } => !adds || !(t is .Any),
+            .Row { .. } => !adds,
+            .Call { args, neg, .. } => neg || !(args.any { a => a is .Any }),
+            .Fn { out, .. } => !(out is .Each { .. }) && !(out is .Rows { .. }),
+        }
+        if !sure { return false }
+        for v in clause_vars(step, false) { bound[v] = true }
+    }
+    true
+}
+
 priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)> }
 
 /// The variables that still keep `cl` from running. A call may have none and be stuck: see `ready`.
@@ -1291,8 +1341,9 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, 
         let .Some(i) = at else { fail bad(line, ":order-by needs parts of :find, or their numbers from 0, each with :asc or :desc if you like") }
         order.push((i, false))
     }
+    let once = comes_once(dbs, c.rules[0].bodies[0], p.plans[0].orders[0], n_in)
     Program {
-        rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, inputs, elems, form, keys, order,
+        once, rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, inputs, elems, form, keys, order,
         offset: number(parts, "offset", 0, line)?, limit: number(parts, "limit", std.u64.MAX, line)?,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
@@ -1325,7 +1376,8 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 
 /// How many rows were made so far, in all, and the indexes of the lists that are asked: for a source and
 /// some of its places, the rows by what they have there. `batch` is how many rows go through the steps at a time.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new() }
+/// `ways` is for tests: how often groups were counted while the rows were read, and rows kept that can't come twice.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1353,7 +1405,23 @@ priv struct Engine {
     done: Map<Goal, u64>,
     /// The patterns that are not written in the query.
     regexes: Map<str, Regex>,
+    /// The rows of the query itself, if none comes twice. Else they are in the first table.
+    once: Vec<Vec<Cell>>,
+    /// The groups, if the rows are counted while they are read. `tallies` has those of the first one, then of the next.
+    /// `by` is where a row has what makes its group, `key` that of the last row, and `last` its group.
+    groups: Map<Vec<Cell>, ()>,
+    tallies: Vec<Tally>,
+    sums: Vec<Sum64>,
+    sets: Vec<Set<Cell>>,
+    by: Vec<u64>,
+    key: Vec<Cell>,
+    last: u64,
+    keep: Keep,
 }
+
+/// How the rows of the query itself are kept.
+@derive(Copy, Eq)
+priv enum Keep { Table, Once, Groups }
 
 /// The value of `t` in `row`, or nil.
 priv fn value_in(row: Vec<Cell>, t: Term) -> Cell { match t { .Any => .Nil, .Var { i } => row[i].clone(), .Const { c } => c.clone() } }
@@ -1544,6 +1612,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
     let b: view Body = p.rules[plan.rule].bodies[body]
     let order: view Vec<u64> = plan.orders[body]
     let asked = e.tables[table].wants.clone()
+    let grew = false
     for at in from..order.len() {
         if rows.is_empty() { return }
         let cl: view Clause = b.clauses[order[at]]
@@ -1555,6 +1624,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
             .Fact { src, .. } => for r in rows {
                 match_facts(dbs[src], cl.step, r) { x =>
                     spend(mut m, 1)?
+                    if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
                     next.push(x.clone())
                     if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
                 }?
@@ -1635,12 +1705,57 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         } }
         rows = move next
     }
-    let grew = false
-    for r in rows {
-        let answer: Vec<Cell> = b.head.map { i => r[i].clone() }
-        if e.tables[table].rows.insert(answer) { grew = true; spend(mut m, 1)? }
-    }
+    for r in rows { if e.land(p, b, table, r, mut m)? { grew = true } }
     if grew { for w in e.tables[table].waiting.clone() { e.jobs.push(.Feed { waiter: w }) } }
+}
+
+priv fn col_of(x: Elem) -> u64 { match x { .Var { col } => col, .Agg { col, .. } => col, .Pull { col, .. } => col } }
+
+/// Keeps what a body found. True if it is a new answer of a table.
+priv fn Engine.land(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cell>, mut m: Meter) -> bool fails { Error } {
+    if table == 0 && e.keep == .Groups { e.count(p, b, row, mut m)?; return false }
+    let answer: Vec<Cell> = b.head.map { i => row[i].clone() }
+    if table == 0 && e.keep == .Once { e.once.push(answer) } else if !e.tables[table].rows.insert(answer) { return false }
+    spend(mut m, 1)?
+    true
+}
+
+/// Adds a row to its group. It counts for the budget if a group or a value of `Seen` is new, so never more than a set of rows.
+priv fn Engine.count(mut e: Engine, p: Program, b: Body, row: Vec<Cell>, mut m: Meter) fails { Error } {
+    let key = std.mem.take(mut e.key)
+    key.clear()
+    for i in e.by { key.push(row[i].clone()) }
+    // Rows of one group often come together.
+    let at = e.last
+    if at >= e.groups.len() || e.groups.keys_view()[at] != key { at = e.groups.index_of_opt(key) ?? e.groups.len() }
+    let fresh = at == e.groups.len()
+    if fresh {
+        for x in p.elems {
+            let .Agg { name, n, col } = x else { continue }
+            e.tallies.push(match tally_for(name, n, b.tys[b.head[col]], true) {
+                .Some(.Sum { .. }) => { e.sums.push(no_sum()); .Sum { i: e.sums.len() - 1 } },
+                .Some(.Seen { .. }) => { e.sets.push(Set.new()); .Seen { i: e.sets.len() - 1 } },
+                .Some(.Best { .. }) => .Best { c: .Nil },
+                _ => .Count { n: 0 },
+            })
+        }
+        let _ = e.groups.put(key.clone(), ())
+    }
+    e.key = move key
+    e.last = at
+    let i = at * (e.tallies.len() / e.groups.len())
+    for x in p.elems {
+        let .Agg { name, col, .. } = x else { continue }
+        let c: view Cell = row[b.head[col]]
+        match e.tallies[i] {
+            .Count { n } => e.tallies[i] = .Count { n: n + 1 },
+            .Sum { i: at } => add_to(mut e.sums[at], name, c)?,
+            .Best { c: best } => if best is .Nil || (if name == "min" { c < best } else { best < c }) { e.tallies[i] = .Best { c: c.to_owned() } },
+            .Seen { i: at } => if e.sets[at].insert(c.to_owned()) { fresh = true },
+        }
+        i += 1
+    }
+    if fresh { spend(mut m, 1)? }
 }
 
 /// The parts of `c` plus its bytes of text. More than any limit if it is too deep.
@@ -1815,16 +1930,60 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
 
 // ---- From rows to a result ----
 
-/// The exact sum. A decimal if one of `xs` is.
-priv fn total(name: str, xs: Vec<Cell>) -> Cell fails { Error } {
-    let places: u64 = 0
-    for x in xs { if as_decimal(x) is .Decimal { d } { places = std.num.max(places, d.scale()) } else { fail bad(0, "($name) takes numbers, and got $x") } }
-    // It may leave 64 bits on the way and come back, so it can't depend on the order.
+/// An exact sum so far. `parts[i]` is that of the numbers with `i` places: what fits in 64 bits, and the rest. So it can
+/// leave 64 bits on the way and come back, and doesn't depend on the order.
+priv struct Sum64 { n: u64, decimal: bool, parts: Vec<(i64, std.bigint.BigInt)> }
+
+priv fn no_sum() -> Sum64 { Sum64 { n: 0, decimal: false, parts: [] } }
+
+priv fn add_to(mut s: Sum64, name: str, x: Cell) fails { Error } {
+    let .Decimal { d } = as_decimal(x) else { fail bad(0, "($name) takes numbers, and got $x") }
+    let i = d.scale()
+    while s.parts.len() <= i { s.parts.push((0, big(0))) }
+    s.n += 1
+    if x is .Decimal { .. } { s.decimal = true }
+    let had = s.parts[i].0
+    s.parts[i].0 = try { had.checked_add(d.digits)? } catch { std.Overflow { .. } => { s.parts[i].1 = s.parts[i].1.add(big(had)); d.digits } }
+}
+
+/// A decimal if one of the numbers is.
+priv fn sum_up(s: Sum64, name: str) -> Cell fails { Error } {
     let sum = big(0)
-    for x in xs { if as_decimal(x) is .Decimal { d } { sum = sum.add(scaled(d, places)) } }
+    for p in s.parts { sum = sum.mul(big(10)).add(p.1).add(big(p.0)) }
     try {
-        if xs.any({ x => x is .Decimal { .. } }) { .Decimal { d: narrow(sum, places)? } } else { .Int { n: sum.to_i64_checked()? } }
+        if s.decimal { .Decimal { d: narrow(sum, s.parts.len() - 1)? } } else { .Int { n: sum.to_i64_checked()? } }
     } catch { _ => fail bad(0, "($name) does not fit in 64 bits") }
+}
+
+priv fn total(name: str, xs: Vec<Cell>) -> Cell fails { Error } {
+    let s = no_sum()
+    for x in xs { add_to(mut s, name, x)? }
+    sum_up(s, name)?
+}
+
+/// What an aggregate keeps of the values of a group while the rows are read. `Seen` is for those that take each value
+/// once. `i` is a place in `sums` or `sets` of the engine.
+priv enum Tally { Count { n: u64 }, Sum { i: u64 }, Best { c: Cell }, Seen { i: u64 } }
+
+/// Which one it is for aggregate `name` of values of kind `ty`, or None if it needs all values, or one that isn't a number
+/// or can't be compared can be among them. `once`: no row comes twice.
+priv fn tally_for(name: str, n: Option<u64>, ty: Ty, once: bool) -> Option<Tally> {
+    match name {
+        "count" => if once { .Some(.Count { n: 0 }) } else { .None },
+        "sum" | "avg" => if once && (ty == (.Is { k: .Int }) || ty == (.Is { k: .Decimal })) { .Some(.Sum { i: 0 }) } else { .None },
+        "min" | "max" => if ty is .Is { .. } { if n is .None { .Some(.Best { c: .Nil }) } else { .Some(.Seen { i: 0 }) } } else { .None },
+        "count-distinct" | "distinct" => .Some(.Seen { i: 0 }),
+        _ => .None,
+    }
+}
+
+priv fn Engine.tally_up(e: Engine, at: u64, name: str, n: Option<u64>) -> Cell fails { Error } {
+    match e.tallies[at] {
+        .Count { n: k } => .Int { n: k.to_i64() },
+        .Sum { i } => { let c = sum_up(e.sums[i], name)?; if name == "avg" { .Real { x: real(c) / e.sums[i].n.to_f64() } } else { c } },
+        .Best { c } => c.clone(),
+        .Seen { i } => aggregate(name, n, e.sets[i].items())?,
+    }
 }
 
 /// `xs` has at least one value.
@@ -1871,37 +2030,44 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         rows = move next
     }
     for r in rows { for i in 0..r.len() { if r[i] != .Nil { admit(dbs, main, i, main.tys[i], r[i], main.line)? } } }
-    let e = Engine { tables: [Table { plan: 0, wants: [], rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new() }
+    let grouped = p.elems.any { x => x is .Agg { .. } }
+    let once = p.once && rows.len() <= 1
+    let counts = grouped && (p.elems.all { x => !(x is .Agg { .. }) || (x is .Agg { name, n, col } && tally_for(name, n, main.tys[main.head[col]], once) is .Some(_)) })
+    let keep: Keep = if counts { .Groups } else if once { .Once } else { .Table }
+    if counts { m.ways[0] += 1 } else if once { m.ways[1] += 1 }
+    let cols: Vec<u64> = [col_of(x) for x in p.elems if !(x is .Agg { .. })]
+    let e = Engine { tables: [Table { plan: 0, wants: [], rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, key: [], last: 0, by: [main.head[c] for c in cols] }
     e.run(p, dbs, 0, 0, 0, rows, mut m)?
     e.drain(p, dbs, mut m)?
 
-    let found = e.tables[0].rows.items_view()
-    let grouped = p.elems.any { x => x is .Agg { .. } }
+    let found: [Vec<Cell>] = if once { e.once.view_of() } else { e.tables[0].rows.items_view() }
+    // The rows of each group, if those are not counted yet.
     let groups: Map<Vec<Cell>, Vec<u64>> = Map.new()
-    if grouped { for i in 0..found.len {
-        let id: Vec<Cell> = []
-        for x in p.elems { match x { .Var { col } => id.push(found[i][col].clone()), .Pull { col, .. } => id.push(found[i][col].clone()), _ => () } }
-        groups.push_entry(id, i)
-    } }
+    if grouped { for i in 0..found.len { groups.push_entry([found[i][c].clone() for c in cols], i) } }
     let out: Vec<Vec<Cell>> = []
-    for g in 0..(if grouped { groups.len() } else { found.len }) {
-        let one: Vec<u64> = [g]
-        let members: [u64] = if grouped { groups.values_view()[g].view_of() } else { one.view_of() }
+    let a: u64 = 0
+    for g in 0..(if counts { e.groups.len() } else if grouped { groups.len() } else { found.len }) {
         let row: Vec<Cell> = []
+        let k: u64 = 0
         for x in p.elems {
-            row.push(match x {
-                .Var { col } => found[members[0]][col].clone(),
-                .Agg { name, n, col } => aggregate(name, n, [found[i][col].clone() for i in members])?,
-                .Pull { src, pat, col } => {
-                    let .Ref { e: ent } = found[members[0]][col] else { fail bad(0, "(pull) takes an entity, and got ${found[members[0]][col]}") }
-                    pull_entity(dbs[src], pat, ent, [], mut m)?
-                },
-            })
+            if x is .Agg { name, n, col } {
+                row.push(if counts { e.tally_up(a, name, n)? } else { aggregate(name, n, [found[i][col].clone() for i in groups.values_view()[g]])? })
+                a += 1
+                continue
+            }
+            let c: view Cell = if counts { e.groups.keys_view()[g][k] } else { found[if grouped { groups.values_view()[g][0] } else { g }][cols[k]] }
+            k += 1
+            if x is .Pull { src, pat, .. } {
+                let .Ref { e: ent } = c else { fail bad(0, "(pull) takes an entity, and got $c") }
+                row.push(pull_entity(dbs[src], pat, ent, [], mut m)?)
+            } else { row.push(c.to_owned()) }
         }
         out.push(row)
     }
     groups.clear()
     e.tables.clear()
+    e.once.clear()
+    e.groups.clear()
     // Always in the same order, so that equal questions have equal answers.
     out.sort()
     let by: view Vec<(u64, bool)> = p.order
