@@ -572,6 +572,33 @@ test "a plan follows what clauses share, and a history gives each fact once" {
     }
 }
 
+test "rows go through the steps some at a time, and nothing shows it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let ops: Vec<Op> = []
+        for i in 10..710u64 { ops.push(add(i, "p/age", int(i.to_i64() - 10))); ops.push(add(i, "p/tag", text("x"))); ops.push(add(i, "p/tag", text("y"))); ops.push(add(i, "p/friend", .Ref { e: 10 + i % 7 })) }
+        let _ = db.transact(ops)?
+        let _ = db.transact([del(10, "p/tag", text("x"))])?
+        let s = db.now()
+        let list = rows_of([[num(5), num(1)], [num(5), num(2)], [num(6), num(1)]])
+        for c in [("[:find (count ?e) . :where [?e :p/age ?a] [(< ?a 600)] [?e :p/tag ?t]]", "602"), ("[:find (count ?e) . :where [?e _ \"x\"] [?e :p/friend ?f] [?f :p/age ?a]]", "699"),
+            ("[:find (count ?e) (sum ?k) :in $ $$r :with ?a :where [?e :p/friend ?f] [?f :p/age ?a] [$$r ?a ?k]]", "[[300 400]]"),
+            ("[:find ?a (count ?e) :where [?e ?a \"y\"] [?e :p/friend]]", "[[\"p/tag\" 700]]"),
+            ("[:find (count ?e) . :where [?e :p/age ?a] [(+ ?a 1) ?b] [(> ?b 1)] [?e :p/tag ?t]]", "701"),
+            // The rows are counted before a division sees the first of them, as if they were all there.
+            ("[:find ?b :where [?e :p/friend] [?e :p/age ?a] [(/ 60 ?a) ?b] :max-rows 1300]", "error the query made more than 1300 rows"),
+            ("[:find ?b :where [?e :p/friend] [?e :p/age ?a] [(/ 60 ?a) ?b] :max-rows 2500]", "error divides by zero")] {
+            for size in [1u64, 7, 256, 5000] {
+                let m = Meter { batch: size }
+                let got = try { "${answer(c.0, [.Now { s }], if c.0.contains("$$r") { [list.clone()] } else { [] }, mut m)?}" } catch { e => "$e" }
+                if !(if c.1.starts_with("error ") { got.contains(c.1[6..c.1.len()]) } else { got == c.1 }) { std.test.fail_msg("${c.0}\n   gave   $got\n   wanted ${c.1} with $size") }
+            }
+        }
+        assert past(db.history(), "[:find (count ?e) . :with ?op :where [?e :p/tag \"x\" ?t ?op] [?e :p/age ?a]]") == "701"
+    }
+}
+
 test "a caller reads each answer once, so a chain takes rows in proportion to its length" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let db = people_db()?
@@ -1185,7 +1212,9 @@ test "random queries agree with brute force, in any order of clauses" {
                 program.push("]")
                 let query = "[:find ${std.text.join(head, " ")} :in $$ $$r % :where ${write_all(body)}]"
                 let (state, past) = (if mode == 0 { db.now() } else { db.as_of(3) }, if mode == 1 { db.history() } else { db.since(3) })
-                let got = try { "${q(query, [if mode == 1 || mode == 2 { .Past { p: past } } else { .Now { s: state } }], [cells.clone(), word(program)])?}" } catch { e => "$e" }
+                // Few rows at a time, so that some always wait for others.
+                let m = Meter { batch: [1u64, 2, 3, 256][t.pick(4)] }
+                let got = try { "${answer(query, [if mode == 1 || mode == 2 { .Past { p: past } } else { .Now { s: state } }], [cells.clone(), word(program)], mut m)?}" } catch { e => "$e" }
                 asked += 1
                 if !(head.all { v => bound.contains(v) }) {
                     refused += 1

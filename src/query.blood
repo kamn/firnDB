@@ -1324,8 +1324,8 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 // ---- Running ----
 
 /// How many rows were made so far, in all, and the indexes of the lists that are asked: for a source and
-/// some of its places, the rows by what they have there.
-priv struct Meter { used: u64, max: u64, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new() }
+/// some of its places, the rows by what they have there. `batch` is how many rows go through the steps at a time.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new() }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1363,7 +1363,7 @@ priv fn unify(mut row: Vec<Cell>, t: Term, c: Cell) -> bool {
     match t {
         .Any => true,
         .Const { c: x } => x == c,
-        .Var { i } => if row[i] == .Nil { row[i] = c.clone(); c != .Nil } else { row[i] == c },
+        .Var { i } => if row[i] is .Nil { row[i] = c.clone(); !(c is .Nil) } else { row[i] == c },
     }
 }
 
@@ -1395,8 +1395,8 @@ priv fn bind_row(row: Vec<Cell>, xs: Vec<Option<u64>>, c: Cell, line: u64, mut o
     out.push(r)
 }
 
-/// Adds to `out` each way in which `row` fits the facts.
-priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>>) needs { std.sys.Fs } fails { Error } {
+/// Gives `f` each way in which `row` fits the facts. It has to copy what it keeps.
+priv fn match_facts(s: State, step: Step, row: Vec<Cell>, f: (Vec<Cell>) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
     let .Fact { e, attr, a, v, t, op, .. } = step else { return }
     let want_a = attr
     let name = value_in(row, a)
@@ -1406,20 +1406,23 @@ priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>
     let of_one = value_in(row, e) is .Ref { .. }
     // Who has the value, with an attribute that isn't known: one after the other.
     let each = !of_one && want_a is .None && v_known is .Some(_)
-    let adds = clause_vars(step, false).any { i => row[i] == .Nil }
+    let adds = clause_vars(step, false)
+    adds.retain { i => row[i] is .Nil }
+    let r = row.clone()
     for i in 0..(if each { s.attrs.len() } else { 1 }) {
         let prefix = if value_in(row, e) is .Ref { e: x } { of_entity(x, want_a, v_known) } else if each { of_attr(i, v_known) } else if want_a is .Some(x) { of_attr(x, v_known) } else { "" }
         let c = scan(s, of_one || prefix.is_empty(), prefix)
         while next_hit(mut c)? is .Some(h) {
             let val = Cell.of(h.f.v)
-            if want_v != .Nil && want_v != val { continue }
-            let r = row.clone()
+            if !(want_v is .Nil) && want_v != val { continue }
             let ok = unify(mut r, e, .Ref { e: h.e }) && (attr is .Some(_) || a is .Any || unify(mut r, a, .Text { s: s.attrs[h.f.a].name.clone() }))
                 && unify(mut r, v, val) && unify(mut r, t, .Int { n: h.f.t.to_i64() }) && unify(mut r, op, .Bool { b: h.f.add })
-            if !ok { continue }
-            out.push(r)
-            // Another match would only give the same row again.
-            if !adds { return }
+            if ok {
+                f(r)?
+                // Another match would only give the same row again.
+                if adds.is_empty() { return }
+            }
+            for x in adds { r[x] = .Nil }
         }
     }
 }
@@ -1545,10 +1548,22 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         if rows.is_empty() { return }
         let cl: view Clause = b.clauses[order[at]]
         let next: Vec<Vec<Cell>> = []
+        // Some rows can go through all that is left before the others are read, so that few are in memory. Not if one
+        // of them can end the query with an error: which one it is must not depend on this. A call keeps its rows.
+        let flows = !(order.view_of()[at + 1..order.len()].any { c => can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } })
         if !cl.never { match cl.step {
-            .Fact { src, .. } => for r in rows { let n = next.len(); match_facts(dbs[src], cl.step, r, mut next)?; spend(mut m, next.len() - n)? },
+            .Fact { src, .. } => for r in rows {
+                match_facts(dbs[src], cl.step, r) { x =>
+                    spend(mut m, 1)?
+                    next.push(x.clone())
+                    if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+                }?
+            },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next)?; spend(mut m, next.len() - n + 1)? },
-            .Row { src, .. } => for r in rows { match_rows(dbs[src], cl.step, r, mut m, mut next)? },
+            .Row { src, .. } => for r in rows {
+                match_rows(dbs[src], cl.step, r, mut m, mut next)?
+                if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+            },
             .Fn { name, src, attrs, sub, args, out, .. } => {
                 let known: Map<Vec<Cell>, Cell> = Map.new()
                 for r in rows {
@@ -1863,18 +1878,20 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     let found = e.tables[0].rows.items_view()
     let grouped = p.elems.any { x => x is .Agg { .. } }
     let groups: Map<Vec<Cell>, Vec<u64>> = Map.new()
-    for i in 0..found.len {
-        let id: Vec<Cell> = if grouped { [] } else { found[i].clone() }
-        if grouped { for x in p.elems { match x { .Var { col } => id.push(found[i][col].clone()), .Pull { col, .. } => id.push(found[i][col].clone()), _ => () } } }
+    if grouped { for i in 0..found.len {
+        let id: Vec<Cell> = []
+        for x in p.elems { match x { .Var { col } => id.push(found[i][col].clone()), .Pull { col, .. } => id.push(found[i][col].clone()), _ => () } }
         groups.push_entry(id, i)
-    }
+    } }
     let out: Vec<Vec<Cell>> = []
-    for members in groups.values_view() {
+    for g in 0..(if grouped { groups.len() } else { found.len }) {
+        let one: Vec<u64> = [g]
+        let members: [u64] = if grouped { groups.values_view()[g].view_of() } else { one.view_of() }
         let row: Vec<Cell> = []
         for x in p.elems {
             row.push(match x {
                 .Var { col } => found[members[0]][col].clone(),
-                .Agg { name, n, col } => aggregate(name, n, members.map { i => found[i][col].clone() })?,
+                .Agg { name, n, col } => aggregate(name, n, [found[i][col].clone() for i in members])?,
                 .Pull { src, pat, col } => {
                     let .Ref { e: ent } = found[members[0]][col] else { fail bad(0, "(pull) takes an entity, and got ${found[members[0]][col]}") }
                     pull_entity(dbs[src], pat, ent, [], mut m)?
@@ -1883,6 +1900,8 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         }
         out.push(row)
     }
+    groups.clear()
+    e.tables.clear()
     // Always in the same order, so that equal questions have equal answers.
     out.sort()
     let by: view Vec<(u64, bool)> = p.order
@@ -1897,9 +1916,9 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     out.truncate(p.limit)
     if (p.form == .Scalar || p.form == .Tuple) && out.len() > 1 { fail bad(0, "the :find is for one answer, and there are ${out.len()}") }
     let cells: Vec<Cell> = []
-    for r in out {
+    for r in move out {
         if p.form == .Collection || p.form == .Scalar { cells.push(r[0].clone()) }
-        else if p.keys.is_empty() { cells.push(.List { items: r.clone() }) }
+        else if p.keys.is_empty() { cells.push(.List { items: move r }) }
         else { let d: Vec<(str, Cell)> = []; for i in 0..r.len() { d.push((p.keys[i].clone(), r[i].clone())) }; cells.push(.Dict { entries: d }) }
     }
     if p.form == .Scalar || p.form == .Tuple { return cells.get_cloned(0) ?? .Nil }
@@ -1927,6 +1946,11 @@ priv fn read_rows(c: Cell, name: str) -> Rows fails { Error } {
 /// names, the others are rows, and come from `inputs`. `inputs` is the rest of `:in` in turn: values, lists
 /// for `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and rows, and texts in EDN for `%` and for the pattern of a pull.
 pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } {
+    let m = Meter {}
+    answer(query, srcs, inputs, mut m)?
+}
+
+priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
     let f = read_edn(query)?
     let ins: Vec<Form> = names_in(query_parts(f, line_of(f, 1))?)
     let given: Vec<Given> = []
@@ -1963,7 +1987,7 @@ pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell needs { std.s
         dbs.push(if i < srcs.len() { state_of(srcs[i], list) } else { list })
     }
     let p = compile(f, dbs, given, 1, .None)?
-    let m = Meter { used: 0, max: p.max_rows }
+    m.max = p.max_rows
     run_program(p, dbs, values, mut m)?
 }
 
