@@ -102,8 +102,9 @@ priv enum Step {
     Fn { name: str, src: u64, attrs: Vec<u64>, sub: u64, args: Vec<Term>, gives: Ty, out: Out },
 }
 
-/// `never`: it names an entity that isn't there. `fails`: it can end the query with an error.
-priv struct Clause { line: u64, step: Step, never: bool, fails: bool }
+/// `never`: it names an entity that isn't there. `fails`: it can end the query with an error. `plain`: it is a pattern, and finds
+/// all facts that fit its terms.
+priv struct Clause { line: u64, step: Step, never: bool, fails: bool, plain: bool = false }
 
 /// What is known of the kind of a variable. `Open`: only that a call that isn't understood yet has it.
 /// `Number`: one of `NUMBERS`. `Other`: a mean, a list or a map, which only rows can ask for.
@@ -505,7 +506,7 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let t: Term = if items.len() > 3 { c.term(s, mut vars, items[3], .Is { k: .Int }, line)? } else { .Any }
     let op: Term = if items.len() > 4 { c.term(s, mut vars, items[4], .Is { k: .Bool }, line)? } else { .Any }
     let never = is_nobody(e) || is_nobody(v)
-    Clause { line, step: .Fact { src, e, attr, a, v, t, op }, never, fails: false }
+    Clause { line, step: .Fact { src, e, attr, a, v, t, op }, never, fails: false, plain: true }
 }
 
 /// What the schema can be asked for. An attribute is its own name here, as where it is a variable in `[?e ?a ?v]`.
@@ -1901,7 +1902,7 @@ priv fn Engine.land(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cel
 /// if it can't. No row comes twice, so each fact is one of its group.
 priv fn Engine.count_facts(mut e: Engine, p: Program, dbs: Vec<view State>, row: Vec<Cell>, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
     let b: view Body = p.rules[0].bodies[0]
-    if b.clauses.len() != 1 || b.clauses[0].never { return false }
+    if b.clauses.len() != 1 || !b.clauses[0].plain || b.clauses[0].never { return false }
     let .Fact { src, e: who, attr, v, t, op, .. } = b.clauses[0].step else { return false }
     let .Some(a) = attr else { return false }
     let s: view State = dbs[src]
@@ -2365,7 +2366,7 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     if counts { m.ways[0] += 1 } else if once { m.ways[1] += 1 }
     // One pattern by itself finds no more facts than the file has, and here nobody keeps them. In a query in a query, or for
     // each of several inputs, it would find them again and again.
-    let free = counts && !p.inner && main.clauses.len() == 1 && rows.len() <= 1
+    let free = counts && !p.inner && main.clauses.len() == 1 && main.clauses[0].plain && rows.len() <= 1
     let cols: Vec<u64> = [col_of(x) for x in p.elems if !(x is .Agg { .. })]
     let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, key: [], last: 0, by: [main.head[c] for c in cols] }
     if !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { e.run(p, dbs, 0, 0, 0, rows, mut m)? }
