@@ -1,0 +1,63 @@
+namespace clot
+
+const ID: str = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+
+// 1 has the id ID and the hash 00ff. 2 has the largest id, and an empty hash and 01. 3 points to 1.
+priv fn ids_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start("/i.clot", true, tiny())?
+    try {
+        let _ = db.declare([Attr { name: "id", kind: .Uuid, unique: true }, Attr { name: "hash", kind: .Bytes, many: true }, Attr { name: "name", kind: .Text }, Attr { name: "next", kind: .Ref }, Attr { name: "at", kind: .Instant }])?
+        let _ = db.transact([add(1, "id", id(ID)), add(1, "hash", hex("00ff")), add(1, "name", text("a")), add(2, "id", id("ffffffff-ffff-ffff-ffff-ffffffffffff")), add(2, "hash", hex("")), add(2, "hash", hex("01")), add(3, "next", ref_to(1)), add(3, "at", at(0))])?
+    } catch { e => { Db.close(move db); fail e } }
+    db
+}
+
+test "uuids and bytes: their text, and what is none" {
+    assert "${Uuid.parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F")?}" == ID && "${Bytes.new([0, 10, 255])}" == "000aff"
+    assert Bytes.parse("000aFF")? == Bytes.new([0, 10, 255]) && Bytes.parse("0aff")?.to_vec() == [10, 255] && Bytes.new([]).to_vec().is_empty() && Bytes.parse("0aff")?.len() == 2
+    assert std.json.encode<Value>(id(ID)) == "{\"Uuid\":{\"u\":\"$ID\"}}" && std.json.encode<Value>(hex("0aff")) == "{\"Bytes\":{\"b\":\"0aff\"}}"
+    for v in [id(ID), hex("0aff"), hex("")] { assert std.json.decode<Value>(std.json.encode<Value>(v))? == v }
+    for bad in ["{\"Uuid\":{\"u\":\"017f\"}}", "{\"Uuid\":{\"u\":5}}", "{\"Uuid\":{}}", "{\"Bytes\":{\"b\":\"0\"}}", "{\"Bytes\":{\"b\":\"zz\"}}", "{\"Bytes\":{}}"] { assert (try { let _ = std.json.decode<Value>(bad)?; "" } catch { e => "$e" }).contains("Bad") }
+    for c in [("#uuid \"$ID\"", ""), ("#uuid\"$ID\"", ""), ("#bytes \"0aFF\"", ""), ("#bytes \"\"", ""), ("\n#uuid \"017f\"", "2: #uuid \"017f\" is not"), ("#uuid 5", "1: #uuid needs a text"), ("#uuid", "1: #uuid needs"), ("#bytes \"0\"", "1: #bytes \"0\" is not"), ("#bytes \"é\"", "1: #bytes"), ("#byte \"00\"", "1: can't read")] {
+        let got = read_error(c.0)
+        if !(if c.1.is_empty() { got.is_empty() } else { got.starts_with(c.1) }) { std.test.fail_msg("${c.0} gave $got") }
+    }
+}
+
+test "uuids and bytes in rules, queries, frames and rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        for (rule, kind) in [(Rule.Between { min: .None, max: .Some(id(ID)) }, Kind.Uuid), (Rule.AtMost { attr: "x" }, Kind.Uuid), (Rule.Range { min: 0, max: 1 }, Kind.Bytes), (Rule.Length { min: 0, max: 1 }, Kind.Uuid), (Rule.Length { min: 2, max: 1 }, Kind.Bytes)] {
+            assert !check_schema([Attr { name: "x", kind, rules: [rule.clone()] }]).is_empty()
+        }
+        assert check_schema([Attr { name: "x", kind: .Bytes, rules: [.Length { min: 1, max: 2 }] }]).is_empty()
+        {
+            let db = ids_db()?
+            defer Db.close(move db)
+            for (e, a, v, why) in [(3u64, "id", id(ID), "is taken"), (3, "id", hex("00"), "is not Kind.Uuid"), (3, "id", text(ID), "is not Kind.Uuid"), (3, "hash", id(ID), "is not Kind.Bytes")] {
+                assert (try { let _ = db.transact([add(e, a, v)])?; "" } catch { x => "$x" }).contains(why)
+            }
+        }
+        let db = Db.open("/i.clot")?
+        defer Db.close(move db)
+        let s = db.now()
+        assert s.find("id", id(ID))? == [1] && s.find("hash", hex("00ff"))? == [1] && s.find("hash", hex("00"))?.is_empty() && db.verify()?.is_empty()
+        let u = "#uuid \"$ID\""
+        let max = "#uuid \"ffffffff-ffff-ffff-ffff-ffffffffffff\""
+        let cases: Vec<(str, str)> = [
+            ("[:find ?i . :where [1 :id ?i]]", "$u"), ("[:find ?e . :where [?e :id $u]]", "1"), ("[:find ?e . :where [?e _ $u]]", "1"), ("[:find ?n . :where [[:id $u] :name ?n]]", "\"a\""), ("[:find ?e . :where [?e :next [:id $u]]]", "3"),
+            ("[:find ?e :where [?e :id \"$ID\"]]", "error is not a uuid"), ("[:find ?e :where [?e :id #bytes \"00\"]]", "error is not a uuid"), ("[:find ?e :where [?e :name $u]]", "error is not a text"), ("[:find ?e :where [?e :hash \"00ff\"]]", "error is not bytes"), ("[:find ?e :where [?e :id ?x] [?e :hash ?x]]", "error never equal"),
+            ("[:find ?e :where [?e :id ?i] [(< ?i $max)]]", "[[1]]"), ("[:find ?e :where [?e :id ?i] [(> ?i 5)]]", "error is not a uuid"), ("[:find ?e :where [?e :id ?i] [(+ ?i 1) ?j]]", "error never equal"), ("[:find ?e :where [?e :id ?i] [(starts-with? ?i \"0\")]]", "error never equal"),
+            ("[:find [?h ...] :where [_ :hash ?h]]", "[#bytes \"\" #bytes \"00ff\" #bytes \"01\"]"), ("[:find ?e :where [?e :hash ?h] [(<= #bytes \"00ff\" ?h)]]", "[[1] [2]]"), ("[:find (min ?h) (max ?i) (count-distinct ?h) :where [?e :hash ?h] [?e :id ?i]]", "[[#bytes \"\" $max 3]]"), ("[:find (sum ?h) . :where [_ :hash ?h]]", "error takes numbers"),
+            ("[:find ?s . :where [1 :id ?i] [1 :hash ?h] [(str ?i \" \" ?h) ?s]]", "\"$ID 00ff\""), ("[:find ?s . :where [(join \" \" [$u #bytes \"0A\" 1.50 #inst \"1970-01-01\" 1 \"a\" true [1.5]]) ?s]]", "\"$ID 0a 1.5 1970-01-01T00:00:00.000Z 1 a true [1.5M]\""),
+            ("[:find [?v ...] :where [_ ?a ?v] [(uuid? ?v)]]", "[$u $max]"), ("[:find [?v ...] :where [_ ?a ?v] [(inst? ?v)]]", "[#inst \"1970-01-01T00:00:00.000Z\"]"), ("[:find (count ?v) . :where [_ ?a ?v] [(bytes? ?v)]]", "3"), ("[:find ?i . :where [(get-else $ 3 :id $max) ?i]]", "$max"),
+            ("[:find (pull ?e [:id :hash]) . :where [?e :id $u]]", "{:id $u, :hash [#bytes \"00ff\"]}"),
+        ]
+        each(s, cases)
+        let v = Uuid.parse(ID)?
+        assert ask(s, "[:find ?e . :in $ ?i :where [?e :id ?i]]", [.Uuid { u: v }]) == "1" && ask(s, "[:find ?e . :in $ [?h ...] :where [?e :hash ?h]]", [.List { items: [.Bytes { b: Bytes.new([0, 255]) }] }]) == "1"
+        assert ask(s, "[:find ?e . :in $ ?i :where [?e :id ?i]]", [word(ID)]).contains("?i must be a uuid, and gets \"$ID\"")
+        // Rows of one kind refuse another one, and join with facts.
+        let rows = rows_of([[.Uuid { u: v }, .Bytes { b: Bytes.new([1]) }]])
+        assert ask(s, "[:find ?n ?b :in $ $$r :where [$$r ?i ?b] [?e :id ?i] [?e :name ?n]]", [rows.clone()]) == "[[\"a\" #bytes \"01\"]]" && ask(s, "[:find ?b :in $ $$r :where [$$r \"a\" ?b]]", [rows]).contains("is not a uuid")
+    }
+}

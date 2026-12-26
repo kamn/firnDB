@@ -16,6 +16,8 @@ priv fn schema() -> Vec<Attr> {
         Attr { name: "task/most", kind: .Decimal },
         Attr { name: "task/from", kind: .Instant, rules: [.AtMost { attr: "task/to" }, .Needs { attr: "task/to" }] },
         Attr { name: "task/to", kind: .Instant, rules: [.Between { min: .None, max: .Some(.Instant { ms: 100 }) }] },
+        Attr { name: "task/id", kind: .Uuid, unique: true },
+        Attr { name: "task/hash", kind: .Bytes, many: true, rules: [.Length { min: 1, max: 2 }] },
     ]
 }
 

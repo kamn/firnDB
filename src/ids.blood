@@ -1,0 +1,48 @@
+/// Uuids and bytes: their text and their JSON.
+namespace clot
+
+/// `std.Uuid`, which has no JSON of its own. `Uuid { id: std.Uuid.v7()? }` is a new one.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Uuid { pub id: std.Uuid }
+
+/// Reads "017f22e2-79b0-7cc3-98c4-dc0c0c07398f", in large or small letters.
+pub fn Uuid.parse(s: str) -> Uuid fails { std.Malformed } { Uuid { id: std.Uuid.parse(s)? } }
+
+impl std.Show for Uuid { fn show(u: Self, mut out: str) { out.push(u.id.text()) } }
+
+impl std.Json for Uuid {
+    fn to_json(u: Self, mut out: [u8], mut at: u64) { std.Json.to_json(u.id.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Uuid fails { std.json.Bad } { std.Json.from_json_at<Uuid>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Uuid fails { std.json.Bad } {
+        let start = at
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try { Uuid.parse(s)? } catch { _ => fail std.json.Bad { at: start, expected: "a uuid", found: .Str } }
+    }
+    fn absent() -> Uuid fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a uuid", found: .Missing } }
+}
+
+/// Bytes, held as two small hex digits for each. That is also their text, their JSON, and their part of a key, since it has
+/// the order of the bytes. A file has it three times.
+@derive(Eq, Ord, Hash)
+pub struct Bytes { priv hex: str }
+
+pub fn Bytes.new(bytes: [u8]) -> Bytes { Bytes { hex: std.enc.hex_str(bytes) } }
+
+/// Reads "0aff", in large or small letters.
+pub fn Bytes.parse(s: str) -> Bytes fails { std.Malformed } { Bytes.new(std.enc.hex_decode_vec(s)?) }
+
+pub fn Bytes.len(b: Bytes) -> u64 { b.hex.len() / 2 }
+pub fn Bytes.to_vec(b: Bytes) -> Vec<u8> { std.enc.hex_decode_vec(b.hex) ?? [] }
+
+impl std.Show for Bytes { fn show(b: Self, mut out: str) { out.push(b.hex) } }
+
+impl std.Json for Bytes {
+    fn to_json(b: Self, mut out: [u8], mut at: u64) { std.Json.to_json(b.hex, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Bytes fails { std.json.Bad } { std.Json.from_json_at<Bytes>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Bytes fails { std.json.Bad } {
+        let start = at
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try { Bytes.parse(s)? } catch { _ => fail std.json.Bad { at: start, expected: "bytes in hex", found: .Str } }
+    }
+    fn absent() -> Bytes fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "bytes in hex", found: .Missing } }
+}

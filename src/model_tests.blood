@@ -20,6 +20,8 @@ priv fn key(a: u64, v: Value) -> str {
         .Ref { e } => "$a r$e",
         .Decimal { d } => "$a d$d",
         .Instant { ms } => "$a m$ms",
+        .Uuid { u } => "$a u$u",
+        .Bytes { b } => "$a h$b",
     }
 }
 
@@ -108,7 +110,7 @@ priv fn Model.check(s: Model, e: u64, mut out: Vec<Broken>) {
             let ok: bool = match r {
                 .Range { min, max } => if f.v is .Int { n } { min <= n && n <= max } else { false },
                 .Between { min, max } => !(min is .Some(x) && above(x, f.v)) && !(max is .Some(y) && above(f.v, y)),
-                .Length { min, max } => if f.v is .Text { s: x } { min <= x.len() && x.len() <= max } else { false },
+                .Length { min, max } => if f.v is .Text { s: x } { min <= x.len() && x.len() <= max } else if f.v is .Bytes { b } { min <= b.to_vec().len() && b.to_vec().len() <= max } else { false },
                 .OneOf { texts } => if f.v is .Text { s: x } { texts.contains(x) } else { false },
                 .Needs { attr: other } => s.get(e, other) is .Some(_),
                 .Target { attr: other } => if f.v is .Ref { e: to } { s.get(to, other) is .Some(_) } else { false },
@@ -277,7 +279,7 @@ priv fn insides(s: State) -> str needs { std.sys.Fs } fails { Error } {
 
 priv fn random_op(mut t: std.Tape) -> Op {
     let e = 1 + t.pick(5)
-    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag", "task/cost", "task/most", "task/from", "task/to"]
+    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag", "task/cost", "task/most", "task/from", "task/to", "task/id", "task/hash"]
     let i = t.pick(names.len)
     let v: Value = match i {
         2 => .Ref { e: 1 + t.pick(6) },
@@ -286,6 +288,8 @@ priv fn random_op(mut t: std.Tape) -> Op {
         6 => int(t.pick(4).to_i64() * 50 - 25),
         8 => .Bool { b: t.bool() },
         9 | 10 => dec(["-0.5", "0", "1.5", "1.50", "10"][t.pick(5)]),
+        13 => id(UUIDS[t.pick(4)]),
+        14 => hex(HEXES[t.pick(4)]),
         11 | 12 => at([0i64, 50, 100, 101][t.pick(4)]),
         _ => text(["ana@x", "bo@x", ""][t.pick(3)]),
     }
@@ -487,9 +491,14 @@ priv fn ladder() -> Vec<Vec<Value>> {
     let ns: Vec<i64> = [std.i64.MIN, std.i64.MIN + 1, -4_611_686_018_427_387_905, -16385, -16384, -129, -128, -127, -2, -1, 0, 1, 127, 128, 129, 16383, 16384, 2_097_151, 2_097_152, 4_611_686_018_427_387_904, std.i64.MAX - 1, std.i64.MAX]
     let es: Vec<u64> = [1, 2, 127, 128, 16383, 16384, 0x8000_0000_0000_0000, std.u64.MAX]
     let texts: Vec<str> = ["", "\u{0}", "\u{0}\u{0}", "\u{0}\u{0}a", "\u{0}\u{1}", "\u{0}a", "\u{0}\u{7f}", "\u{1}", "a", "a\u{0}", "a\u{0}\u{0}", "a\u{0}b", "a\u{0}\u{7f}", "a\u{1}", "aa", "a\u{7f}", "b", "é", "日本", "🩸"]
+    let hexes: Vec<str> = ["", "00", "0000", "0001", "00ff", "01", "7f", "80", "8000", "ff", "ffff"]
     let ds: Vec<str> = ["-9223372036854775808", "-1.5", "-0.000000000000000001", "0", "1", "1.5", "15", "0.15", "9.223372036854775807"]
-    [ns.map { n => int(n) }, ns.map { n => at(n) }, es.map { e => ref_to(e) }, [.Bool { b: false }, .Bool { b: true }], texts.map { s => text(s) }, ds.map { s => dec(s) }]
+    [ns.map { n => int(n) }, ns.map { n => at(n) }, es.map { e => ref_to(e) }, [.Bool { b: false }, .Bool { b: true }], texts.map { s => text(s) }, ds.map { s => dec(s) },
+        [id(UUIDS[0]), id(UUIDS[1]), id(UUIDS[2]), id(UUIDS[3])], hexes.map { s => hex(s) }]
 }
+
+priv fn id(s: str) -> Value { .Uuid { u: Uuid.parse(s) ?? Uuid { id: std.Uuid { hi: 7, lo: 7 } } } }
+priv fn hex(s: str) -> Value { .Bytes { b: Bytes.parse(s) ?? Bytes.new([7, 7, 7]) } }
 
 priv fn ref_to(e: u64) -> Value { .Ref { e } }
 

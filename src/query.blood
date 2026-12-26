@@ -21,6 +21,8 @@ pub enum Cell {
     Ref { e: u64 },
     /// Milliseconds since 1970 in UTC.
     Instant { ms: i64 },
+    Uuid { u: Uuid },
+    Bytes { b: Bytes },
     List { items: Vec<Cell> },
     Dict { entries: Vec<(str, Cell)> },
 }
@@ -33,6 +35,8 @@ pub fn Cell.of(v: Value) -> Cell {
         .Ref { e } => .Ref { e },
         .Decimal { d } => .Decimal { d },
         .Instant { ms } => .Instant { ms },
+        .Uuid { u } => .Uuid { u },
+        .Bytes { b } => .Bytes { b: b.clone() },
     }
 }
 
@@ -57,6 +61,8 @@ priv fn write_cell(c: Cell, mut out: str) {
         .Ref { e } => out.push("$e"),
         .Decimal { d } => out.push("$d"),
         .Instant { ms } => out.push("#inst \"${instant_text(ms)}\""),
+        .Uuid { u } => out.push("#uuid \"$u\""),
+        .Bytes { b } => out.push("#bytes \"$b\""),
         .List { items } => {
             for i in 0..items.len() { out.push(if i == 0 { "[" } else { " " }); write_cell(items[i], mut out) }
             out.push(if items.is_empty() { "[]" } else { "]" })
@@ -243,10 +249,10 @@ priv fn attr_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
     fail bad(line, ":$name is not in the schema")
 }
 
-priv fn kind_word(k: Kind) -> str { match k { .Int => "a whole number", .Text => "a text", .Bool => "true or false", .Ref => "an entity", .Decimal => "a decimal", .Instant => "an instant" } }
+priv fn kind_word(k: Kind) -> str { match k { .Int => "a whole number", .Text => "a text", .Bool => "true or false", .Ref => "an entity", .Decimal => "a decimal", .Instant => "an instant", .Uuid => "a uuid", .Bytes => "bytes" } }
 
 priv fn Cell.kind(c: Cell) -> Option<Kind> {
-    match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), .Decimal { .. } => .Some(.Decimal), .Instant { .. } => .Some(.Instant), _ => .None }
+    match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), .Decimal { .. } => .Some(.Decimal), .Instant { .. } => .Some(.Instant), .Uuid { .. } => .Some(.Uuid), .Bytes { .. } => .Some(.Bytes), _ => .None }
 }
 
 priv fn ty_of(c: Cell) -> Ty { if c.kind() is .Some(k) { .Is { k } } else { .Other } }
@@ -277,6 +283,8 @@ priv fn Cell.value(c: Cell) -> Option<Value> {
         .Ref { e } => .Some(.Ref { e }),
         .Decimal { d } => .Some(.Decimal { d }),
         .Instant { ms } => .Some(.Instant { ms }),
+        .Uuid { u } => .Some(.Uuid { u }),
+        .Bytes { b } => .Some(.Bytes { b: b.clone() }),
         _ => .None,
     }
 }
@@ -303,6 +311,8 @@ priv fn plain(f: Form, line: u64) -> Cell fails { Error } {
         .Int { n } => .Int { n },
         .Decimal { d } => .Decimal { d },
         .Instant { ms } => .Instant { ms },
+        .Uuid { u } => .Uuid { u },
+        .Bytes { b } => .Bytes { b: b.clone() },
         .Text { s } => .Text { s: s.clone() },
         .Keyword { s } => .Text { s: s.clone() },
         .Vector { items, .. } => {
@@ -362,7 +372,7 @@ priv fn signature(name: str) -> Option<(u64, u64, Ty, Ty, bool)> {
         "blank?" => .Some((1, 1, text, truth, true)),
         "even?" | "odd?" => .Some((1, 1, int, truth, true)),
         "zero?" | "pos?" | "neg?" => .Some((1, 1, .Number, truth, true)),
-        "string?" | "int?" | "number?" | "boolean?" => .Some((1, 1, .Any, truth, true)),
+        "string?" | "int?" | "number?" | "boolean?" | "inst?" | "uuid?" | "bytes?" => .Some((1, 1, .Any, truth, true)),
         // As a test they are true or false, and else they give the match.
         "re-find" | "re-matches" => .Some((2, 2, text, .Any, true)),
         "re-seq" => .Some((2, 2, text, .Any, false)),
@@ -682,7 +692,7 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
         if name == "ground" && !(args[0] is .Const { .. }) { fail bad(line, "(ground) takes a constant") }
         tests = is_test
         // The others can't fail either, if the kinds of their arguments are known. See `settle`.
-        fails = !["=", "!=", "str", "tuple", "identity", "ground", "string?", "int?", "number?", "boolean?"].any({ x => x == name })
+        fails = !["=", "!=", "str", "tuple", "identity", "ground", "string?", "int?", "number?", "boolean?", "inst?", "uuid?", "bytes?"].any({ x => x == name })
     }
     for a in args { if a is .Any { fail bad(line, "($name) can't take _") } }
     let out: Out = if items.len() == 2 { binding(mut vars, items[1], line)? } else { .Test }
@@ -1824,6 +1834,7 @@ priv fn weigh(c: Cell, depth: u64) -> u64 {
     if depth > MAX_DEPTH { return MAX_SIZE + 1 }
     let sum: u64 = 1
     if c is .Text { s } { sum += s.len() }
+    if c is .Bytes { b } { sum += b.hex.len() }
     if c is .List { items } { for x in items { sum += weigh(x, depth + 1); if sum > MAX_SIZE { return sum } } }
     sum
 }
@@ -1875,6 +1886,11 @@ priv fn trimmed(s: str) -> str {
     if to == 0 { "" } else { s[from..to].clone() }
 }
 
+/// What `str` makes of `c`. As in Clojure, nil is no text.
+priv fn text_in(c: Cell) -> str {
+    match c { .Nil => "", .Text { s } => s.clone(), .Decimal { d } => d.text(), .Instant { ms } => instant_text(ms), .Uuid { u } => "$u", .Bytes { b } => "$b", _ => "$c" }
+}
+
 priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs: Vec<Cell>, line: u64) -> Cell needs { std.sys.Fs } fails { Error } {
     let numbers = xs.all { x => has_number(x) }
     let times = xs.all { x => x is .Instant { .. } }
@@ -1907,6 +1923,9 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
         },
         "string?" => return .Bool { b: xs[0] is .Text { .. } },
         "boolean?" => return .Bool { b: xs[0] is .Bool { .. } },
+        "inst?" => return .Bool { b: xs[0] is .Instant { .. } },
+        "uuid?" => return .Bool { b: xs[0] is .Uuid { .. } },
+        "bytes?" => return .Bool { b: xs[0] is .Bytes { .. } },
         "int?" => return .Bool { b: xs[0] is .Int { .. } },
         "number?" => return .Bool { b: has_number(xs[0]) },
         "count" => match xs[0] {
@@ -1917,7 +1936,7 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
         "ground" | "identity" => return xs[0].clone(),
         "tuple" => return .List { items: xs.clone() },
         "untuple" => { if xs[0] is .List { .. } { return xs[0].clone() }; fail bad(line, "(untuple) takes a tuple, and got ${xs[0]}") },
-        "str" => { let s = ""; for x in xs { match x { .Text { s: y } => s.push(y), .Decimal { d } => s.push(d.text()), .Instant { ms } => s.push(instant_text(ms)), _ => s.push("$x") } }; return .Text { s } },
+        "str" => { let s = ""; for x in xs { s.push(text_in(x)) }; return .Text { s } },
         "get-else" | "get-some" | "missing?" => {
             let .Ref { e } = xs[0] else { fail bad(line, "($name) takes an entity, and got ${xs[0]}") }
             let facts = dbs[src].facts(e)?
@@ -1945,7 +1964,7 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
             let .List { items } = xs[1] else { fail bad(line, "(join) takes a list, and got ${xs[1]}") }
             if a.len() * items.len() > MAX_SIZE { fail bad(line, "(join) makes a value that is too large") }
             // As in Clojure, nil is no text.
-            let parts: Vec<str> = items.map { x => match x { .Text { s } => s.clone(), .Nil => "", _ => "$x" } }
+            let parts: Vec<str> = items.map { x => text_in(x) }
             return .Text { s: std.text.join(parts, a) }
         }
         if name == "replace" && xs[1] is .Text { s: old } && xs[2] is .Text { s: new } {

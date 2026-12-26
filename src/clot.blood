@@ -1,5 +1,5 @@
 /// An immutable fact database in one file. README.md says why it is built this way.
-/// Queries are in query.blood and pull.blood, decimals and instants in number.blood.
+/// Queries are in query.blood and pull.blood, decimals and instants in number.blood, uuids and bytes in ids.blood.
 ///
 /// File: two 4 KiB slots, then frames, and runs between them. A frame is `len:u64 | hash of the frame before |
 /// JSON of a Tx | BLAKE3 of all that`. A slot has a mark: "every frame up to here was acknowledged". A commit
@@ -33,7 +33,7 @@ priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2
 // ---- Data and its rules ----
 
 @derive(std.Json, Eq, Show, Copy, Hash)
-pub enum Kind { Int, Text, Bool, Ref, Decimal, Instant }
+pub enum Kind { Int, Text, Bool, Ref, Decimal, Instant, Uuid, Bytes }
 
 @derive(std.Json, Eq, Show)
 pub enum Value {
@@ -45,6 +45,8 @@ pub enum Value {
     Decimal { d: Decimal },
     /// Milliseconds since 1970 in UTC.
     Instant { ms: i64 },
+    Uuid { u: Uuid },
+    Bytes { b: Bytes },
 }
 
 /// A refinement. It is data in the file, so it holds for every program that writes there.
@@ -54,7 +56,7 @@ pub enum Rule {
     Range { min: i64, max: i64 },
     /// Decimal or Instant: the same, and each end can be open.
     Between { min: Option<Value>, max: Option<Value> },
-    /// Text: its length in bytes.
+    /// Text or Bytes: its length in bytes.
     Length { min: u64, max: u64 },
     /// Text: one of these.
     OneOf { texts: Vec<str> },
@@ -194,7 +196,7 @@ priv fn set_of(s: Tail, tree: u64) -> view std.BTreeSet<str> from { s } {
 }
 
 priv fn kind_of(v: Value) -> Kind {
-    match v { .Int { .. } => .Int, .Text { .. } => .Text, .Bool { .. } => .Bool, .Ref { .. } => .Ref, .Decimal { .. } => .Decimal, .Instant { .. } => .Instant }
+    match v { .Int { .. } => .Int, .Text { .. } => .Text, .Bool { .. } => .Bool, .Ref { .. } => .Ref, .Decimal { .. } => .Decimal, .Instant { .. } => .Instant, .Uuid { .. } => .Uuid, .Bytes { .. } => .Bytes }
 }
 
 /// Whether `a` is more than `b`. No for values without an order, or of different kinds.
@@ -344,7 +346,7 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
                     if min is .Some(x) && max is .Some(y) && above(x, y) { say.push("no value fits the range") }
                     (if ordered == .Int { .Decimal } else { ordered }, .None)
                 },
-                .Length { min, max } => { if min > max { say.push("no text fits the length") }; (.Text, .None) },
+                .Length { min, max } => { if min > max { say.push("no text fits the length") }; (if a.kind == .Bytes { .Bytes } else { .Text }, .None) },
                 .OneOf { texts } => { if texts.is_empty() { say.push("no text is allowed") }; (.Text, .None) },
                 .Needs { attr } => (a.kind, .Some(attr.clone())),
                 .AtMost { attr } => (ordered, .Some(attr.clone())),
@@ -384,7 +386,7 @@ priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, mut out
             let ok: bool = match r {
                 .Range { min, max } => if f.v is .Int { n } { min <= n && n <= max } else { false },
                 .Between { min, max } => !(min is .Some(x) && above(x, f.v)) && !(max is .Some(y) && above(f.v, y)),
-                .Length { min, max } => if f.v is .Text { s: x } { min <= x.len() && x.len() <= max } else { false },
+                .Length { min, max } => { let n: Option<u64> = match f.v { .Text { s: x } => .Some(x.len()), .Bytes { b } => .Some(b.len()), _ => .None }; if n is .Some(k) { min <= k && k <= max } else { false } },
                 .OneOf { texts } => if f.v is .Text { s: x } { texts.contains(x) } else { false },
                 .Needs { attr: other } => facts.any { g => s.attrs[g.a].name == other },
                 .Target { attr: other } => if f.v is .Ref { e: to } { s.get(to, other)? is .Some(_) } else { false },

@@ -1151,7 +1151,11 @@ priv enum Atom {
 }
 
 /// `o` has one value for each entity, a value of `c` belongs to one entity, and both hold for `d`.
-priv const ATTRS: [str; 7] = ["c", "d", "e", "m", "n", "o", "w"]
+priv const ATTRS: [str; 9] = ["b", "c", "d", "e", "m", "n", "o", "u", "w"]
+
+/// The values of `b` and `u`, in order.
+priv const HEXES: [str; 4] = ["", "00", "00ff", "01"]
+priv const UUIDS: [str; 4] = ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-ffff-ffffffffffff", "00000000-0000-0001-0000-000000000000", "ffffffff-ffff-ffff-0000-000000000000"]
 
 priv struct Mini { e: i64, a: str, v: i64, t: i64 }
 
@@ -1186,6 +1190,8 @@ priv fn vars_of(x: Atom, deep: bool, mut out: Vec<str>) {
 /// The value of a term, or None if it can be anything. A decimal counts its halves, and an instant its milliseconds.
 priv fn known(env: Vec<(str, i64)>, t: str) -> Option<i64> {
     for x in env { if x.0 == t { return .Some(x.1) } }
+    if t.starts_with("#uuid") { return .Some(place_in(UUIDS, t)) }
+    if t.starts_with("#bytes") { return .Some(place_in(HEXES, t)) }
     if t.starts_with("#") { return .Some(std.text.parse_i64(t["#inst \"1970-01-01T00:00:00.00".len()..t.len() - 2]) ?? -99) }
     if t.contains(".") { return .Some(((std.num.parse_f64(t) ?? -99.0) * 2.0).to_i64()) }
     if t == "_" { .None } else { .Some(std.text.parse_i64(t) ?? -99) }
@@ -1220,15 +1226,21 @@ priv fn true_in(x: Atom, env: Vec<(str, i64)>, facts: Vec<Mini>, list: Vec<Vec<i
     }
 }
 
-/// What kind a variable stands for, and an attribute has: an entity, a number, a decimal or an instant.
-priv fn sort_of(v: str) -> str { match v { "?x" | "?y" => "e", "?m" | "?p" => "m", "?w" => "w", _ => "n" } }
-priv fn attr_sort(a: str) -> str { match a { "e" | "m" | "w" => a.clone(), _ => "n" } }
+/// What kind a variable stands for, and an attribute has: an entity, a number, a decimal, an instant, a uuid or bytes.
+priv fn sort_of(v: str) -> str { match v { "?x" | "?y" => "e", "?m" | "?p" => "m", "?w" => "w", "?u" => "u", "?h" => "b", _ => "n" } }
+priv fn attr_sort(a: str) -> str { match a { "e" | "m" | "w" | "u" | "b" => a.clone(), _ => "n" } }
 
 /// `n`, a value of variable `v`, as a cell.
 priv fn cell_of(v: str, n: i64) -> Cell {
     if v == "?q" { return word(ATTRS[n.to_u64()]) }
-    match sort_of(v) { "e" => ent(n.to_u64()), "m" => .Decimal { d: half(n) }, "w" => .Instant { ms: n }, _ => num(n) }
+    match sort_of(v) { "e" => ent(n.to_u64()), "m" => .Decimal { d: half(n) }, "w" => .Instant { ms: n }, "u" => Cell.of(uuid_of(n)), "b" => Cell.of(bytes_of_n(n)), _ => num(n) }
 }
+
+/// Which of `xs` is in `t`, the text of a value.
+priv fn place_in(xs: [str], t: str) -> i64 { for i in 0..xs.len { if t.ends_with(" \"${xs[i]}\"") { return i.to_i64() } }; -99 }
+
+priv fn uuid_of(n: i64) -> Value { .Uuid { u: Uuid.parse(UUIDS[n.to_u64()]) ?? Uuid { id: std.Uuid.nil() } } }
+priv fn bytes_of_n(n: i64) -> Value { .Bytes { b: Bytes.parse(HEXES[n.to_u64()]) ?? Bytes.new([9, 9]) } }
 
 /// What aggregate `f` of variable `v` makes of `ns`, from all of them together.
 priv fn folded(f: str, v: str, all: Vec<i64>) -> Cell {
@@ -1286,7 +1298,7 @@ priv fn halves(env: Vec<(str, i64)>, t: str) -> i64 { (known(env, t) ?? 0) * (if
 
 priv fn half(n: i64) -> Decimal { Decimal.new(n * 5, 1) ?? whole(-1) }
 
-priv fn domain(v: str) -> Vec<i64> { if v == "?q" { return [0, 1, 2, 3, 4, 5, 6] }; if is_decimal(v) || v == "?w" { return [0, 1, 2, 3] }; if v == "?i" || v == "?j" || v == "?k" { [0, 1, 2, 3, 4] } else { [1, 2, 3] } }
+priv fn domain(v: str) -> Vec<i64> { if v == "?q" { return [0, 1, 2, 3, 4, 5, 6, 7, 8] }; if is_decimal(v) || ["?w", "?u", "?h"].any({ x => x == v }) { return [0, 1, 2, 3] }; if v == "?i" || v == "?j" || v == "?k" { [0, 1, 2, 3, 4] } else { [1, 2, 3] } }
 
 /// Whether some values of the variables that `env` lacks make all of `xs` true.
 priv fn some_way(xs: Vec<Atom>, env: Vec<(str, i64)>, facts: Vec<Mini>, list: Vec<Vec<i64>>, rels: Vec<(str, Vec<i64>)>) -> bool {
@@ -1343,7 +1355,9 @@ priv fn pick_of(mut t: std.Tape, xs: Vec<str>) -> str { xs[t.pick(xs.len())].clo
 priv fn random_pat(mut t: std.Tape, es: Vec<str>, is: Vec<str>) -> Atom {
     let e = pick_of(mut t, es)
     let when = if t.pick(4) == 0 { pick_of(mut t, is) } else { "_" }
-    match t.pick(10) {
+    match t.pick(12) {
+        10 => return .Pat { e, a: "u", v: pick_of(mut t, ["?u", "?u", "#uuid \"${UUIDS[1]}\"", "_"]), t: when },
+        11 => return .Pat { e, a: "b", v: pick_of(mut t, ["?h", "?h", "#bytes \"00ff\"", "_"]), t: when },
         8 | 9 => return .Pat { e, a: pick_of(mut t, ["o", "c", "d"]), v: pick_of(mut t, is), t: when },
         0 => return .Pat { e, a: "m", v: pick_of(mut t, ["?m", "?m", "?p", "1", "0.5", "_"]), t: when },
         1 => return .Pat { e, a: "w", v: pick_of(mut t, ["?w", "?w", "#inst \"1970-01-01T00:00:00.002Z\""]), t: when },
@@ -1361,7 +1375,9 @@ priv fn random_row(mut t: std.Tape, es: Vec<str>, is: Vec<str>) -> Atom {
 priv fn random_atom(mut t: std.Tape) -> Atom {
     let es: Vec<str> = ["?x", "?x", "?x", "?y", "?y", "?y", "2", "2", "_"]
     let is: Vec<str> = ["?i", "?i", "?j", "1", "_"]
-    match t.pick(14) {
+    match t.pick(16) {
+        14 => .Or { x: [pat("?x", "u", "?u"), .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?u", y: "#uuid \"${UUIDS[2]}\"" }], y: [pat("?l", "e", "?x"), pat("?l", "u", "?u")], join: "?x ?u" },
+        15 => .Or { x: [pat("?x", "b", "?h"), .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?h", y: "#bytes \"00ff\"" }], y: [pat("?l", "e", "?x"), pat("?l", "b", "?h")], join: "?x ?h" },
         0 | 1 | 2 => random_pat(mut t, es, is),
         3 => .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?i", y: pick_of(mut t, ["?j", "2"]) },
         4 => .Cmp { op: "!=", x: "?x", y: "?y" },
@@ -1399,16 +1415,16 @@ test "random queries agree with brute force, in any order of clauses" {
                 let l = [Limits {}, tiny(), Limits { facts: 12, cache: 3000, block: 100 }][t.pick(3)]
                 let db = start("/q.clot", true, l)?
                 defer Db.close(move db)
-                let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }, Attr { name: "m", kind: .Decimal, many: true }, Attr { name: "w", kind: .Instant, many: true },
+                let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }, Attr { name: "m", kind: .Decimal, many: true }, Attr { name: "w", kind: .Instant, many: true }, Attr { name: "u", kind: .Uuid, many: true }, Attr { name: "b", kind: .Bytes, many: true },
                     Attr { name: "o", kind: .Int }, Attr { name: "c", kind: .Int, many: true, unique: true }, Attr { name: "d", kind: .Int, unique: true }])?
                 let _ = db.transact([add(1, "here", .Bool { b: true }), add(2, "here", .Bool { b: true }), add(3, "here", .Bool { b: true })])?
                 let now: Vec<Mini> = []
                 let log: Vec<Mini> = []
                 for tx in 3..5i64 {
                     let ops: Vec<Op> = []
-                    for e in 1..4i64 { for v in 0..4i64 { for a in ["e", "n", "m", "w"] {
+                    for e in 1..4i64 { for v in 0..4i64 { for a in ["e", "n", "m", "w", "u", "b"] {
                         if (a == "e" && v == 0) || t.pick(3) != 0 { continue }
-                        let val: Value = match a { "e" => .Ref { e: v.to_u64() }, "n" => int(v), "m" => .Decimal { d: half(v) }, _ => at(v) }
+                        let val: Value = match a { "e" => .Ref { e: v.to_u64() }, "n" => int(v), "m" => .Decimal { d: half(v) }, "u" => uuid_of(v), "b" => bytes_of_n(v), _ => at(v) }
                         let had = now.any { f => f.e == e && f.a == a && f.v == v }
                         log.push(Mini { e, a: a.clone(), v, t: tx })
                         if had { now.retain { f => !(f.e == e && f.a == a && f.v == v) }; ops.push(del(e.to_u64(), a, val)) }
@@ -1456,8 +1472,8 @@ test "random queries agree with brute force, in any order of clauses" {
                 }
                 let body: Vec<Atom> = []
                 if t.pick(6) == 0 {
-                    let v = pick_of(mut t, ["?i", "?y", "?m"])
-                    body = [pat("_", match v { "?i" => "n", "?y" => "e", _ => "m" }, v), pat(pick_of(mut t, ["?x", "?x", "_", "2"]), "?q", v)]
+                    let v = pick_of(mut t, ["?i", "?y", "?m", "?u"])
+                    body = [pat("_", match v { "?i" => "n", "?y" => "e", "?u" => "u", _ => "m" }, v), pat(pick_of(mut t, ["?x", "?x", "_", "2"]), "?q", v)]
                 }
                 if t.pick(3) == 0 {
                     body = [call("way", pick_of(mut t, ["1", "2", "3", "?x"]), pick_of(mut t, ["?y", "?y", "?x", "3"]))]
@@ -1498,7 +1514,7 @@ test "random queries agree with brute force, in any order of clauses" {
                     if finds.is_empty() || t.pick(4) != 0 { for _i in 0..1 + t.pick(3) {
                         let v = pick_of(mut t, head)
                         let fs = ["count", "count", "count-distinct", "distinct", "min", "max", "max 2", "sum", "avg", "median"]
-                        finds.push((fs[t.pick(if sort_of(v) == "e" || sort_of(v) == "w" || v == "?q" { 7 } else { 10 })].clone(), v))
+                        finds.push((fs[t.pick(if sort_of(v) != "n" && sort_of(v) != "m" || v == "?q" { 7 } else { 10 })].clone(), v))
                     } }
                 }
                 let query = "[:find ${std.text.join(finds.map({ f => if f.0.is_empty() { f.1.clone() } else if f.0 == "max 2" { "(max 2 ${f.1})" } else { "(${f.0} ${f.1})" } }), " ")}${if with.is_empty() { "" } else { " :with ${std.text.join(with, " ")}" }} :in $$ $$r %${if given is .Some(g) { " ${g.0}" } else { "" }} :where ${write_all(body)}]"
