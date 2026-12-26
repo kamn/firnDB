@@ -1,0 +1,412 @@
+namespace clot
+
+// A small tracker: people, and tasks that belong to them.
+priv fn schema() -> Vec<Attr> {
+    [
+        Attr { name: "user/email", kind: .Text, unique: true, rules: [.Length { min: 3, max: 40 }, .Needs { attr: "user/name" }] },
+        Attr { name: "user/name", kind: .Text, rules: [.Length { min: 1, max: 40 }] },
+        Attr { name: "task/owner", kind: .Ref, rules: [.Target { attr: "user/email" }] },
+        Attr { name: "task/state", kind: .Text, rules: [.OneOf { texts: ["open", "done"] }, .Needs { attr: "task/owner" }] },
+        Attr { name: "task/start", kind: .Int, rules: [.AtMost { attr: "task/end" }] },
+        Attr { name: "task/end", kind: .Int },
+        Attr { name: "task/percent", kind: .Int, rules: [.Range { min: 0, max: 100 }] },
+        Attr { name: "task/tag", kind: .Text, many: true },
+        Attr { name: "flag", kind: .Bool },
+    ]
+}
+
+priv fn text(s: str) -> Value { .Text { s: s.clone() } }
+priv fn int(n: i64) -> Value { .Int { n } }
+priv fn add(e: u64, attr: str, v: Value) -> Op { .Add { e, attr: attr.clone(), v: v.clone() } }
+priv fn del(e: u64, attr: str, v: Value) -> Op { .Del { e, attr: attr.clone(), v: v.clone() } }
+
+priv fn user(e: u64, name: str) -> Vec<Op> { [add(e, "user/email", text("$name@x")), add(e, "user/name", text(name))] }
+
+priv fn dump(s: State) -> str {
+    let out = "${s.attrs}"
+    for e in s.entities() {
+        let lines: Vec<str> = []
+        for f in s.facts(e) { lines.push("$e $f") }
+        lines.sort()
+        for l in lines { out.push("\n"); out.push(l) }
+    }
+    out
+}
+
+/// Empty if the database took `ops`, or else what it said.
+priv fn refusal(mut db: Db, ops: Vec<Op>) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let before = dump(db.now())
+    let t = db.t()
+    let said = try { let _ = db.transact(ops)?; "" } catch { e => "$e" }
+    if !said.is_empty() && (dump(db.now()) != before || db.t() != t) { return "a refused transaction left something behind" }
+    if !db.now().check_all().is_empty() { return "the database holds facts that break its rules" }
+    said
+}
+
+test "each rule refuses what breaks it, whichever side of it changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = Db.create("/a.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(schema())?
+        let ops = user(1, "ana")
+        ops.append_move([add(2, "task/owner", .Ref { e: 1 }), add(2, "task/state", text("open")),
+            add(2, "task/start", int(5)), add(2, "task/end", int(9)), add(2, "task/tag", text("a")), add(2, "task/tag", text("b"))])
+        assert refusal(mut db, ops) == ""
+        assert db.now().all(2, "task/tag").len() == 2
+
+        let cases: Vec<(Vec<Op>, str)> = [
+            ([add(2, "task/percent", int(101))], "breaks Rule.Range"),
+            ([add(2, "task/percent", text("5"))], "is not Kind.Int"),
+            ([add(2, "task/state", text("opne"))], "breaks Rule.OneOf"),
+            ([add(2, "tsak/state", text("open"))], "is not in the schema"),
+            ([add(3, "user/email", text("bo@x"))], "breaks Rule.Needs"),
+            ([add(3, "user/email", text("ana@x")), add(3, "user/name", text("Ana 2"))], "is taken"),
+            ([add(3, "task/owner", .Ref { e: 77 })], "has no facts"),
+            ([add(3, "task/owner", .Ref { e: 2 })], "breaks Rule.Target"),
+            // The entity that breaks is not the one that changes.
+            ([del(1, "user/email", text("ana@x"))], "breaks Rule.Target"),
+            ([del(1, "user/email", text("ana@x")), del(1, "user/name", text("ana"))], "has no facts"),
+            ([del(2, "task/owner", .Ref { e: 1 })], "breaks Rule.Needs"),
+            // The attribute that has the rule is not the one that changes.
+            ([add(2, "task/end", int(4))], "breaks Rule.AtMost"),
+            // Ops that contradict each other.
+            ([add(2, "task/end", int(6)), add(2, "task/end", int(7))], "gets two values"),
+            ([add(2, "task/tag", text("c")), del(2, "task/tag", text("c"))], "both added and removed"),
+            ([del(2, "task/tag", text("zz"))], "is not there to remove"),
+            ([add(0, "flag", .Bool { b: true })], "0 is not an entity"),
+        ]
+        for c in cases {
+            let said = refusal(mut db, c.0)
+            if !said.contains(c.1) { std.test.fail_msg("wanted: ${c.1}, got: $said") }
+        }
+        // Moving both ends at once is fine, in either order.
+        assert refusal(mut db, [add(2, "task/start", int(20)), add(2, "task/end", int(30))]) == ""
+        assert refusal(mut db, [add(2, "task/end", int(3)), add(2, "task/start", int(1))]) == ""
+        // Two people can swap a unique value.
+        assert refusal(mut db, user(4, "bo")) == ""
+        assert refusal(mut db, [add(1, "user/email", text("bo@x")), add(4, "user/email", text("ana@x"))]) == ""
+        assert db.now().find("user/email", text("bo@x")) == [1]
+    }
+}
+
+priv fn percent(max: i64) -> Vec<Attr> { [Attr { name: "p", kind: .Int, rules: [.Range { min: 0, max }] }] }
+
+test "rules can change later, but not against the facts of today" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = Db.create("/a.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(percent(100))?
+        let _ = db.transact([add(1, "p", int(80))])?
+        let said = try { let _ = db.declare(percent(50))?; "" } catch { e => "$e" }
+        assert said.contains("breaks Rule.Range")
+        assert db.now().attrs == percent(100)
+        let _ = db.transact([add(1, "p", int(40))])?
+        let _ = db.declare(percent(50))?
+        assert refusal(mut db, [add(1, "p", int(80))]).contains("breaks Rule.Range")
+        // The past keeps its facts and its rules.
+        let old = db.as_of(2)
+        assert old.get(1, "p") == .Some(int(80))
+        assert old.check_all().is_empty()
+        for bad in [Attr { name: "p", kind: .Text }, Attr { name: "q", kind: .Bool, rules: [.Range { min: 0, max: 1 }] },
+            Attr { name: "q", kind: .Int, rules: [.AtMost { attr: "nope" }] }, Attr { name: "q", kind: .Int, rules: [.Range { min: 2, max: 1 }] }] {
+            assert (try { let _ = db.declare([bad.clone()])?; "" } catch { e => "$e" }).contains("Rejected")
+        }
+    }
+}
+
+test "what was written is read back, and one handle has the file" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let was = ""
+        let root = [0u8; 32]
+        {
+        let db = Db.create("/a.clot")?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "n", kind: .Int, many: true }, Attr { name: "s", kind: .Text, many: true }])?
+        let ops: Vec<Op> = []
+        for n in [std.i64.MIN, -1, 0, 9007199254740993, std.i64.MAX] { ops.push(add(std.u64.MAX, "n", int(n))) }
+        for s in ["", "\"\\\n\t", "\u{0}", "né 日本 🩸"] { ops.push(add(1, "s", text(s))) }
+        let _ = db.transact(ops)?
+        assert (try { let two = Db.open("/a.clot")?; Db.close(move two); "" } catch { e => "$e" }).contains("Locked")
+        assert (try { let two = Db.create("/a.clot")?; Db.close(move two); "" } catch { e => "$e" }).contains("Locked")
+        was = dump(db.now())
+        root = db.root()
+        }
+        assert (try { let two = Db.create("/a.clot")?; Db.close(move two); "" } catch { e => "$e" }).contains("Exists")
+        assert (try { let two = Db.open("/none.clot")?; Db.close(move two); "" } catch { e => "$e" }).contains("Io")
+        assert !std.sys.Fs.exists("/none.clot")?
+        let again = Db.open("/a.clot")?
+        defer Db.close(move again)
+        assert dump(again.now()) == was
+        assert again.root() == root
+        assert again.now().find("n", int(std.i64.MIN)) == [std.u64.MAX]
+    }
+}
+
+// ---- Random transactions ----
+
+priv fn random_op(mut t: std.Tape) -> Op {
+    let e = 1 + t.pick(5)
+    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag"]
+    let i = t.pick(names.len)
+    let v: Value = match i {
+        2 => .Ref { e: 1 + t.pick(6) },
+        3 => text(["open", "done", "lost"][t.pick(3)]),
+        4 | 5 => int(t.pick(4).to_i64()),
+        6 => int(t.pick(4).to_i64() * 50 - 25),
+        8 => .Bool { b: t.bool() },
+        _ => text(["ana@x", "bo@x", ""][t.pick(3)]),
+    }
+    if t.pick(3) == 0 { del(e, names[i], v) } else { add(e, names[i], v) }
+}
+
+test "random transactions: the quick check misses nothing, a refusal changes nothing, history replays" {
+    let proof = verify.check(name: "random", seed: 7, trials: 300) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            try {
+                let db = Db.create("/r.clot")?
+                defer Db.close(move db)
+                let _ = db.declare(schema())?
+                let dumps: Vec<str> = [dump(db.now())]
+                let ok = true
+                for _i in 0..12u64 {
+                    let ops: Vec<Op> = if t.pick(3) == 0 { user(1 + t.pick(5), ["ana", "bo", "cy"][t.pick(3)]) } else { [] }
+                    for _j in 0..1 + t.pick(3) { ops.push(random_op(mut t)) }
+                    let before = db.t()
+                    let said = refusal(mut db, ops)
+                    if !(said.is_empty() || said.contains("Rejected")) { ok = false }
+                    if db.t() > before { dumps.push(dump(db.now())) }
+                }
+                for i in 0..dumps.len() { if dump(db.as_of(i + 1)) != dumps[i] { ok = false } }
+                ok
+            } catch { e => { let _: Error = e; false } }
+        }
+    }
+    proof.assert_ok()
+}
+
+// ---- Power cuts ----
+
+// Not beside the database: to write it flushes its folder.
+const ACK: str = "/ack"
+
+priv fn io(e: Error) -> std.sys.IoError { std.sys.io(.Invalid, "$e") }
+
+/// A file with three transactions, and the number of the last one that `transact` returned.
+priv fn cut_setup() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db")?
+    try {
+        let db = Db.create("/db/c.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(schema())?
+        let _ = db.transact(user(1, "ana"))?
+        let _ = db.transact([add(1, "user/name", text("t3"))])?
+    } catch { e => fail io(e) }
+    std.sys.Fs.write(ACK, [3u8])?
+}
+
+priv fn cut_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let db = try { Db.open("/db/c.clot")? } catch { e => fail io(e) }
+    defer Db.close(move db)
+    // What `open` shows is a promise too.
+    std.sys.Fs.write(ACK, [db.t().to_u8()])?
+    for _i in 0..3u64 {
+        let t = try { let next = db.t() + 1; db.transact([add(1, "user/name", text("t$next"))])? } catch { e => fail io(e) }
+        std.sys.Fs.write(ACK, [t.to_u8()])?
+    }
+}
+
+/// All that was acknowledged is there, at most one more is, and the database still works.
+priv fn cut_verify() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let acked: u64 = if std.sys.Fs.exists(ACK)? { std.sys.Fs.read(ACK)?[0].to_u64() } else { 0 }
+    try {
+        let db = Db.open("/db/c.clot")?
+        defer Db.close(move db)
+        let t = db.t()
+        let right = t >= acked && t <= acked + 1 && db.now().check_all().is_empty()
+        if t >= 3 { right = right && db.now().get(1, "user/name") == .Some(text("t$t")) }
+        let _ = db.declare(schema())?
+        right && db.t() == t + 1
+    } catch { e => { let _: Error = e; false } }
+}
+
+priv layer Commits: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { cut_setup()? }
+    fn run() fails { std.sys.IoError } { cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+}
+
+/// `create` until it has answered once, then two transactions.
+priv fn birth_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db")?
+    let db = try { Db.create("/db/c.clot")? } catch { e => fail io(e) }
+    defer Db.close(move db)
+    std.sys.Fs.write(ACK, [0u8])?
+    let _ = try { db.declare(schema())? } catch { e => fail io(e) }
+    std.sys.Fs.write(ACK, [1u8])?
+    let _ = try { db.transact(user(1, "ana"))? } catch { e => fail io(e) }
+    std.sys.Fs.write(ACK, [2u8])?
+}
+
+priv fn birth_verify() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(ACK)? { return cut_verify()? }
+    std.sys.Fs.make_dir_all("/db")?
+    // `create` did not answer. Either it can be done again, or it was done.
+    try { let db = Db.create("/db/c.clot")?; let new = db.t() == 0; Db.close(move db); new } catch { e => { let _: Error = e; false } }
+}
+
+/// From no file at all.
+priv layer Births: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { }
+    fn run() fails { std.sys.IoError } { birth_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { birth_verify()? }
+}
+
+/// Power fails while it recovers from a power cut that tore a frame.
+priv layer TornFrame: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        cut_setup()?
+        let b = std.sys.Fs.read("/db/c.clot")?
+        for i in 0..100u64 { b.push(b[DATA + i]) }
+        std.sys.Fs.write("/db/c.clot", b)?
+    }
+    fn run() fails { std.sys.IoError } { cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+}
+
+/// The same, for one that tore the mark of transaction 3.
+priv layer TornMark: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        cut_setup()?
+        let b = std.sys.Fs.read("/db/c.clot")?
+        b[SLOT + 60] = b[SLOT + 60] ^ 255
+        std.sys.Fs.write("/db/c.clot", b)?
+    }
+    fn run() fails { std.sys.IoError } { cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+}
+
+/// The process died between the write of frame 4 and its flush: only the system's cache has it. The
+/// next process finds it, and must flush it before it marks it.
+priv layer Unflushed: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        cut_setup()?
+        let b = std.sys.Fs.read("/db/c.clot")?
+        let best = read_mark(b.view_of(), SLOT) ?? genesis()
+        let v: Vec<Datom> = [Datom { e: 1, a: 1, v: text("t3"), add: false }, Datom { e: 1, a: 1, v: text("t4"), add: true }]
+        let f = frame(best.hash, Tx { t: 4, at: 0, attrs: [], datoms: v })
+        let fd = std.sys.Fs.open("/db/c.clot", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, best.end, f.view_of())?
+    }
+    fn run() fails { std.sys.IoError } { cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_verify()? }
+}
+
+priv fn swept(name: str, s: std.sim.CutSweep) needs { std.test.Asserts } {
+    if !s.passed() || s.edges() < 12 { std.test.fail_msg("$name: ${s.edges()} edges, first bad ${s.first_bad()}") }
+}
+
+test "a power cut at any write or flush of a commit loses nothing acknowledged" {
+    swept("commits", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Commits } { std.sim.sim_fs_cut_sweep()? })
+}
+test "a power cut while the file is made" {
+    swept("births", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Births } { std.sim.sim_fs_cut_sweep()? })
+}
+test "a power cut while a torn frame is cut off" {
+    swept("torn frame", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, TornFrame } { std.sim.sim_fs_cut_sweep()? })
+}
+test "a power cut while a torn mark is written again" {
+    swept("torn mark", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, TornMark } { std.sim.sim_fs_cut_sweep()? })
+}
+
+test "a power cut while a commit that was never flushed is taken over" {
+    swept("unflushed", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Unflushed } { std.sim.sim_fs_cut_sweep()? })
+}
+
+test "after a failed write or flush the handle stops, and the file opens with all that was acknowledged" {
+    // The simulated disk counts from its start, so the first of these faults are never met.
+    let met: u64 = 0
+    for at in 1..60u64 {
+        for drop in [false, true] {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+                cut_setup()?
+                let db = Db.open("/db/c.clot")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop })
+                let acked: u64 = 3
+                let failed = false
+                for _i in 0..4u64 {
+                    let next = db.t() + 1
+                    let said = try { acked = db.transact([add(1, "user/name", text("t$next"))])?; "" } catch { e => "$e" }
+                    if failed { assert said.contains("Poisoned") }
+                    if !said.is_empty() { assert failed || said.contains("CommitUnknown"); failed = true }
+                }
+                if failed { met += 1 }
+                assert db.now().get(1, "user/name") == .Some(text("t$acked"))
+                Db.close(move db)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let again = Db.open("/db/c.clot")?
+                assert again.t() == acked || again.t() == acked + 1
+                Db.close(move again)
+            }
+        }
+    }
+    // Four transactions, each two writes and two flushes, with and without the loss of dirty pages.
+    assert met == 32
+}
+
+// ---- Damage ----
+
+/// Opens `bytes`: the content must be `want`, or the damage must be reported and the file left alone.
+/// True if it was reported.
+priv fn damaged(bytes: Vec<u8>, want: str, what: str) -> bool needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    std.sys.Fs.write("/d.clot", bytes)?
+    let got = try {
+        let db = Db.open("/d.clot")?
+        defer Db.close(move db)
+        "${db.t()} ${dump(db.now())}"
+    } catch { Error.Corrupt { .. } => "corrupt", e => "$e" }
+    if got == "corrupt" {
+        if std.sys.Fs.read("/d.clot")? != bytes { std.test.fail_msg("$what: refused, but the file changed") }
+        return true
+    }
+    if got != want { std.test.fail_msg("$what: opened with other content: $got") }
+    false
+}
+
+test "damage to any byte, and any cut, is repaired or reported: never other data" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        cut_setup()?
+        let good = std.sys.Fs.read("/db/c.clot")?
+        let db = Db.open("/db/c.clot")?
+        let want = "${db.t()} ${dump(db.now())}"
+        Db.close(move db)
+        let marks: u64 = 0
+        for i in 0..good.len() {
+            // The empty part of a slot is all alike: the first and last of it will do.
+            let pad = i < DATA && i % SLOT > SLOT_LEN && i % SLOT != SLOT - 1
+            if pad { continue }
+            for x in [1u8, 128u8, 255u8] {
+                let b = good.clone()
+                b[i] = b[i] ^ x
+                let reported = damaged(b, want, "byte $i ^ $x")?
+                if i >= DATA { assert reported } else { assert !reported; marks += 1 }
+            }
+        }
+        assert marks > 500
+        for n in 0..good.len() {
+            if n > SLOT_LEN && n < DATA && n % 512 != 0 { continue }
+            assert damaged(good.slice(0, n), want, "cut to $n")?
+        }
+        let both = good.clone()
+        both[20] = both[20] ^ 1
+        both[SLOT + 20] = both[SLOT + 20] ^ 1
+        assert damaged(both, want, "both marks")?
+        // The mark of transaction 3 and its frame: it looks like a crash during commit 3, but a crash
+        // cannot do both, and 3 was acknowledged.
+        let two = good.clone()
+        two[SLOT + 20] = two[SLOT + 20] ^ 1
+        two[good.len() - 1] = two[good.len() - 1] ^ 1
+        assert damaged(two, want, "a mark and its frame")?
+        assert damaged(std.bytes.of_str("Dear diary"), want, "another file")?
+    }
+}
