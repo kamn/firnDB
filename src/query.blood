@@ -14,10 +14,13 @@ pub enum Cell {
     Nil,
     Bool { b: bool },
     Int { n: i64 },
+    Decimal { d: Decimal },
     Real { x: f64 },
     Text { s: str },
     /// An entity.
     Ref { e: u64 },
+    /// Milliseconds since 1970 in UTC.
+    Instant { ms: i64 },
     List { items: Vec<Cell> },
     Dict { entries: Vec<(str, Cell)> },
 }
@@ -28,6 +31,8 @@ pub fn Cell.of(v: Value) -> Cell {
         .Text { s } => .Text { s: s.clone() },
         .Bool { b } => .Bool { b },
         .Ref { e } => .Ref { e },
+        .Decimal { d } => .Decimal { d },
+        .Instant { ms } => .Instant { ms },
     }
 }
 
@@ -50,6 +55,8 @@ priv fn write_cell(c: Cell, mut out: str) {
         .Real { x } => out.push("$x"),
         .Text { s } => out.push(std.text.fmt_quoted(s)),
         .Ref { e } => out.push("$e"),
+        .Decimal { d } => out.push("$d"),
+        .Instant { ms } => out.push("#inst \"${instant_text(ms)}\""),
         .List { items } => {
             for i in 0..items.len() { out.push(if i == 0 { "[" } else { " " }); write_cell(items[i], mut out) }
             out.push(if items.is_empty() { "[]" } else { "]" })
@@ -84,8 +91,14 @@ priv enum Step {
 priv struct Clause { line: u64, step: Step, never: bool, fails: bool }
 
 /// What is known of the kind of a variable. `Open`: only that a call that isn't understood yet has it.
+/// `Number`: one of `NUMBERS`.
 @derive(Eq, Copy, Hash)
-priv enum Ty { Open, Any, Is { k: Kind } }
+priv enum Ty { Open, Any, Number, Is { k: Kind } }
+
+/// The kinds that `+` and `-` take.
+priv const NUMBERS: [Kind; 3] = [.Int, .Decimal, .Instant]
+
+priv fn is_number(k: Kind) -> bool { NUMBERS.any({ x => x == k }) }
 
 /// `vars` names the slots of a row. A slot that holds nil has no value yet. `tys` is the kind that each
 /// one needs, and `names` the databases where it has to be the name of an attribute.
@@ -218,10 +231,10 @@ priv fn attr_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
     fail bad(line, ":$name is not in the schema")
 }
 
-priv fn kind_word(k: Kind) -> str { match k { .Int => "a number", .Text => "a text", .Bool => "true or false", .Ref => "an entity" } }
+priv fn kind_word(k: Kind) -> str { match k { .Int => "a whole number", .Text => "a text", .Bool => "true or false", .Ref => "an entity", .Decimal => "a decimal", .Instant => "an instant" } }
 
 priv fn Cell.kind(c: Cell) -> Option<Kind> {
-    match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), _ => .None }
+    match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), .Decimal { .. } => .Some(.Decimal), .Instant { .. } => .Some(.Instant), _ => .None }
 }
 
 /// The entity that a number or a lookup ref names. 0 is no entity.
@@ -248,14 +261,23 @@ priv fn Cell.value(c: Cell) -> Option<Value> {
         .Text { s } => .Some(.Text { s: s.clone() }),
         .Bool { b } => .Some(.Bool { b }),
         .Ref { e } => .Some(.Ref { e }),
+        .Decimal { d } => .Some(.Decimal { d }),
+        .Instant { ms } => .Some(.Instant { ms }),
         _ => .None,
     }
 }
+
+/// `c` as a decimal, if it is a whole number.
+priv fn as_decimal(c: Cell) -> Cell { if c is .Int { n } { .Decimal { d: whole(n) } } else { c.clone() } }
+
+/// A constant that meets a value of kind `k`.
+priv fn fitted(c: Cell, k: Kind) -> Cell { if k == .Decimal { as_decimal(c) } else { c.clone() } }
 
 /// A constant, which has to be of kind `want`.
 priv fn constant(s: State, f: Form, want: Ty, line: u64) -> Cell fails { Error } {
     if want == (.Is { k: .Ref }) { return .Ref { e: entity_of(s, f, line)? } }
     let c = plain(f, line)?
+    if want is .Is { k } { c = fitted(c, k) }
     if want is .Is { k } && c.kind() != .Some(k) { fail bad(line, "$c is not ${kind_word(k)}") }
     c
 }
@@ -265,6 +287,8 @@ priv fn plain(f: Form, line: u64) -> Cell fails { Error } {
         .Nil => .Nil,
         .Bool { b } => .Bool { b },
         .Int { n } => .Int { n },
+        .Decimal { d } => .Decimal { d },
+        .Instant { ms } => .Instant { ms },
         .Text { s } => .Text { s: s.clone() },
         .Keyword { s } => .Text { s: s.clone() },
         .Vector { items, .. } => {
@@ -315,18 +339,41 @@ priv fn binding(mut vars: Vec<str>, f: Form, line: u64) -> Out fails { Error } {
 /// The least and most arguments of a function, the kind of them, the kind of its result, and whether it
 /// is a test.
 priv fn signature(name: str) -> Option<(u64, u64, Ty, Ty, bool)> {
-    let (int, text): (Ty, Ty) = (.Is { k: .Int }, .Is { k: .Text })
+    let text: Ty = .Is { k: .Text }
     match name {
         "=" | "!=" | "<" | "<=" | ">" | ">=" => .Some((2, 2, .Any, .Is { k: .Bool }, true)),
         "starts-with?" | "ends-with?" | "includes?" => .Some((2, 2, text, .Is { k: .Bool }, true)),
-        "+" | "-" | "*" | "/" | "quot" | "rem" | "mod" => .Some((2, 2, int, int, false)),
-        "inc" | "dec" => .Some((1, 1, int, int, false)),
+        "+" | "-" | "*" | "/" | "quot" | "rem" | "mod" => .Some((2, 2, .Number, .Number, false)),
+        "inc" | "dec" => .Some((1, 1, .Number, .Number, false)),
         "lower-case" | "upper-case" => .Some((1, 1, text, text, false)),
         "str" => .Some((1, 99, .Any, text, false)),
         "tuple" => .Some((1, 99, .Any, .Any, false)),
         "identity" | "untuple" | "ground" => .Some((1, 1, .Any, .Any, false)),
         _ => .None,
     }
+}
+
+/// The kind of what arithmetic `name` makes of two kinds, or None if it can't take them.
+priv fn makes(name: str, x: Kind, y: Kind) -> Option<Kind> {
+    if !(signature(name) is .Some(s) && s.2 == .Number) { return .None }
+    match (x, y) {
+        (.Int, .Int) => .Some(.Int),
+        (.Int, .Decimal) | (.Decimal, .Int) | (.Decimal, .Decimal) => .Some(.Decimal),
+        (.Instant, .Instant) => if name == "-" { .Some(.Int) } else { .None },
+        (.Instant, .Int) => if name == "+" || name == "-" { .Some(.Instant) } else { .None },
+        (.Int, .Instant) => if name == "+" { .Some(.Instant) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The same for what is known of the kinds. `Open` if no kinds fit.
+priv fn makes_of(name: str, args: Vec<Ty>) -> Ty {
+    let out: Ty = .Open
+    let second: Ty = if args.len() > 1 { args[1] } else { .Is { k: .Int } }
+    for x in NUMBERS { for y in NUMBERS {
+        if !clash(args[0], .Is { k: x }) && !clash(second, .Is { k: y }) && makes(name, x, y) is .Some(k) { out = both(out, .Is { k }) }
+    } }
+    out
 }
 
 /// Compiles the clauses `forms`. `head` is what comes from outside: each clause can use it, and a `not`
@@ -362,7 +409,7 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     if items.len() > 1 && items[1] == (Form.Keyword { s: "db/txInstant" }) {
         if items.len() > 3 { fail bad(line, ":db/txInstant has only a transaction and a time") }
         let t = c.term(s, mut vars, items[0], .Is { k: .Int }, line)?
-        let when: Term = if items.len() == 3 { c.term(s, mut vars, items[2], .Is { k: .Int }, line)? } else { .Any }
+        let when: Term = if items.len() == 3 { c.term(s, mut vars, items[2], .Is { k: .Instant }, line)? } else { .Any }
         return Clause { line, step: .Time { src, t, at: when }, never: false, fails: false }
     }
     let e = c.term(s, mut vars, items[0], .Is { k: .Ref }, line)?
@@ -546,7 +593,10 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
             if s.attrs[a].many && name != "missing?" { fail bad(line, ":${s.attrs[a].name} can have many values: use a pattern") }
             attrs.push(a)
         }
-        if want == 4 { args.push(arg_term(mut vars, rest[3], line)?) }
+        if want == 4 {
+            let or = arg_term(mut vars, rest[3], line)?
+            args.push(if or is .Const { c: x } { .Const { c: fitted(x, s.attrs[attrs[0]].kind) } } else { or })
+        }
         tests = name == "missing?"
         fails = false
     } else {
@@ -574,8 +624,8 @@ priv fn out_vars(out: Out) -> Vec<u64> {
     vs
 }
 
-/// What each place of a clause says about the kind of what stands there.
-priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<(Term, Ty)> {
+/// What each place of a clause says about the kind of what stands there. `ks` is what is known already.
+priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) -> Vec<(Term, Ty)> {
     let out: Vec<(Term, Ty)> = []
     match cl.step {
         .Fact { src, e, attr, a, v, t, op } => {
@@ -585,11 +635,12 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<(Term,
             out.push((t.clone(), .Is { k: .Int }))
             out.push((op.clone(), .Is { k: .Bool }))
         },
-        .Time { t, at, .. } => { out.push((t.clone(), .Is { k: .Int })); out.push((at.clone(), .Is { k: .Int })) },
+        .Time { t, at, .. } => { out.push((t.clone(), .Is { k: .Int })); out.push((at.clone(), .Is { k: .Instant })) },
         .Call { rule, args, .. } => for i in 0..args.len() { out.push((args[i].clone(), rules[rule].tys[i])) },
         .Fn { name, src, attrs, args, out: to, .. } => {
             let (arg, res): (Ty, Ty) = if signature(name) is .Some(s) { (s.2, s.3) } else { (.Any, .Any) }
             for i in 0..args.len() { out.push((args[i].clone(), if !attrs.is_empty() && i == 0 { .Is { k: .Ref } } else { arg })) }
+            if res == .Number { res = makes_of(name, args.map { a => term_ty(ks, a) }) }
             if name == "get-else" {
                 let k = dbs[src].attrs[attrs[0]].kind
                 res = if args[1] is .Const { c } && c.kind() == .Some(k) { .Is { k } } else { .Any }
@@ -608,13 +659,30 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<(Term,
 /// The kind of each variable of a body, from its clauses. A `not` says nothing about what is outside it.
 priv fn kinds(rules: Vec<Pred>, dbs: Vec<view State>, b: Body) -> Vec<Ty> {
     let out: Vec<Ty> = Vec.filled(b.vars.len(), Ty.Any)
-    for cl in b.clauses {
-        if cl.step is .Call { neg: true, .. } { continue }
-        for p in places(rules, dbs, cl) {
-            if p.0 is .Var { i } && (out[i] == .Any || (out[i] == .Open && p.1 != .Any)) { out[i] = p.1 }
+    let news = true
+    while news {
+        news = false
+        for cl in b.clauses {
+            if cl.step is .Call { neg: true, .. } { continue }
+            for p in places(rules, dbs, cl, out) {
+                // Only what a function makes depends on what was known before.
+                if p.0 is .Var { i } && rank(p.1) > rank(out[i]) { out[i] = p.1; if b.clauses.any({ c => c.step is .Fn { .. } }) { news = true } }
+            }
         }
     }
     out
+}
+
+/// How much a `Ty` says.
+priv fn rank(t: Ty) -> u64 { match t { .Any => 0, .Open => 1, .Number => 2, .Is { .. } => 3 } }
+
+/// Whether no value is of both.
+priv fn clash(a: Ty, b: Ty) -> bool {
+    match (a, b) {
+        (.Is { k: x }, .Is { k: y }) => x != y,
+        (.Number, .Is { k }) | (.Is { k }, .Number) => !is_number(k),
+        _ => false,
+    }
 }
 
 /// The kind that variable `v` of a body needs, looking into the rules that it is given to. `Open`: nothing
@@ -622,11 +690,11 @@ priv fn kinds(rules: Vec<Pred>, dbs: Vec<view State>, b: Body) -> Vec<Ty> {
 priv fn demand(rules: Vec<Pred>, dbs: Vec<view State>, b: Body, v: u64, mut seen: Set<(u64, u64)>) -> Ty {
     let ks = kinds(rules, dbs, b)
     if ks[v] is .Is { .. } { return ks[v] }
-    let out: Ty = .Open
+    let out: Ty = if ks[v] == .Number { .Number } else { .Open }
     for cl in b.clauses {
-        if cl.step is .Fact { attr, v: at, .. } && at is .Var { i } && i == v && attr is .None { return .Any }
+        if cl.step is .Fact { attr, v: at, .. } && at is .Var { i } && i == v && attr is .None { return meet(out, .Any) }
         if cl.step is .Call { rule, args, .. } {
-            for j in 0..args.len() { if args[j] is .Var { i } && i == v { out = both(out, demand_of(rules, dbs, rule, j, mut seen)) } }
+            for j in 0..args.len() { if args[j] is .Var { i } && i == v { out = meet(out, demand_of(rules, dbs, rule, j, mut seen)) } }
         }
     }
     out
@@ -639,7 +707,19 @@ priv fn demand_of(rules: Vec<Pred>, dbs: Vec<view State>, rule: u64, j: u64, mut
     out
 }
 
-priv fn both(a: Ty, b: Ty) -> Ty { if a == b || b == .Open { a } else if a == .Open { b } else { .Any } }
+/// What is left of two that each can hold.
+priv fn both(a: Ty, b: Ty) -> Ty {
+    if a == b || b == .Open { return a }
+    if a == .Open { return b }
+    if !clash(a, .Number) && !clash(b, .Number) && a != .Any && b != .Any { .Number } else { .Any }
+}
+
+/// What is left of two that hold together.
+priv fn meet(a: Ty, b: Ty) -> Ty {
+    if a == .Number && !clash(a, b) { return if b == .Any || b == .Open { a } else { b } }
+    if b == .Number && !clash(a, b) { return if a == .Any || a == .Open { b } else { a } }
+    if a == b || b == .Open { a } else if a == .Open { b } else { .Any }
+}
 
 /// Adds to `out` the databases where variable `v` of a body has to be the name of an attribute.
 priv fn names_of(rules: Vec<Pred>, b: Body, v: u64, mut seen: Set<(u64, u64)>, mut out: Vec<u64>) {
@@ -654,9 +734,9 @@ priv fn names_of(rules: Vec<Pred>, b: Body, v: u64, mut seen: Set<(u64, u64)>, m
 }
 
 /// The variables that `cl` gives a value that `admit` has to see.
-priv fn computed_vars(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<u64> {
+priv fn computed_vars(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) -> Vec<u64> {
     let out: Vec<u64> = []
-    if cl.step is .Fn { out: to, .. } { let vs = out_vars(to); for p in places(rules, dbs, cl) { if p.0 is .Var { i } && vs.contains(i) && (p.1 == .Any || p.1 == (.Is { k: .Text })) { out.push(i) } } }
+    if cl.step is .Fn { out: to, .. } { let vs = out_vars(to); for p in places(rules, dbs, cl, ks) { if p.0 is .Var { i } && vs.contains(i) && (p.1 == .Any || p.1 == .Number || p.1 == (.Is { k: .Text })) { out.push(i) } } }
     if cl.step is .Call { rule, args, .. } { for j in 0..args.len() { if args[j] is .Var { i } && rules[rule].computed[j] { out.push(i) } } }
     out
 }
@@ -665,14 +745,14 @@ priv fn computed_vars(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec
 priv fn want_of(b: Body, asked: Vec<Ty>, v: u64) -> Ty {
     if b.tys[v] is .Is { .. } { return b.tys[v] }
     let out = b.tys[v]
-    for j in 0..asked.len() { if b.head[j] == v { out = both(out, asked[j]) } }
+    for j in 0..asked.len() { if b.head[j] == v { out = meet(out, asked[j]) } }
     out
 }
 
 /// Refuses a value that variable `i` can't have. It is for values that don't come from a pattern: those
 /// from patterns can be of another kind and just match nothing.
 priv fn admit(dbs: Vec<view State>, b: Body, i: u64, want: Ty, c: Cell, line: u64) fails { Error } {
-    if want is .Is { k } && c.kind() != .Some(k) { fail bad(line, "${b.vars[i]} must be ${if k == .Int { "a whole number" } else { kind_word(k) }}, and gets $c") }
+    if !takes(want, c) { fail bad(line, "${b.vars[i]} must be ${word_of(want)}, and gets $c${if c is .Real { .. } { ", which is not exact" } else { "" }}") }
     if !b.names[i].is_empty() && c is .Text { s } && !(b.names[i].any { src => dbs[src].attr_id(s) is .Some(_) }) { fail bad(line, ":$s is not in the schema") }
 }
 
@@ -689,7 +769,7 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                 let ks = kinds(rules, dbs, b)
                 for i in 0..tys.len() {
                     let k = ks[b.head[i]]
-                    if k != .Open { tys[i] = if tys[i] == .Open || tys[i] == k { k } else { .Any } }
+                    if k != .Open { tys[i] = both(tys[i], k) }
                 }
             }
             if tys != rules[r].tys { rules[r].tys = tys; steady = false }
@@ -707,15 +787,15 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
             for cl in rules[r].bodies[j].clauses {
                 if cl.step is .Fn { .. } { continue }
                 let gives = clause_vars(cl.step, false)
-                for p in places(rules, dbs, cl) { if p.0 is .Var { i } && !(p.1 is .Is { .. }) && gives.contains(i) { sure[i] = false } }
+                for p in places(rules, dbs, cl, ks) { if p.0 is .Var { i } && !(p.1 is .Is { .. }) && gives.contains(i) { sure[i] = false } }
             }
             for i in 0..rules[r].bodies[j].clauses.len() {
                 let cl = rules[r].bodies[j].clauses[i].clone()
-                let ps = places(rules, dbs, cl)
+                let ps = places(rules, dbs, cl, ks)
                 let typed = true
                 for p in ps {
-                    if p.0 is .Var { i: v } && p.1 is .Is { k } && ks[v] is .Is { k: other } && k != other {
-                        fail bad(cl.line, "${rules[r].bodies[j].vars[v]} is ${kind_word(k)} here and ${kind_word(other)} in another place, so they are never equal")
+                    if p.0 is .Var { i: v } && clash(p.1, ks[v]) {
+                        fail bad(cl.line, "${rules[r].bodies[j].vars[v]} is ${word_of(p.1)} here and ${word_of(ks[v])} in another place, so they are never equal")
                     }
                 }
                 if cl.step is .Call { rule, args, neg } {
@@ -740,11 +820,16 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                     if compares && args[0] is .Const { .. } { first = term_ty(ks, args[1]) }
                     for a in args {
                         let want: Ty = if compares { first } else { sig.2 }
-                        fixed.push(settled(a, want, cl.line)?)
+                        // A whole number and a decimal can be compared, and a decimal stays what it is.
+                        let mixed = compares && plain_number(want) && plain_number(term_ty(ks, a))
+                        fixed.push(if mixed { a.clone() } else { settled(a, want, cl.line)? })
                         let have = term_ty(ks, fixed[fixed.len() - 1])
                         if a is .Var { i: v } && !sure[v] { typed = false }
                         if !(want is .Is { .. }) || !(have is .Is { .. }) { typed = false }
-                        else if have != want { fail bad(cl.line, "($name) compares ${word_of(want)} with ${word_of(have)}, which are never equal") }
+                        if !mixed && clash(have, want) { fail bad(cl.line, "($name) compares ${word_of(want)} with ${word_of(have)}, which are never equal") }
+                    }
+                    if sig.3 == .Number && makes_of(name, fixed.map { a => term_ty(ks, a) }) == .Open {
+                        fail bad(cl.line, "($name) can't take ${std.text.join(fixed.map({ a => word_of(term_ty(ks, a)) }), " and ")}")
                     }
                     let safe = compares || sig.2 == (.Is { k: .Text })
                     if typed && safe && (out is .Test || out is .One { .. }) { cl.fails = false }
@@ -777,8 +862,8 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
         for r in 0..rules.len() { for j in 0..rules[r].bodies.len() { for i in 0..rules[r].bodies[j].clauses.len() {
             let cl = rules[r].bodies[j].clauses[i].clone()
             let b = rules[r].bodies[j].clone()
-            for v in computed_vars(rules, dbs, cl) {
-                if (b.tys[v] is .Is { .. }) || !b.names[v].is_empty() { rules[r].bodies[j].clauses[i].fails = true }
+            for v in computed_vars(rules, dbs, cl, kinds(rules, dbs, b)) {
+                if rank(b.tys[v]) >= 2 || !b.names[v].is_empty() { rules[r].bodies[j].clauses[i].fails = true }
                 for h in 0..b.head.len() { if b.head[h] == v && !rules[r].computed[h] { rules[r].computed[h] = true; news = true } }
             }
         } } }
@@ -796,18 +881,25 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
     }
 }
 
-priv fn word_of(t: Ty) -> str { if t is .Is { k } { kind_word(k) } else { "something" } }
+priv fn word_of(t: Ty) -> str { match t { .Is { k } => kind_word(k), .Number => "a number", _ => "something" } }
+
+priv fn plain_number(t: Ty) -> bool { t == (.Is { k: .Int }) || t == (.Is { k: .Decimal }) }
+
+/// Whether `c` is of a kind that `want` allows.
+priv fn takes(want: Ty, c: Cell) -> bool {
+    match want { .Is { k } => c.kind() == .Some(k), .Number => c.kind() is .Some(k) && is_number(k), _ => true }
+}
 
 priv fn term_ty(ks: Vec<Ty>, t: Term) -> Ty {
     match t { .Var { i } => ks[i], .Const { c } => if c.kind() is .Some(k) { .Is { k } } else { .Any }, .Any => .Any }
 }
 
 priv fn settled(t: Term, want: Ty, line: u64) -> Term fails { Error } {
-    if t is .Const { c } && want is .Is { k } {
-        if k == .Ref && c is .Int { n } && n >= 0 { return .Const { c: .Ref { e: n.to_u64() } } }
-        if c.kind() != .Some(k) { fail bad(line, "$c is not ${kind_word(k)}") }
-    }
-    t.clone()
+    let .Const { c } = t else { return t.clone() }
+    if want == (.Is { k: .Ref }) && c is .Int { n } && n >= 0 { return .Const { c: .Ref { e: n.to_u64() } } }
+    let x = if want is .Is { k } { fitted(c, k) } else { c.clone() }
+    if !takes(want, x) { fail bad(line, "$c is not ${word_of(want)}") }
+    .Const { c: x }
 }
 
 priv fn can_fail(rules: Vec<Pred>, cl: Clause) -> bool { cl.fails || if cl.step is .Call { rule, .. } { rules[rule].fails } else { false } }
@@ -1249,7 +1341,7 @@ priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Ve
     } else { (std.num.min(s.after, s.times.len()), s.times.len()) }
     for i in from..to {
         let r = row.clone()
-        if unify(mut r, t, .Int { n: (i + 1).to_i64() }) && unify(mut r, at, .Int { n: s.times[i] }) { out.push(r) }
+        if unify(mut r, t, .Int { n: (i + 1).to_i64() }) && unify(mut r, at, .Instant { ms: s.times[i] }) { out.push(r) }
     }
 }
 
@@ -1404,11 +1496,16 @@ priv fn weigh(c: Cell, depth: u64) -> u64 {
 
 priv fn has_nil(c: Cell) -> bool { if c is .List { items } { items.any { x => has_nil(x) } } else { c == .Nil } }
 
+/// A number as a real one, for a mean.
+priv fn real(c: Cell) -> f64 { match c { .Int { n } => n.to_f64(), .Decimal { d } => real_of(d), .Real { x } => x, _ => 0.0 } }
+
+priv fn as_real(c: Cell) -> Cell { if (c is .Int { .. }) || (c is .Decimal { .. }) { .Real { x: real(c) } } else { c.clone() } }
+
 priv fn compare(name: str, a: Cell, b: Cell, line: u64) -> bool fails { Error } {
     let (x, y) = (a.clone(), b.clone())
+    if a is .Decimal { .. } || b is .Decimal { .. } { x = as_decimal(a); y = as_decimal(b) }
     // A mean from an inner query can be compared with a number.
-    if a is .Real { .. } && b is .Int { n } { y = .Real { x: n.to_f64() } }
-    if b is .Real { .. } && a is .Int { n } { x = .Real { x: n.to_f64() } }
+    if a is .Real { .. } || b is .Real { .. } { x = as_real(a); y = as_real(b) }
     if name == "=" { return x == y }
     if name == "!=" { return x != y }
     let same = x.kind() == y.kind() && (x.kind() is .Some(_) || (x is .Real { .. } && y is .Real { .. }))
@@ -1417,13 +1514,16 @@ priv fn compare(name: str, a: Cell, b: Cell, line: u64) -> bool fails { Error } 
     match name { "<" => o == .Less, "<=" => o != .Greater, ">" => o == .Greater, _ => o != .Less }
 }
 
+/// A whole number, or the milliseconds of an instant.
+priv fn count_of(c: Cell) -> Option<i64> { match c { .Int { n } => .Some(n), .Instant { ms } => .Some(ms), _ => .None } }
+
 priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs: Vec<Cell>, line: u64) -> Cell fails { Error } {
     match name {
         "=" | "!=" | "<" | "<=" | ">" | ">=" => return .Bool { b: compare(name, xs[0], xs[1], line)? },
         "ground" | "identity" => return xs[0].clone(),
         "tuple" => return .List { items: xs.clone() },
         "untuple" => { if xs[0] is .List { .. } { return xs[0].clone() }; fail bad(line, "(untuple) takes a tuple, and got ${xs[0]}") },
-        "str" => { let s = ""; for x in xs { if x is .Text { s: y } { s.push(y) } else { s.push("$x") } }; return .Text { s } },
+        "str" => { let s = ""; for x in xs { match x { .Text { s: y } => s.push(y), .Decimal { d } => s.push(d.text()), .Instant { ms } => s.push(instant_text(ms)), _ => s.push("$x") } }; return .Text { s } },
         "get-else" | "get-some" | "missing?" => {
             let .Ref { e } = xs[0] else { fail bad(line, "($name) takes an entity, and got ${xs[0]}") }
             let facts = dbs[src].facts(e)
@@ -1446,42 +1546,55 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
             if name == "includes?" { return .Bool { b: a.contains(b) } }
         }
     }
-    if xs[0] is .Int { n: a } {
-        let y: Cell = if xs.len() == 2 { xs[1].clone() } else { .Int { n: 1 } }
-        if y is .Int { n: b } {
-            return .Int { n: try { match name {
-                "+" | "inc" => a.checked_add(b)?,
-                "-" | "dec" => a.checked_sub(b)?,
-                "*" => a.checked_mul(b)?,
-                "/" | "quot" => a.checked_div(b)?,
-                "rem" => a.checked_rem(b)?,
-                "mod" => { let _ = a.checked_rem(b)?; std.i64.rem_floor(a, b) },
-                _ => fail bad(line, "($name) can't take ${xs[0]}"),
-            } } catch {
-                std.Overflow { .. } => fail bad(line, "($name $a $b) does not fit in 64 bits"),
-                std.DivByZero { .. } => fail bad(line, "($name $a $b) divides by zero"),
-                _ => ?,
-            } }
+    let y: Cell = if xs.len() == 2 { xs[1].clone() } else { .Int { n: 1 } }
+    let made: Option<Kind> = if xs[0].kind() is .Some(k) && y.kind() is .Some(l) { makes(name, k, l) } else { .None }
+    if as_decimal(xs[0]) is .Decimal { d: a } && as_decimal(y) is .Decimal { d: b } && made == .Some(.Decimal) {
+        let d = try { decimal_fn(name, a, b)? } catch {
+            std.Overflow { .. } => fail bad(line, "($name ${xs[0]} $y) does not fit in a decimal, which has 64 bits and at most $MAX_SCALE places"),
+            std.DivByZero { .. } => fail bad(line, "($name ${xs[0]} $y) divides by zero"),
         }
+        if d is .Some(x) { return .Decimal { d: x } }
+        fail bad(line, "($name ${xs[0]} $y) isn't exact with $MAX_SCALE places: use quot for the whole part")
+    }
+    if made is .Some(k) && count_of(xs[0]) is .Some(a) && count_of(y) is .Some(b) {
+        let n = try { match name {
+            "+" | "inc" => a.checked_add(b)?,
+            "-" | "dec" => a.checked_sub(b)?,
+            "*" => a.checked_mul(b)?,
+            "/" | "quot" => a.checked_div(b)?,
+            "rem" => a.checked_rem(b)?,
+            "mod" => { let _ = a.checked_rem(b)?; std.i64.rem_floor(a, b) },
+            _ => fail bad(line, "($name) can't take ${xs[0]}"),
+        } } catch {
+            std.Overflow { .. } => fail bad(line, "($name ${xs[0]} $y) does not fit in 64 bits"),
+            std.DivByZero { .. } => fail bad(line, "($name $a $b) divides by zero"),
+            _ => ?,
+        }
+        return if k == .Instant { .Instant { ms: n } } else { .Int { n } }
     }
     fail bad(line, "($name) can't take $xs")
 }
 
 // ---- From rows to a result ----
 
-priv fn total(name: str, xs: Vec<Cell>) -> i64 fails { Error } {
-    let sum: i64 = 0
-    for x in xs {
-        let .Int { n } = x else { fail bad(0, "($name) takes numbers, and got $x") }
-        sum = try { sum.checked_add(n)? } catch { _ => fail bad(0, "($name) does not fit in 64 bits") }
-    }
-    sum
+/// The exact sum. A decimal if one of `xs` is.
+priv fn total(name: str, xs: Vec<Cell>) -> Cell fails { Error } {
+    let places: u64 = 0
+    for x in xs { if as_decimal(x) is .Decimal { d } { places = std.num.max(places, d.scale()) } else { fail bad(0, "($name) takes numbers, and got $x") } }
+    // It may leave 64 bits on the way and come back, so it can't depend on the order.
+    let sum = big(0)
+    for x in xs { if as_decimal(x) is .Decimal { d } { sum = sum.add(scaled(d, places)) } }
+    try {
+        if xs.any({ x => x is .Decimal { .. } }) { .Decimal { d: narrow(sum, places)? } } else { .Int { n: sum.to_i64_checked()? } }
+    } catch { _ => fail bad(0, "($name) does not fit in 64 bits") }
 }
 
 /// `xs` has at least one value.
 priv fn aggregate(name: str, n: Option<u64>, move xs: Vec<Cell>) -> Cell fails { Error } {
     if name == "count" { return .Int { n: xs.len().to_i64() } }
-    if name == "sum" { return .Int { n: total(name, xs)? } }
+    if name == "sum" { return total(name, xs)? }
+    // Whole numbers and decimals are put in order as one kind. They stay different values for the others.
+    if !name.contains("distinct") && xs.any({ x => x is .Decimal { .. } }) { xs = xs.map { x => as_decimal(x) } }
     xs.sort()
     match name {
         "count-distinct" => { xs.dedup(); return .Int { n: xs.len().to_i64() } },
@@ -1495,14 +1608,19 @@ priv fn aggregate(name: str, n: Option<u64>, move xs: Vec<Cell>) -> Cell fails {
         _ => (),
     }
     let count = xs.len()
-    let mean = total(name, xs)?.to_f64() / count.to_f64()
+    let mean = real(total(name, xs)?) / count.to_f64()
     if name == "avg" { return .Real { x: mean } }
-    let num: Vec<f64> = xs.map { x => if x is .Int { n: k } { k.to_f64() } else { 0.0 } }
+    let num: Vec<f64> = xs.map { x => real(x) }
     if name == "median" { return .Real { x: (num[(count - 1) / 2] + num[count / 2]) / 2.0 } }
     let square = 0.0
     for x in num { square += (x - mean) * (x - mean) }
     let v: f64 = square / count.to_f64()
     .Real { x: if name == "stddev" { v.sqrt() } else { v } }
+}
+
+/// For `:order-by`: whole numbers and decimals are in one order.
+priv fn in_order(a: Cell, b: Cell) -> std.Ordering {
+    if a is .Decimal { .. } || b is .Decimal { .. } { std.Ord.cmp(as_decimal(a), as_decimal(b)) } else { std.Ord.cmp(a, b) }
 }
 
 priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell fails { Error } {
@@ -1548,7 +1666,7 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     if !by.is_empty() {
         out.sort_by { x, y =>
             let o: std.Ordering = .Equal
-            for k in by.view_of() { if o == .Equal { o = if k.1 { std.Ord.cmp(y[k.0], x[k.0]) } else { std.Ord.cmp(x[k.0], y[k.0]) } } }
+            for k in by.view_of() { if o == .Equal { o = if k.1 { in_order(y[k.0], x[k.0]) } else { in_order(x[k.0], y[k.0]) } } }
             o
         }
     }

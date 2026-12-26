@@ -1,5 +1,5 @@
 /// An immutable fact database in one file. README.md says why it is built this way.
-/// Queries are in query.blood and pull.blood.
+/// Queries are in query.blood and pull.blood, decimals and instants in number.blood.
 ///
 /// File: two 4 KiB slots, then frames. A frame is `len:u64 | hash of the frame before | JSON of a Tx |
 /// BLAKE3 of all that`. A slot says "every frame up to here was acknowledged". A commit writes the
@@ -16,7 +16,7 @@ const MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", format 1
 // ---- Data and its rules ----
 
 @derive(std.Json, Eq, Show, Copy, Hash)
-pub enum Kind { Int, Text, Bool, Ref }
+pub enum Kind { Int, Text, Bool, Ref, Decimal, Instant }
 
 @derive(std.Json, Eq, Show)
 pub enum Value {
@@ -25,6 +25,9 @@ pub enum Value {
     Bool { b: bool },
     /// Another entity. It must have at least one fact: a dangling reference is refused.
     Ref { e: u64 },
+    Decimal { d: Decimal },
+    /// Milliseconds since 1970 in UTC.
+    Instant { ms: i64 },
 }
 
 /// A refinement. It is data in the file, so it holds for every program that writes there.
@@ -32,13 +35,15 @@ pub enum Value {
 pub enum Rule {
     /// Int: `min <= value <= max`.
     Range { min: i64, max: i64 },
+    /// Decimal or Instant: the same, and each end can be open.
+    Between { min: Option<Value>, max: Option<Value> },
     /// Text: its length in bytes.
     Length { min: u64, max: u64 },
     /// Text: one of these.
     OneOf { texts: Vec<str> },
     /// An entity with this attribute must also have `attr`.
     Needs { attr: str },
-    /// Int: no more than the entity's `attr`, where it has one.
+    /// Int, Decimal or Instant: no more than the entity's `attr`, where it has one.
     AtMost { attr: str },
     /// Ref: the entity it points to must have `attr`.
     Target { attr: str },
@@ -121,11 +126,23 @@ priv fn key(a: u64, v: Value) -> str {
         .Text { s } => "$a t$s",
         .Bool { b } => "$a b$b",
         .Ref { e } => "$a r$e",
+        .Decimal { d } => "$a d$d",
+        .Instant { ms } => "$a m$ms",
     }
 }
 
 priv fn kind_of(v: Value) -> Kind {
-    match v { .Int { .. } => .Int, .Text { .. } => .Text, .Bool { .. } => .Bool, .Ref { .. } => .Ref }
+    match v { .Int { .. } => .Int, .Text { .. } => .Text, .Bool { .. } => .Bool, .Ref { .. } => .Ref, .Decimal { .. } => .Decimal, .Instant { .. } => .Instant }
+}
+
+/// Whether `a` is more than `b`. No for values without an order, or of different kinds.
+priv fn above(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Int { n: x }, .Int { n: y }) => x > y,
+        (.Decimal { d: x }, .Decimal { d: y }) => x > y,
+        (.Instant { ms: x }, .Instant { ms: y }) => x > y,
+        _ => false,
+    }
 }
 
 pub fn State.attr_id(s: State, name: str) -> Option<u64> {
@@ -206,13 +223,20 @@ priv fn check_schema(attrs: Vec<Attr>) -> Vec<Broken> {
         let a = attrs[i].clone()
         let say: Vec<str> = []
         if a.name.is_empty() { say.push("an attribute needs a name") }
+        let ordered: Kind = if a.kind == .Decimal || a.kind == .Instant { a.kind } else { .Int }
         for r in a.rules {
             let (want, other): (Kind, Option<str>) = match r {
                 .Range { min, max } => { if min > max { say.push("no number fits the range") }; (.Int, .None) },
+                .Between { min, max } => {
+                    if min is .Some(v) && kind_of(v) != a.kind { say.push("$v is not ${a.kind}") }
+                    if max is .Some(v) && kind_of(v) != a.kind { say.push("$v is not ${a.kind}") }
+                    if min is .Some(x) && max is .Some(y) && above(x, y) { say.push("no value fits the range") }
+                    (if ordered == .Int { .Decimal } else { ordered }, .None)
+                },
                 .Length { min, max } => { if min > max { say.push("no text fits the length") }; (.Text, .None) },
                 .OneOf { texts } => { if texts.is_empty() { say.push("no text is allowed") }; (.Text, .None) },
                 .Needs { attr } => (a.kind, .Some(attr.clone())),
-                .AtMost { attr } => (.Int, .Some(attr.clone())),
+                .AtMost { attr } => (ordered, .Some(attr.clone())),
                 .Target { attr } => (.Ref, .Some(attr.clone())),
             }
             if want != a.kind { say.push("$r is not a rule for ${a.kind}") }
@@ -220,7 +244,7 @@ priv fn check_schema(attrs: Vec<Attr>) -> Vec<Broken> {
                 let found: Option<Kind> = .None
                 for b in attrs { if b.name == name { found = .Some(b.kind) } }
                 if found is .None { say.push("$r names an unknown attribute") }
-                if r is .AtMost { .. } && found is .Some(k) && k != .Int { say.push("$r compares with ${k}") }
+                if r is .AtMost { .. } && found is .Some(k) && k != a.kind { say.push("$r compares with ${k}") }
             }
         }
         for why in say { out.push(Broken { e: 0, attr: a.name.clone(), why: why.clone() }) }
@@ -247,15 +271,14 @@ priv fn State.check(s: State, e: u64, mut out: Vec<Broken>) {
         for r in attr.rules {
             let ok: bool = match r {
                 .Range { min, max } => if f.v is .Int { n } { min <= n && n <= max } else { false },
+                .Between { min, max } => !(min is .Some(x) && above(x, f.v)) && !(max is .Some(y) && above(f.v, y)),
                 .Length { min, max } => if f.v is .Text { s: x } { min <= x.len() && x.len() <= max } else { false },
                 .OneOf { texts } => if f.v is .Text { s: x } { texts.contains(x) } else { false },
                 .Needs { attr: other } => s.get(e, other) is .Some(_),
                 .Target { attr: other } => if f.v is .Ref { e: to } { s.get(to, other) is .Some(_) } else { false },
                 .AtMost { attr: other } => {
                     let fits = true
-                    for w in s.all(e, other) {
-                        if f.v is .Int { n } && w is .Int { n: m } && n > m { fits = false }
-                    }
+                    for w in s.all(e, other) { if above(f.v, w) { fits = false } }
                     fits
                 },
             }

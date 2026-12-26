@@ -1,0 +1,142 @@
+/// Exact decimals and instants: their arithmetic and their text.
+namespace clot
+
+priv const MAX_SCALE: u64 = 18
+
+/// `digits / 10^scale`, exactly. The scale is as small as it can be, so equal numbers are equal values:
+/// 1.50 is 1.5. The fields are private to keep it so.
+@derive(Eq, Hash, Copy)
+pub struct Decimal { priv digits: i64, priv scale: u8 }
+
+/// `Decimal.new(1250, 2)` is 12.5. Fails if more than 18 places are left without the zeros at the end.
+pub fn Decimal.new(digits: i64, scale: u64) -> Decimal fails { std.Overflow } {
+    let (n, left) = (digits, scale)
+    if n == 0 { left = 0 }
+    while left > 0 && n % 10 == 0 { n = n / 10; left -= 1 }
+    if left > MAX_SCALE { fail std.Overflow {} }
+    Decimal { digits: n, scale: left.to_u8() }
+}
+
+/// Reads "12.50", "-3" or "+0.1": digits, and more digits after a point if there is one.
+pub fn Decimal.parse(s: str) -> Decimal fails { std.Malformed, std.Overflow } {
+    let start: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let point = s.len()
+    for i in start..s.len() {
+        if s.byte(i) == '.' && point == s.len() { point = i }
+        else if !std.text.is_ascii_digit(s.byte(i)) { fail std.Malformed { at: i } }
+    }
+    if point == start || point + 1 == s.len() { fail std.Malformed { at: point } }
+    let end = s.len()
+    if point < end { while s.byte(end - 1) == '0' { end -= 1 } }
+    let places: u64 = if end > point + 1 { end - point - 1 } else { 0 }
+    let digits = if places == 0 { s[0..point].clone() } else { "${s[0..point]}${s[point + 1..end]}" }
+    Decimal.new(std.text.parse_i64(digits)?, places)?
+}
+
+pub fn Decimal.digits(d: Decimal) -> i64 { d.digits }
+pub fn Decimal.scale(d: Decimal) -> u64 { d.scale.to_u64() }
+
+/// Without the M that marks a decimal in EDN.
+pub fn Decimal.text(d: Decimal) -> str {
+    let s = "${std.i64.unsigned_abs(d.digits)}"
+    let places = d.scale()
+    while s.len() <= places { s = "0$s" }
+    let sign = if d.digits < 0 { "-" } else { "" }
+    if places == 0 { "$sign$s" } else { "$sign${s[0..s.len() - places]}.${s[s.len() - places..s.len()]}" }
+}
+
+impl std.Show for Decimal { fn show(d: Self, mut out: str) { out.push(d.text()); out.push("M") } }
+
+impl std.Ord for Decimal {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        let (x, y) = (a.digits, b.digits)
+        // One that leaves 64 bits when it gets the places of the other is the larger one, whatever its sign.
+        for _i in a.scale..b.scale { x = try { x.checked_mul(10)? } catch { std.Overflow { .. } => return if x < 0 { .Less } else { .Greater } } }
+        for _i in b.scale..a.scale { y = try { y.checked_mul(10)? } catch { std.Overflow { .. } => return if y < 0 { .Greater } else { .Less } } }
+        std.Ord.cmp(x, y)
+    }
+    fn unordered(_d: Self) -> bool { false }
+}
+
+/// As text in the file, so that no reader of JSON takes it for a float.
+impl std.Json for Decimal {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) { std.Json.to_json(d.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Decimal fails { std.json.Bad } { std.Json.from_json_at<Decimal>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Decimal fails { std.json.Bad } {
+        let start = at
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try { Decimal.parse(s)? } catch { _ => fail std.json.Bad { at: start, expected: "a decimal", found: .Str } }
+    }
+    fn absent() -> Decimal fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a decimal", found: .Missing } }
+}
+
+priv fn whole(n: i64) -> Decimal { Decimal { digits: n, scale: 0 } }
+
+priv fn real_of(d: Decimal) -> f64 {
+    let ten: f64 = 1.0
+    for _i in 0..d.scale { ten *= 10.0 }
+    d.digits.to_f64() / ten
+}
+
+priv fn big(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(n) }
+
+/// `d` times `10^places`. `d` has no more places than that.
+priv fn scaled(d: Decimal, places: u64) -> std.bigint.BigInt {
+    let n = big(d.digits)
+    for _i in d.scale()..places { n = n.mul(big(10)) }
+    n
+}
+
+/// `n / 10^places`.
+priv fn narrow(move n: std.bigint.BigInt, places: u64) -> Decimal fails { std.Overflow, std.DivByZero } {
+    let left = places
+    while left > 0 {
+        let (q, r) = n.div_rem(big(10))?
+        if !r.is_zero() { break }
+        n = move q
+        left -= 1
+    }
+    Decimal.new(n.to_i64_checked()?, left)?
+}
+
+/// None if `/` has no exact result.
+priv fn decimal_fn(name: str, a: Decimal, b: Decimal) -> Option<Decimal> fails { std.Overflow, std.DivByZero } {
+    let places = std.num.max(a.scale(), b.scale())
+    let (x, y) = (scaled(a, places), scaled(b, places))
+    .Some(match name {
+        "+" | "inc" => narrow(x.add(y), places)?,
+        "-" | "dec" => narrow(x.sub(y), places)?,
+        "*" => narrow(big(a.digits).mul(big(b.digits)), a.scale() + b.scale())?,
+        "quot" => narrow(x.div(y)?, 0)?,
+        "rem" => narrow(x.rem(y)?, places)?,
+        "mod" => narrow(x.rem(y)?.add(y).rem(y)?, places)?,
+        _ => {
+            for _i in 0..MAX_SCALE { x = x.mul(big(10)) }
+            let (q, r) = x.div_rem(y)?
+            if !r.is_zero() { return .None }
+            narrow(move q, MAX_SCALE)?
+        },
+    })
+}
+
+// ---- Instants ----
+
+priv const DAY: i64 = 86_400_000
+
+/// `2026-12-25T10:00:00.000Z`
+priv fn instant_text(ms: i64) -> str {
+    let date = std.time.civil_from_days(std.i64.div_floor(ms, DAY))
+    let rest = std.i64.rem_floor(ms, DAY)
+    let clock = std.time.format_rfc3339(std.time.Timestamp { ns: rest * 1_000_000 })
+    "${std.time.format_date(date)}${clock[10..19]}.${"${1000 + rest % 1000}"[1..4]}Z"
+}
+
+/// A date, or a date and a time with its offset from UTC. Finer than a millisecond is an error.
+priv fn parse_instant(s: str) -> i64 fails { std.Malformed } {
+    if s.len() <= 10 { return std.time.days_from_civil(std.time.parse_date(s)?) * DAY }
+    if !s.is_char_boundary(10) { fail std.Malformed { at: 10 } }
+    // The clock alone goes through `parse_rfc3339`, which knows only the years 1677 to 2262.
+    let clock = std.time.parse_rfc3339("1970-01-01${s[10..s.len()]}")?.ns
+    if clock % 1_000_000 != 0 { fail std.Malformed { at: 19 } }
+    std.time.days_from_civil(std.time.parse_date(s[0..10])?) * DAY + clock / 1_000_000
+}

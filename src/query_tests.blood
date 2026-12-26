@@ -12,7 +12,8 @@ test "EDN is read, or refused with its line" {
     assert read_edn("9223372036854775807")? == Form.Int { n: std.i64.MAX }
     assert read_edn("-9223372036854775808")? == Form.Int { n: std.i64.MIN }
     assert read_edn("[- -a +]")? == Form.Vector { line: 1, items: [.Symbol { s: "-" }, .Symbol { s: "-a" }, .Symbol { s: "+" }] }
-    let cases = [("9223372036854775808", "1: 9223372036854775808 is not"), ("1.5", "1: 1.5 is not"), ("1/2", "1: 1/2 is not"),
+    assert "${plain(read_edn("[1.5M 1.50 10M -0.5 #inst \"2026-12-25\" #inst\"2026-12-25T10:00:00+01:00\"]")?, 1)?}" == "[1.5M 1.5M 10M -0.5M #inst \"2026-12-25T00:00:00.000Z\" #inst \"2026-12-25T09:00:00.000Z\"]"
+    let cases = [("9223372036854775808", "1: 9223372036854775808 is not"), ("1.5.0", "1: 1.5.0 is not"), ("1.5e3", "1: 1.5e3 is not"), ("1.M", "1: 1.M is not"), ("0.0000000000000000001", "1: 0.0000000000000000001 is not"), ("9223372036854775808M", "1: 9223372036854775808M is not"), ("#inst \"2026-02-30\"", "1: #inst \"2026-02-30\" is not"), ("\n#inst 5", "2: #inst needs"), ("#inst", "1: #inst needs"), ("#instant \"2026-02-03\"", "1: can't read"), ("1/2", "1: 1/2 is not"),
         ("\n[1 2", "2: a bracket"), ("[1\n)", "2: there is a closing"), ("[\n\"ab\n", "2: a text"), ("[1]\n\n2", "3: there is more"),
         ("", "1: the text ends"), ("#{1}", "1: can't read"), ("{:a}", "1: a map"), (":", "1: a keyword"), ("\"\\q\"", "1: a text has")]
     for c in cases { if !read_error(c.0).starts_with(c.1) { std.test.fail_msg("${c.0} gave ${read_error(c.0)}") } }
@@ -109,7 +110,7 @@ test "patterns, constants and what is refused" {
             ("[:find ?t :where [?t :db/txInstant ?m] [_ :p/ok true ?t]]", "[[2]]"),
             // Mistakes.
             ("[:find ?e\n :where\n [?e :p/nmae \"Ana\"]]", "error 3: :p/nmae is not in the schema"),
-            ("[:find ?e :where [?e :p/age \"5\"]]", "error \"5\" is not a number"),
+            ("[:find ?e :where [?e :p/age \"5\"]]", "error \"5\" is not a whole number"),
             ("[:find ?e :where [?e :p/name 5]]", "error 5 is not a text"),
             ("[:find ?e :where [?e :p/age nil]]", "error nil is never stored"),
             ("[:find ?e :where [?e :p/boss :p/name]]", "error must be a number or"),
@@ -252,6 +253,82 @@ test "not and or" {
         assert ask(s, "[:find ?x :in $ % :where (n ?x) :max-rows 5000]", [.Text { s: up }]).contains("more than 5000 rows")
         assert ask(s, "[:find ?x :in $ % :where (n 0 ?x) :max-rows 5000]", [.Text { s: "[[(n ?a ?x) [(+ ?a 1) ?b] (n ?b ?x)]]" }]).contains("more than 5000 rows")
         assert ask(s, "[:find ?a :in $ % :where (named ?a) (named ?b) (named ?c) :max-rows 200]", [word("[[(named ?x) [?x :p/name]]]")]).contains("more than 200 rows")
+    }
+}
+
+// 1 tea 1.50 since day 1. 2 pot 10 since day 2, until day 3. 3 cup 1.5, and 3 of them. 4 has a price of 0.
+priv fn shop_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = Db.create("/s.clot")?
+    try {
+        let _ = db.declare([Attr { name: "name", kind: .Text }, Attr { name: "price", kind: .Decimal }, Attr { name: "n", kind: .Int }, Attr { name: "code", kind: .Decimal, unique: true },
+            Attr { name: "from", kind: .Instant }, Attr { name: "to", kind: .Instant }, Attr { name: "next", kind: .Ref }])?
+        let _ = db.transact([add(1, "name", text("tea")), add(1, "price", dec("1.50")), add(1, "code", dec("7")), add(1, "from", at(1 * DAY)), add(1, "next", .Ref { e: 2 }),
+            add(2, "name", text("pot")), add(2, "price", dec("10")), add(2, "n", int(10)), add(2, "from", at(2 * DAY)), add(2, "to", at(3 * DAY)),
+            add(3, "name", text("cup")), add(3, "price", dec("1.5")), add(3, "n", int(3)), add(4, "price", dec("0")), add(5, "n", int(2)), add(5, "to", at(5))])?
+    } catch { e => { Db.close(move db); fail e } }
+    db
+}
+
+test "decimals and instants in queries" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = shop_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let calls: Vec<(str, str)> = [
+            ("(+ 1.5 1)", "2.5M"), ("(+ 1 1.5)", "2.5M"), ("(- 1.5 0.5)", "1M"), ("(* 3 0.1)", "0.3M"), ("(inc 1.5)", "2.5M"), ("(dec 1.5)", "0.5M"), ("(/ 1.5 2)", "0.75M"), ("(/ 7 2)", "3"), ("(quot 7.5 2)", "3M"), ("(rem -7.5 2)", "-1.5M"), ("(mod -7.5 2)", "0.5M"),
+            ("(/ 1M 3)", "error quot"), ("(/ 1M 0)", "error divides by zero"), ("(* 0.0000000001 0.0000000001)", "error does not fit"), ("(+ 9223372036854775807 1M)", "error does not fit"),
+            ("(- #inst \"1970-01-02\" #inst \"1970-01-01\")", "86400000"), ("(+ #inst \"1970-01-01\" 86400000)", "#inst \"1970-01-02T00:00:00.000Z\""), ("(+ 1 #inst \"1970-01-01\")", "#inst \"1970-01-01T00:00:00.001Z\""), ("(- #inst \"1970-01-01\" 1)", "#inst \"1969-12-31T23:59:59.999Z\""),
+            ("(+ #inst \"1970-01-01\" 1.5)", "error can't take an instant and a decimal"), ("(+ #inst \"1970-01-01\" #inst \"1970-01-01\")", "error can't take"), ("(- 1 #inst \"1970-01-01\")", "error can't take"), ("(* #inst \"1970-01-01\" 2)", "error can't take"), ("(inc #inst \"1970-01-01\")", "error can't take an instant"), ("(+ #inst \"1970-01-02\" 9223372036854775807)", "error does not fit"),
+            ("(= 10 10M)", "true"), ("(!= 10M 10)", "false"), ("(< 9 9.5)", "true"), ("(>= 1.5 2)", "false"), ("(< #inst \"1970-01-01\" #inst \"1970-01-02\")", "true"), ("(< #inst \"1970-01-01\" 5)", "error is not"), ("(= #inst \"1970-01-01\" 0)", "error is not"), ("(< \"a\" 1.5)", "error is not"),
+            ("(str 1.50 \" \" 10M \" \" #inst \"1970-01-01\")", "\"1.5 10 1970-01-01T00:00:00.000Z\""), ("(ground 10M)", "10M"), ("(tuple 1.5 1)", "[1.5M 1]"),
+            ("(get-else $ 1 :price 0)", "1.5M"), ("(get-else $ 9 :price 0)", "0M"), ("(get-else $ 9 :n 0)", "0"),
+        ]
+        let all: Vec<(str, str)> = []
+        for c in calls { all.push(("[:find ?r . :where [${c.0} ?r]]", c.1.clone())) }
+        all.append_move([
+            ("[:find ?e :where [?e :price 10]]", "[[2]]"), ("[:find ?e :where [?e :price 1.50]]", "[[1] [3]]"), ("[:find ?e :where [?e :n 10M]]", "error 10M is not a whole number"), ("[:find ?e :where [?e :price \"10\"]]", "error is not a decimal"),
+            ("[:find ?n . :where [[:code 7] :name ?n]]", "\"tea\""), ("[:find ?n . :where [[:code 7.0] :name ?n]]", "\"tea\""),
+            ("[:find ?e ?p :where [?e :price ?p] [(> ?p 1)]]", "[[1 1.5M] [2 10M] [3 1.5M]]"), ("[:find ?e :where [?e :n ?n] [(> ?n 3.5)]]", "[[2]]"), ("[:find ?e :where [?e :n ?n] [?e :price ?p] [(= ?n ?p)]]", "[[2]]"), ("[:find ?e :where [?e :n ?n] [?e :price ?p] [(> ?n ?p)]]", "[[3]]"),
+            // The same number, and still two kinds.
+            ("[:find ?e :where [?e :n ?x] [?e :price ?x]]", "error never equal"), ("[:find ?e :where [(ground 10) ?x] [?e :price ?x]]", "error never equal"), ("[:find ?e :where [?e _ 10]]", "[[2]]"), ("[:find ?a :where [2 ?a 10M]]", "[[\"price\"]]"),
+            ("[:find ?e :where [?e :n ?n] [(+ ?n 0.0) ?x] [?e :price ?x]]", "[[2]]"), ("[:find ?e :where [?e :n ?n] [(+ ?n 0) ?x] [?e :price ?x]]", "error never equal"), ("[:find ?e :where [?e :price ?x] [(+ ?n 0) ?x] [?e :n ?n]]", "error never equal"),
+            ("[:find ?e :where [?e :price ?p] [(+ ?p 1) ?x] [?e :name ?x]]", "error never equal"), ("[:find ?e :where [?e :from ?a] [(* ?a 2) ?x]]", "error can't take"), ("[:find ?e :where [?e :name ?a] [(* ?a 2) ?x]]", "error never equal"), ("[:find ?e :where [?e :from ?a] [?e :n ?n] [(< ?a ?n)]]", "error never equal"),
+            ("[:find ?e ?ms :where [?e :from ?a] [?e :to ?b] [(- ?b ?a) ?ms]]", "[[2 86400000]]"), ("[:find ?e :where [?e :from ?a] [(+ ?a 86400000) ?b] [?e :to ?b]]", "[[2]]"), ("[:find ?e :where [?e :from #inst \"1970-01-02\"]]", "[[1]]"), ("[:find ?e :where [?e :from 86400000]]", "error is not an instant"),
+            ("[:find ?m . :where [2 :db/txInstant ?t] [(+ ?t 0) ?m] [2 :db/txInstant ?m] [(> ?m #inst \"1970-01-01\")] [(- ?m ?t) ?z] [(= ?z 1)]]", "nil"), ("[:find ?t :where [?t :db/txInstant 5]]", "error is not an instant"),
+            ("[:find (sum ?p) (min ?p) (max ?p) (avg ?p) (median ?p) (count ?p) (count-distinct ?p) :with ?e :where [?e :price ?p]]", "[[13M 0M 10M 3.25 1.5 4 3]]"), ("[:find (min ?a) (max ?a) (max 1 ?a) (count-distinct ?a) :where [_ :from ?a]]", "[[#inst \"1970-01-02T00:00:00.000Z\" #inst \"1970-01-03T00:00:00.000Z\" [#inst \"1970-01-03T00:00:00.000Z\"] 2]]"), ("[:find (sum ?a) . :where [_ :from ?a]]", "error takes numbers"),
+            // Both kinds in one column.
+            ("[:find (sum ?x) (min ?x) (max ?x) (median ?x) (count-distinct ?x) (variance ?x) :where [(ground [3 1.5 2 2.5 2M]) [?x ...]]]", "[[11M 1.5M 3M 2.0 5 0.25999999999999995]]"), ("[:find (max 2 ?x) . :where [(ground [3 1.5 3M]) [?x ...]]]", "[3M 1.5M]"), ("[:find (min ?x) . :where [(ground [1.5 \"a\"]) [?x ...]]]", "error can't compare"),
+            ("[:find [?x ...] :where [(ground [3 1.5 2 2.5]) [?x ...]] :order-by [?x]]", "[1.5M 2 2.5M 3]"), ("[:find ?p ?e :where [?e :price ?p] :order-by [?p :desc ?e]]", "[[10M 2] [1.5M 1] [1.5M 3] [0M 4]]"), ("[:find [?a ...] :where [_ :from ?a] :order-by [?a :desc] :limit 1]", "[#inst \"1970-01-03T00:00:00.000Z\"]"),
+            ("[:find (sum ?x) . :where [(ground [9223372036854775807 1 -5]) [?x ...]]]", "9223372036854775803"), ("[:find (sum ?x) . :where [(ground [9223372036854775807 0.5]) [?x ...]]]", "error does not fit"),
+            ("[:find ?e :where [(q [:find (avg ?p) . :where [_ :price ?p]] $) ?m] [?e :price ?p] [(> ?p ?m)]]", "[[2]]"),
+            ("[:find (pull ?e [:name [:price :default 0] :from]) :where [?e :price 1.5]]", "[[{:name \"cup\", :price 1.5M}] [{:name \"tea\", :price 1.5M, :from #inst \"1970-01-02T00:00:00.000Z\"}]]"),
+            // A filter still protects what can fail. Of the values of 5 one is an instant.
+            ("[:find ?y :where [5 ?k ?v] [5 :n ?v] [(+ ?v 0) ?y] [(< ?y 40)]]", "[[2]]"), ("[:find ?y :where [5 ?k ?v] [(+ ?v 0) ?y] [5 :n ?v] [(< ?y 40)]]", "error must be a whole number, and gets #inst"),
+            ("[:find ?e ?x :where [?e :price ?p] [(!= ?p 0)] [(/ 3 ?p) ?x]]", "[[1 2M] [2 0.3M] [3 2M]]"),
+        ])
+        each(s, all)
+        assert ask(s, "[:find (pull 9 [[:price :default 0]]) . :where [1 :n]]", []).contains("variable")
+        assert "${s.pull("[[:price :default 0] [:n :default 0]]", 9)?}" == "{:price 0M, :n 0}"
+        let rules = word("[[(cheap ?e ?max) [?e :price ?p] [(<= ?p ?max)]] [(costs ?e ?p) [?e :price ?p]] [(add ?x ?y) [(+ ?x 1) ?y]] [(num ?e ?v) [?e :price ?v]] [(num ?e ?v) [?e :n ?v]] [(off ?x ?y) (not (costs 1 ?x)) [(- ?x 1) ?y]]
+            [(count ?x) [(ground 0) ?x]] [(count ?x) (count ?y) [(+ ?y 0.5) ?x] [(<= ?x 1.5)]]]")
+        for c in [("(costs ?x 10)", "[2]"), ("(costs ?x 10.0)", "[2]"), ("(cheap ?x 1.5)", "[1 3 4]"), ("(cheap ?x 2)", "[1 3 4]"), ("(add 1 ?x)", "[2]"), ("(add 1.5 ?x)", "[2.5M]"), ("(num 2 ?x)", "[10 10M]"), ("(num ?x 10M)", "[2]"), ("(count ?x)", "[0 0.5M 1M 1.5M]"),
+            ("[?e :price 1.5] (not (costs ?e 1.5)) [?e :n ?x]", "[]"), ("[?e :price] (not (costs ?e 10)) [?e :n ?x]", "[3]"), ("(off 1.5 ?x)", "[]"), ("(off 10 ?x)", "[9M]"),
+            ("(add \"a\" ?x)", "error is not a number"), ("(costs ?x \"a\")", "error is not a decimal"), ("(num ?x \"a\")", "error is not a number"), ("(num ?e ?v) [?e :name ?v] [?x :n]", "error never equal"), ("(add 1 ?y) [?x :price ?y]", "error must be a decimal, and gets 2"), ("[?x :price] (add 1 ?y) (not [?x :price ?y])", "error must be a decimal, and gets 2")] {
+            let got = ask(s, "[:find [?x ...] :in $ % :where ${c.0}]", [rules.clone()])
+            if !(if c.1.starts_with("error ") { got.contains(c.1["error ".len()..c.1.len()]) } else { got == c.1 }) { std.test.fail_msg("${c.0}\n   gave   $got\n   wanted ${c.1}") }
+        }
+        let wrong = ""
+        wrong.push(fails_with(s, "[:find ?e :in $ ?p :where [?e :price ?p]]", [.Int { n: 10 }], "must be a decimal, and gets 10"))
+        wrong.push(fails_with(s, "[:find ?y :in $ ?x :where [(+ ?x 1) ?y]]", [word("a")], "must be a number"))
+        wrong.push(fails_with(s, "[:find ?y :in $ ?x :where [?e ?a ?x] [(+ ?x 1) ?y]]", [word("zz")], "must be a number"))
+        wrong.push(fails_with(s, "[:find ?y :in $ % ?x :where [(+ ?x 1) ?y] (not (costs 1 ?x))]", [rules.clone(), .Int { n: 10 }], "must be a decimal"))
+        wrong.push(fails_with(s, "[:find ?y :in $ ?x :where [(* ?x 2) ?y]]", [.Instant { ms: 5 }], "can't take"))
+        wrong.push(fails_with(s, "[:find ?e :in $ ?x :where [?e :from ?t] [(< ?t ?x)]]", [.Int { n: 5 }], "can't compare"))
+        wrong.push(fails_with(s, "[:find ?x :where [(q [:find (avg ?p) . :where [_ :price ?p]] $) ?m] [(+ ?m 1) ?x]]", [], "which is not exact"))
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        assert ask(s, "[:find ?e :in $ ?p :where [?e :price ?p]]", [.Decimal { d: Decimal.parse("1.50")? }]) == "[[1] [3]]"
+        assert ask(s, "[:find ?e :in $ ?t :where [?e :from ?a] [(>= ?a ?t)]]", [.Instant { ms: 2 * DAY }]) == "[[2]]"
+        assert ask(s, "[:find ?t . :where [1 :db/txInstant ?t]]", []) == "#inst \"${instant_text(db.log()[0].at)}\""
     }
 }
 
@@ -539,15 +616,17 @@ priv fn vars_of(x: Atom, deep: bool, mut out: Vec<str>) {
         .Pat { e, v, t, .. } => [e.clone(), v.clone(), t.clone()],
         .Cmp { x: l, y: r, .. } => [l.clone(), r.clone()],
         .Not { of } => { if deep { for y in of { vars_of(y, deep, mut out) } }; [] },
-        .Or { x: l, y: r, join } => { if deep || join.is_empty() { for y in l { vars_of(y, deep, mut out) }; for y in r { vars_of(y, deep, mut out) } }; [join.clone()] },
+        .Or { x: l, y: r, join } => { let js: Vec<str> = []; if deep || join.is_empty() { for y in l { vars_of(y, deep, mut out) }; for y in r { vars_of(y, deep, mut out) } }; for t in std.text.split(join, " ") { js.push(t.clone()) }; js },
         .Call { args, .. } => args.clone(),
     }
     for t in ts { if t.starts_with("?") { note(mut out, t) } }
 }
 
-/// The value of a term, or None if it can be anything.
+/// The value of a term, or None if it can be anything. A decimal counts its halves, and an instant its milliseconds.
 priv fn known(env: Vec<(str, i64)>, t: str) -> Option<i64> {
     for x in env { if x.0 == t { return .Some(x.1) } }
+    if t.starts_with("#") { return .Some(std.text.parse_i64(t["#inst \"1970-01-01T00:00:00.00".len()..t.len() - 2]) ?? -99) }
+    if t.contains(".") { return .Some(((std.num.parse_f64(t) ?? -99.0) * 2.0).to_i64()) }
     if t == "_" { .None } else { .Some(std.text.parse_i64(t) ?? -99) }
 }
 
@@ -555,8 +634,8 @@ priv fn fits(env: Vec<(str, i64)>, t: str, v: i64) -> bool { if known(env, t) is
 
 priv fn true_in(x: Atom, env: Vec<(str, i64)>, facts: Vec<Mini>, rels: Vec<(str, Vec<i64>)>) -> bool {
     match x {
-        .Pat { e, a, v, t } => { for f in facts { if f.a == a && fits(env, e, f.e) && fits(env, v, f.v) && fits(env, t, f.t) { return true } }; false },
-        .Cmp { op, x: l, y: r } => { let (p, q) = (known(env, l) ?? 0, known(env, r) ?? 0); if op == "<" { p < q } else if op == "=" { p == q } else { p != q } },
+        .Pat { e, a, v, t } => { for f in facts { if f.a == a && fits(env, e, f.e) && fits(env, if a == "m" && v == "1" { "1.0" } else { v }, f.v) && fits(env, t, f.t) { return true } }; false },
+        .Cmp { op, x: l, y: r } => { let (p, q) = (halves(env, l), halves(env, r)); if op == "<" { p < q } else if op == "=" { p == q } else { p != q } },
         .Not { of } => !some_way(of, env, facts, rels),
         .Or { x: l, y: r, .. } => some_way(l, env, facts, rels) || some_way(r, env, facts, rels),
         .Call { name, args } => {
@@ -571,7 +650,17 @@ priv fn true_in(x: Atom, env: Vec<(str, i64)>, facts: Vec<Mini>, rels: Vec<(str,
     }
 }
 
-priv fn domain(v: str) -> Vec<i64> { if v == "?i" || v == "?j" || v == "?k" { [0, 1, 2, 3, 4] } else { [1, 2, 3] } }
+priv fn is_decimal(t: str) -> bool { t == "?m" || t == "?p" || (t.contains(".") && !t.starts_with("#")) }
+
+/// What `t` counts in a comparison, where a whole number and a decimal can meet.
+priv fn halves(env: Vec<(str, i64)>, t: str) -> i64 { (known(env, t) ?? 0) * (if is_decimal(t) { 1 } else { 2 }) }
+
+priv fn half(n: i64) -> Decimal { Decimal.new(n * 5, 1) ?? whole(-1) }
+
+/// `n`, a value of variable `v`, as the answer shows it.
+priv fn shown(v: str, n: i64) -> str { if is_decimal(v) { "${half(n)}" } else if v == "?w" { "${Cell.Instant { ms: n }}" } else { "$n" } }
+
+priv fn domain(v: str) -> Vec<i64> { if is_decimal(v) || v == "?w" { return [0, 1, 2, 3] }; if v == "?i" || v == "?j" || v == "?k" { [0, 1, 2, 3, 4] } else { [1, 2, 3] } }
 
 /// Whether some values of the variables that `env` lacks make all of `xs` true.
 priv fn some_way(xs: Vec<Atom>, env: Vec<(str, i64)>, facts: Vec<Mini>, rels: Vec<(str, Vec<i64>)>) -> bool {
@@ -617,13 +706,18 @@ priv fn pick_of(mut t: std.Tape, xs: Vec<str>) -> str { xs[t.pick(xs.len())].clo
 priv fn random_pat(mut t: std.Tape, es: Vec<str>, is: Vec<str>) -> Atom {
     let e = pick_of(mut t, es)
     let when = if t.pick(4) == 0 { pick_of(mut t, is) } else { "_" }
+    match t.pick(8) {
+        0 => return .Pat { e, a: "m", v: pick_of(mut t, ["?m", "?m", "?p", "1", "0.5", "_"]), t: when },
+        1 => return .Pat { e, a: "w", v: pick_of(mut t, ["?w", "?w", "#inst \"1970-01-01T00:00:00.002Z\""]), t: when },
+        _ => (),
+    }
     if t.bool() { .Pat { e, a: "e", v: pick_of(mut t, es), t: when } } else { .Pat { e, a: "n", v: pick_of(mut t, is), t: when } }
 }
 
 priv fn random_atom(mut t: std.Tape) -> Atom {
     let es: Vec<str> = ["?x", "?x", "?y", "?y", "2"]
     let is: Vec<str> = ["?i", "?i", "?j", "1", "_"]
-    match t.pick(9) {
+    match t.pick(11) {
         0 | 1 | 2 => random_pat(mut t, es, is),
         3 => .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?i", y: pick_of(mut t, ["?j", "2"]) },
         4 => .Cmp { op: "!=", x: "?x", y: "?y" },
@@ -640,6 +734,9 @@ priv fn random_atom(mut t: std.Tape) -> Atom {
             let far: Atom = if y == "?y" { pat("?y", "e", "?x") } else { .Pat { e: "?x", a: "e", v: "_", t: "?i" } }
             .Or { x: [if y == "?y" { pat("?x", "e", "?y") } else { pat("?x", "n", "?i") }], y: [far, .Not { of: [pat("?x", "n", "2")] }], join: "" }
         },
+        // These bring what they compare, so that most of them have an answer.
+        8 => .Or { x: [pat("?x", "m", "?m"), .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?m", y: pick_of(mut t, ["1", "1.5", "0.5"]) }], y: [pat("?x", "m", "?m"), pat("?x", "n", "?k"), .Cmp { op: pick_of(mut t, ["<", "="]), x: "?k", y: "?m" }], join: "?x ?m" },
+        9 => .Or { x: [pat("?x", "w", "?w"), .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?w", y: "#inst \"1970-01-01T00:00:00.002Z\"" }], y: [pat("?l", "e", "?x"), pat("?l", "w", "?w")], join: "?x ?w" },
         7 => .Or { x: [pat("?x", "e", "?l"), pat("?l", "n", "?k")], y: [pat("?l", "e", "?x")], join: "?x" },
         _ => if t.pick(3) == 0 { .Call { name: "u", args: [pick_of(mut t, es)] } } else { call(pick_of(mut t, ["r", "s"]), pick_of(mut t, es), pick_of(mut t, es)) },
     }
@@ -652,15 +749,15 @@ test "random queries agree with brute force, in any order of clauses" {
             try {
                 let db = Db.create("/q.clot")?
                 defer Db.close(move db)
-                let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }])?
+                let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }, Attr { name: "m", kind: .Decimal, many: true }, Attr { name: "w", kind: .Instant, many: true }])?
                 let _ = db.transact([add(1, "here", .Bool { b: true }), add(2, "here", .Bool { b: true }), add(3, "here", .Bool { b: true })])?
                 let now: Vec<Mini> = []
                 let log: Vec<Mini> = []
                 for tx in 3..5i64 {
                     let ops: Vec<Op> = []
-                    for e in 1..4i64 { for v in 0..4i64 { for a in ["e", "n"] {
+                    for e in 1..4i64 { for v in 0..4i64 { for a in ["e", "n", "m", "w"] {
                         if (a == "e" && v == 0) || t.pick(3) != 0 { continue }
-                        let val: Value = if a == "e" { .Ref { e: v.to_u64() } } else { int(v) }
+                        let val: Value = match a { "e" => .Ref { e: v.to_u64() }, "n" => int(v), "m" => .Decimal { d: half(v) }, _ => at(v) }
                         let had = now.any { f => f.e == e && f.a == a && f.v == v }
                         log.push(Mini { e, a: a.clone(), v, t: tx })
                         if had { now.retain { f => !(f.e == e && f.a == a && f.v == v) }; ops.push(del(e.to_u64(), a, val)) }
@@ -712,7 +809,7 @@ test "random queries agree with brute force, in any order of clauses" {
                 rows.sort()
                 if !rows.is_empty() { full += 1 }
                 let want = "["
-                for i in 0..rows.len() { want.push(if i == 0 { "[" } else { " [" }); for j in 0..rows[i].len() { want.push(if j == 0 { "${rows[i][j]}" } else { " ${rows[i][j]}" }) }; want.push("]") }
+                for i in 0..rows.len() { want.push(if i == 0 { "[" } else { " [" }); for j in 0..rows[i].len() { if j > 0 { want.push(" ") }; want.push(shown(head[j], rows[i][j])) }; want.push("]") }
                 want.push("]")
                 if got != want { std.test.fail_msg("$query\n rules $program mode $mode\n gave   $got\n wanted $want") }
                 true

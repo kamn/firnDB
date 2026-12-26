@@ -46,10 +46,30 @@ outlives the program, and others write to it. So here a refinement is **data in 
 Rules are checked on the result of the whole transaction, for each entity it changed and each one that points to
 those. A stricter rule is refused until the facts of today fit it, and history keeps the rules of its time.
 
-Rules are a fixed list (`Range`, `Length`, `OneOf`, `Needs`, `AtMost`, `Target`) and not code. They always end, they
+Rules are a fixed list (`Range`, `Between`, `Length`, `OneOf`, `Needs`, `AtMost`, `Target`) and not code. They always end, they
 give the same answer on each machine, and any program can read them. References that point to nothing, misspelt
 attributes and removing what isn't there are errors too. There are no floats: NaN isn't equal to itself, which
 breaks uniqueness.
+
+Money and times have kinds of their own:
+
+```rust
+fn priced(mut db: clot.Db, e: u64) needs { std.sys.Clock, std.sys.Fs } fails { clot.Error, std.Malformed, std.Overflow } {
+    let zero = clot.Decimal.new(0, 0)?
+    let _ = db.declare([
+        clot.Attr { name: "item/price", kind: .Decimal, rules: [.Between { min: .Some(.Decimal { d: zero }), max: .None }] },
+        clot.Attr { name: "item/from", kind: .Instant, rules: [.AtMost { attr: "item/until" }] },
+        clot.Attr { name: "item/until", kind: .Instant },
+    ])?
+    let _ = db.transact([.Add { e, attr: "item/price", v: .Decimal { d: clot.Decimal.parse("12.50")? } }])?
+}
+```
+
+- A **decimal** is exact: 64 bits of digits, at most 18 of them after the point. 1.50 and 1.5 are one value. What doesn't
+  fit is an error, never rounded.
+- An **instant** is a number of milliseconds since 1970 in UTC.
+- `Between` is the `Range` for both, and `AtMost` works for both. A version of clot from before them refuses a file
+  that has them. Files from before open as they are.
 
 ## Queries
 
@@ -62,7 +82,7 @@ fn questions(db: clot.Db) fails { clot.Error } {
     // Who has a task that is more than half done?
     let _names = s.q("[:find [?n ...] :in $ ?min :where [?t :task/percent ?p] [(> ?p ?min)] [?t :task/owner ?u] [?u :user/name ?n]]", [.Int { n: 50 }])?   // ["Ana"]
     // The history of one value: what, when, and whether it began or ended.
-    let _log = db.history().q("[:find ?p ?ms ?began :where [_ :task/percent ?p ?tx ?began] [?tx :db/txInstant ?ms]]", [])?
+    let _log = db.history().q("[:find ?p ?when ?began :where [_ :task/percent ?p ?tx ?began] [?tx :db/txInstant ?when]]", [])?
     // Everyone above entity 3, with rules. A circle in the data is no problem.
     let up = "[[(up ?a ?b) [?a :user/boss ?b]] [(up ?a ?b) [?a :user/boss ?c] (up ?c ?b)]]"
     let _above = s.q("[:find [?b ...] :in $ % ?a :where (up ?a ?b)]", [.Text { s: up }, .Ref { e: 3 }])?
@@ -73,7 +93,7 @@ fn questions(db: clot.Db) fails { clot.Error } {
 
 | Part | What there is |
 |---|---|
-| Clauses | `[e a v tx op]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?ms]` |
+| Clauses | `[e a v tx op]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?when]` |
 | Tests | `= != < <= > >=`, `missing?`, `starts-with?`, `ends-with?`, `includes?` |
 | Functions | `+ - * / quot rem mod inc dec str lower-case upper-case ground identity tuple untuple get-else get-some`, and `q` for a query in a query |
 | `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)` |
@@ -99,7 +119,14 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 **What to know**
 
 - An entity comes in as `.Ref`, not `.Int`. A keyword such as `:open` is the text `open`.
-- Whole numbers only: `/` is `quot`. `avg`, `median`, `variance` and `stddev` give real numbers, the last two of the
+- `1.5`, `1.5M` and `10M` are decimals, and `#inst "2026-12-25"` or `#inst "2026-12-25T10:00:00.000Z"` is an instant.
+  Answers show them as `1.5M` and `#inst "..."`.
+- A whole number becomes a decimal where it stands in the query for the value of a decimal attribute, in arithmetic and in
+  comparisons: `[?e :item/price 10]`, `(* ?price 3)`, `(> ?price 10)`. An input doesn't. 10 and 10M are still two values, so
+  one variable can't be both.
+- `/` of whole numbers is `quot`. `/` with a decimal is exact, or an error when it can't be: `(/ 1M 3)`.
+- `(- ?t1 ?t2)` of two instants gives milliseconds, and `(+ ?t n)` and `(- ?t n)` give an instant.
+- `sum` is exact. `avg`, `median`, `variance` and `stddev` give real numbers, the last two of the
   whole population.
 - An aggregate over no rows gives no row, so `(count ?x) .` is nil and not 0. Without an aggregate, `:with` keeps
   rows that look the same.

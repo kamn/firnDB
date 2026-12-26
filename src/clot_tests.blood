@@ -12,8 +12,16 @@ priv fn schema() -> Vec<Attr> {
         Attr { name: "task/percent", kind: .Int, rules: [.Range { min: 0, max: 100 }] },
         Attr { name: "task/tag", kind: .Text, many: true },
         Attr { name: "flag", kind: .Bool },
+        Attr { name: "task/cost", kind: .Decimal, unique: true, rules: [.Between { min: .Some(dec("0")), max: .None }, .AtMost { attr: "task/most" }] },
+        Attr { name: "task/most", kind: .Decimal },
+        Attr { name: "task/from", kind: .Instant, rules: [.AtMost { attr: "task/to" }, .Needs { attr: "task/to" }] },
+        Attr { name: "task/to", kind: .Instant, rules: [.Between { min: .None, max: .Some(.Instant { ms: 100 }) }] },
     ]
 }
+
+/// `s` as a decimal. Some mistakes in the text would hide in a default, so it is one that no test uses.
+priv fn dec(s: str) -> Value { .Decimal { d: Decimal.parse(s) ?? Decimal { digits: -987654321, scale: 0 } } }
+priv fn at(ms: i64) -> Value { .Instant { ms } }
 
 priv fn text(s: str) -> Value { .Text { s: s.clone() } }
 priv fn int(n: i64) -> Value { .Int { n } }
@@ -74,6 +82,15 @@ test "each rule refuses what breaks it, whichever side of it changes" {
             ([add(2, "task/tag", text("c")), del(2, "task/tag", text("c"))], "both added and removed"),
             ([del(2, "task/tag", text("zz"))], "is not there to remove"),
             ([add(0, "flag", .Bool { b: true })], "0 is not an entity"),
+            ([add(3, "task/cost", dec("-0.01"))], "breaks Rule.Between"),
+            ([add(3, "task/cost", int(5))], "is not Kind.Decimal"),
+            ([add(3, "task/cost", dec("1.50")), add(4, "task/cost", dec("1.5"))], "is taken"),
+            ([add(3, "task/cost", dec("10")), add(3, "task/most", dec("9.99"))], "breaks Rule.AtMost"),
+            ([add(3, "task/most", dec("1.5")), del(3, "task/most", dec("1.50"))], "both added and removed"),
+            ([add(3, "task/to", at(101))], "breaks Rule.Between"),
+            ([add(3, "task/from", at(5)), add(3, "task/to", at(4))], "breaks Rule.AtMost"),
+            ([add(3, "task/from", at(5))], "breaks Rule.Needs"),
+            ([add(3, "task/to", int(5))], "is not Kind.Instant"),
         ]
         for c in cases {
             let said = refusal(mut db, c.0)
@@ -108,6 +125,9 @@ test "rules can change later, but not against the facts of today" {
         assert old.get(1, "p") == .Some(int(80))
         assert old.check_all().is_empty()
         for bad in [Attr { name: "p", kind: .Text }, Attr { name: "q", kind: .Bool, rules: [.Range { min: 0, max: 1 }] },
+            Attr { name: "q", kind: .Int, rules: [.Between { min: .None, max: .None }] }, Attr { name: "q", kind: .Decimal, rules: [.Range { min: 0, max: 1 }] },
+            Attr { name: "q", kind: .Decimal, rules: [.Between { min: .Some(int(1)), max: .None }] }, Attr { name: "q", kind: .Instant, rules: [.Between { min: .None, max: .Some(dec("1")) }] },
+            Attr { name: "q", kind: .Decimal, rules: [.Between { min: .Some(dec("0.2")), max: .Some(dec("0.1")) }] }, Attr { name: "q", kind: .Decimal, rules: [.AtMost { attr: "p" }] },
             Attr { name: "q", kind: .Int, rules: [.AtMost { attr: "nope" }] }, Attr { name: "q", kind: .Int, rules: [.Range { min: 2, max: 1 }] }] {
             assert (try { let _ = db.declare([bad.clone()])?; "" } catch { e => "$e" }).contains("Rejected")
         }
@@ -158,9 +178,10 @@ test "what was written is read back, and one handle has the file" {
         {
         let db = Db.create("/a.clot")?
         defer Db.close(move db)
-        let _ = db.declare([Attr { name: "n", kind: .Int, many: true }, Attr { name: "s", kind: .Text, many: true }])?
+        let _ = db.declare([Attr { name: "n", kind: .Int, many: true }, Attr { name: "s", kind: .Text, many: true }, Attr { name: "d", kind: .Decimal, many: true }, Attr { name: "i", kind: .Instant, many: true }])?
         let ops: Vec<Op> = []
         for n in [std.i64.MIN, -1, 0, 9007199254740993, std.i64.MAX] { ops.push(add(std.u64.MAX, "n", int(n))) }
+        for n in [std.i64.MIN, -1, 0, std.i64.MAX] { for places in [0u64, 1, 18] { ops.push(add(1, "d", .Decimal { d: Decimal.new(n, places)? })) }; ops.push(add(1, "i", at(n))) }
         for s in ["", "\"\\\n\t", "\u{0}", "né 日本 🩸"] { ops.push(add(1, "s", text(s))) }
         let _ = db.transact(ops)?
         assert (try { let two = Db.open("/a.clot")?; Db.close(move two); "" } catch { e => "$e" }).contains("Locked")
@@ -176,6 +197,108 @@ test "what was written is read back, and one handle has the file" {
         assert dump(again.now()) == was
         assert again.root() == root
         assert again.now().find("n", int(std.i64.MIN)) == [std.u64.MAX]
+        assert again.now().find("d", dec("-9.223372036854775808")) == [1]
+        assert again.now().find("i", at(std.i64.MIN)) == [1]
+    }
+}
+
+// ---- Decimals and instants ----
+
+priv fn d_text(s: str) -> str { try { "${Decimal.parse(s)?}" } catch { std.Overflow { .. } => "overflow", std.Malformed { at: i } => "bad $i" } }
+
+test "a decimal has one form for each number" {
+    let cases = [("1.50", "1.5M"), ("10", "10M"), ("-0.0", "0M"), ("+7.10", "7.1M"), ("007.0", "7M"), ("-0.05", "-0.05M"), ("100", "100M"), ("0.000000000000000001", "0.000000000000000001M"),
+        ("1.50000000000000000000000000", "1.5M"), ("-9223372036854775808", "-9223372036854775808M"), ("-9.223372036854775808", "-9.223372036854775808M"),
+        ("0.0000000000000000001", "overflow"), ("9223372036854775808", "overflow"), ("9.2233720368547758", "9.2233720368547758M"), ("92233720368547758.08", "overflow"),
+        ("", "bad 0"), ("-", "bad 1"), (".5", "bad 0"), ("5.", "bad 1"), ("1.2.3", "bad 3"), ("1e5", "bad 1"), ("1 ", "bad 1"), ("--1", "bad 1"), ("1.5M", "bad 3"), ("é", "bad 0")]
+    for c in cases { if d_text(c.0) != c.1 { std.test.fail_msg("${c.0} gave ${d_text(c.0)}") } }
+    assert Decimal.new(1500, 3)? == Decimal.new(15, 1)? && Decimal.new(1500, 3)?.hash() == Decimal.new(15, 1)?.hash()
+    assert Decimal.new(0, std.u64.MAX)? == Decimal.new(0, 0)?
+    assert Decimal.new(1000, 20)?.scale() == 17
+    assert (try { let _ = Decimal.new(15, 19)?; false } catch { std.Overflow { .. } => true })
+    let order = ["-9223372036854775808", "-100", "-9.223372036854775808", "-1.5", "-0.000000000000000001", "0", "0.000000000000000001", "0.1", "0.11", "0.2", "1", "1.5", "9.223372036854775807", "10", "9223372036854775807"]
+    for i in 0..order.len { for j in 0..order.len {
+        assert std.Ord.cmp(Decimal.parse(order[i])?, Decimal.parse(order[j])?) == std.Ord.cmp(i, j)
+    } }
+}
+
+priv fn calc(name: str, a: Decimal, b: Decimal) -> str { try { if decimal_fn(name, a, b)? is .Some(x) { "$x" } else { "inexact" } } catch { std.Overflow { .. } => "overflow", std.DivByZero { .. } => "zero" } }
+
+/// `n / 10^places` in millionths, and those as a decimal.
+priv fn millionths(n: i64, places: u64) -> i64 { let m = n; for _i in places..6 { m *= 10 }; m }
+priv fn six(n: i64) -> str { "${Decimal.new(n, 6) ?? whole(77)}" }
+
+test "decimal arithmetic is exact or an error" {
+    let cases = [("+", "0.1", "0.2", "0.3M"), ("-", "1.5", "0.5", "1M"), ("*", "1.5", "0.2", "0.3M"), ("*", "0.0000000001", "0.0000000001", "overflow"), ("*", "0.0000000002", "0.000000005", "0.000000000000000001M"),
+        ("+", "9223372036854775807", "1", "overflow"), ("+", "9223372036854775807", "0.1", "overflow"), ("-", "922337203685477580.5", "922337203685477580", "0.5M"), ("+", "922337203685477581", "-0.5", "922337203685477580.5M"), ("rem", "922337203685477581", "0.3", "0.1M"),
+        ("/", "1", "8", "0.125M"), ("/", "1", "3", "inexact"), ("/", "1", "0", "zero"), ("/", "1", "0.000000000000000001", "1000000000000000000M"), ("/", "0.000000000000000001", "2", "inexact"), ("/", "9223372036854775807", "0.1", "overflow"),
+        ("quot", "7.5", "2", "3M"), ("quot", "-7.5", "2", "-3M"), ("rem", "-7.5", "2", "-1.5M"), ("mod", "-7.5", "2", "0.5M"), ("mod", "7.5", "-2", "-0.5M"), ("mod", "-7.5", "-2", "-1.5M"), ("mod", "6", "1.5", "0M"), ("mod", "1", "0", "zero")]
+    for c in cases { let got = calc(c.0, Decimal.parse(c.1)?, Decimal.parse(c.2)?); if got != c.3 { std.test.fail_msg("(${c.0} ${c.1} ${c.2}) gave $got") } }
+    // Against whole numbers with six places in all.
+    let proof = verify.check(name: "decimal", seed: 5, trials: 3000) { mut t =>
+        let (a, b) = (t.pick(4000).to_i64() - 2000, t.pick(4000).to_i64() - 2000)
+        let (i, j) = (t.pick(4), t.pick(4))
+        let (x, y) = (Decimal.new(a, i) ?? whole(0), Decimal.new(b, j) ?? whole(0))
+        let (p, q) = (millionths(a, i), millionths(b, j))
+        calc("+", x, y) == six(p + q) && calc("-", x, y) == six(p - q) && calc("*", x, y) == "${Decimal.new(a * b, i + j) ?? whole(77)}" && std.Ord.cmp(x, y) == std.Ord.cmp(p, q) && (x == y) == (p == q)
+            && (b == 0 || (calc("quot", x, y) == "${p / q}M" && calc("rem", x, y) == six(p % q) && calc("mod", x, y) == six(std.i64.rem_floor(p, q))))
+    }
+    proof.assert_ok()
+}
+
+priv fn read(s: str) -> str { try { instant_text(parse_instant(s)?) } catch { std.Malformed { .. } => "bad" } }
+
+test "instants are read and shown" {
+    let cases = [("2026-12-25T10:00:00.000Z", "2026-12-25T10:00:00.000Z"), ("2026-12-25", "2026-12-25T00:00:00.000Z"), ("2026-12-25T10:00:00.12+01:30", "2026-12-25T08:30:00.120Z"), ("2026-01-01T00:30:00+01:00", "2025-12-31T23:30:00.000Z"),
+        ("1969-12-31T23:59:59.999Z", "1969-12-31T23:59:59.999Z"), ("0001-01-01T00:00:00Z", "0001-01-01T00:00:00.000Z"), ("9999-12-31T23:59:59.999Z", "9999-12-31T23:59:59.999Z"), ("2024-02-29", "2024-02-29T00:00:00.000Z"),
+        ("2023-02-29", "bad"), ("2026-13-01", "bad"), ("2026-12-25T24:00:00Z", "bad"), ("2026-12-25T10:00:00", "bad"), ("2026-12-25T10:00Z", "bad"), ("2026-12-25T10:00:00.0001Z", "bad"), ("2026-12-2510:00:00Z", "bad"), ("", "bad"), ("2026-12-2é", "bad"), ("2026-12-é5T10:00:00Z", "bad")]
+    for c in cases { if read(c.0) != c.1 { std.test.fail_msg("${c.0} gave ${read(c.0)}") } }
+    assert instant_text(0) == "1970-01-01T00:00:00.000Z" && instant_text(-1) == "1969-12-31T23:59:59.999Z"
+    // Any number of milliseconds has a text.
+    assert instant_text(std.i64.MAX) == "292278994-08-17T07:12:55.807Z" && instant_text(std.i64.MIN) == "-292275055-05-16T16:47:04.192Z"
+}
+
+test "a decimal in a file that is not in its one form is still one value" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let long: Value = .Decimal { d: Decimal { digits: 1500, scale: 3 } }
+        let attrs: Vec<Attr> = [Attr { name: "d", kind: .Decimal, many: true }]
+        let once = new_file()
+        once.push_bytes(frame(genesis().hash, Tx { t: 1, at: 0, attrs: attrs.clone(), datoms: [Datom { e: 1, a: 0, v: long.clone(), add: true }] }).view_of())
+        std.sys.Fs.write("/d.clot", once.view_of().to_vec())?
+        let db = Db.open("/d.clot")?
+        assert db.now().get(1, "d") == .Some(dec("1.5")) && db.now().find("d", dec("1.5")) == [1]
+        Db.close(move db)
+        let twice = new_file()
+        twice.push_bytes(frame(genesis().hash, Tx { t: 1, at: 0, attrs, datoms: [Datom { e: 1, a: 0, v: long, add: true }, Datom { e: 1, a: 0, v: dec("1.5"), add: true }] }).view_of())
+        std.sys.Fs.write("/d.clot", twice.view_of().to_vec())?
+        assert (try { let x = Db.open("/d.clot")?; Db.close(move x); "" } catch { e => "$e" }).contains("Corrupt")
+        for bad in ["1.5", "\"x\"", "\"0.0000000000000000001\"", "null"] { assert (try { let _ = std.json.decode<Decimal>(bad)?; "" } catch { e => "$e" }).contains("Bad") }
+    }
+}
+
+/// Only what the first version had: rules and values of the first kinds, and a value that ended.
+priv fn first_version(mut db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let _ = db.declare(schema().slice(0, 9))?
+    let ops = user(1, "ana")
+    ops.append_move([add(2, "task/owner", .Ref { e: 1 }), add(2, "task/state", text("open")), add(2, "task/start", int(-5)), add(2, "task/tag", text("é\n")), add(1, "flag", .Bool { b: true })])
+    let _ = db.transact(ops)?
+    let _ = db.transact([add(2, "task/state", text("done")), del(1, "flag", .Bool { b: true })])?
+}
+
+test "old facts and rules are written as they always were" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let was = ""
+        {
+            let db = Db.create("/a.clot")?
+            defer Db.close(move db)
+            first_version(mut db)?
+            was = dump(db.now())
+        }
+        let db = Db.open("/a.clot")?
+        defer Db.close(move db)
+        // The root that the version without decimals and instants gave. It covers each byte of the log.
+        assert std.enc.hex_str(db.root()) == "1ecaa1741e2b361d9a33318a70708581e067ea085f7357bd41560399e0cdbfd2"
+        assert dump(db.now()) == was && db.now().check_all().is_empty()
     }
 }
 
@@ -183,7 +306,7 @@ test "what was written is read back, and one handle has the file" {
 
 priv fn random_op(mut t: std.Tape) -> Op {
     let e = 1 + t.pick(5)
-    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag"]
+    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag", "task/cost", "task/most", "task/from", "task/to"]
     let i = t.pick(names.len)
     let v: Value = match i {
         2 => .Ref { e: 1 + t.pick(6) },
@@ -191,6 +314,8 @@ priv fn random_op(mut t: std.Tape) -> Op {
         4 | 5 => int(t.pick(4).to_i64()),
         6 => int(t.pick(4).to_i64() * 50 - 25),
         8 => .Bool { b: t.bool() },
+        9 | 10 => dec(["-0.5", "0", "1.5", "1.50", "10"][t.pick(5)]),
+        11 | 12 => at([0i64, 50, 100, 101][t.pick(4)]),
         _ => text(["ana@x", "bo@x", ""][t.pick(3)]),
     }
     if t.pick(3) == 0 { del(e, names[i], v) } else { add(e, names[i], v) }

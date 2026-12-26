@@ -6,6 +6,8 @@ priv enum Form {
     Nil,
     Bool { b: bool },
     Int { n: i64 },
+    Decimal { d: Decimal },
+    Instant { ms: i64 },
     Text { s: str },
     /// Without its colon.
     Keyword { s: str },
@@ -64,6 +66,12 @@ priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
     let from = r.at
     while r.at < r.text.len() && !is_end(r.peek()) { r.at += 1 }
     let word = r.text[from..r.at].clone()
+    if word == "#inst" {
+        r.skip()
+        if r.peek() != '"' { fail bad(r.line, "#inst needs a text") }
+        let s = r.string()?
+        return try { .Instant { ms: parse_instant(s)? } } catch { _ => fail bad(line, "#inst \"$s\" is not a date, or a date and a time with Z or an offset, to the millisecond") }
+    }
     if c == '#' || c == '\\' || c == '\'' || c == '`' || c == '@' || c == '^' || c == '~' {
         fail bad(line, "can't read ${word}: sets, tags, characters and quotes have no use here")
     }
@@ -73,6 +81,10 @@ priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
     }
     let digit_at: u64 = if (c == '-' || c == '+') && word.len() > 1 { 1 } else { 0 }
     if std.text.is_ascii_digit(word.byte(digit_at)) {
+        if word.contains(".") || word.ends_with("M") {
+            let end = if word.ends_with("M") { word.len() - 1 } else { word.len() }
+            return try { .Decimal { d: Decimal.parse(word[0..end])? } } catch { _ => fail bad(line, "$word is not a decimal of 64 bits with at most $MAX_SCALE places") }
+        }
         return try { .Int { n: std.text.parse_i64(word)? } } catch { _ => fail bad(line, "$word is not a whole number of 64 bits") }
     }
     if word == "nil" { .Nil } else if word == "true" { .Bool { b: true } } else if word == "false" { .Bool { b: false } } else { .Symbol { s: word } }

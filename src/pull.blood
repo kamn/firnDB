@@ -66,7 +66,7 @@ priv fn compile_pick(s: State, f: Form, line: u64) -> Pick fails { Error } {
         let .Keyword { s: option } = items[2 * i + 1] else { fail bad(line, "an option in a pull pattern must be a keyword") }
         match option {
             "as" => k.name = match v { .Text { s: x } => x.clone(), .Keyword { s: x } => x.clone(), _ => fail bad(line, ":as needs a text or a keyword") },
-            "default" => k.default = .Some(plain(v, line)?),
+            "default" => k.default = .Some(if k.attr is .Some(a) { fitted(plain(v, line)?, s.attrs[a].kind) } else { plain(v, line)? }),
             "limit" => k.limit = match v { .Nil => std.u64.MAX, .Int { n } => if n > 0 { n.to_u64() } else { fail bad(line, ":limit needs a number above 0, or nil") }, _ => fail bad(line, ":limit needs a number above 0, or nil") },
             _ => fail bad(line, "a pull pattern has no option :$option"),
         }
