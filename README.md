@@ -172,6 +172,7 @@ fn questions(db: clot.Db) needs { std.sys.Fs } fails { clot.Error } {
 | Tests | `= != < <= > >=`, `even? odd? zero? pos? neg?`, `string? int? number? boolean? inst? uuid? bytes?`, `starts-with? ends-with? includes? blank?`, `re-find re-matches`, `missing?` |
 | Functions | `+ - * / quot rem mod inc dec abs min max str count subs trim join split replace index-of lower-case upper-case name namespace parse-long parse-uuid first last nth re-find re-matches re-seq re-pattern ground identity tuple untuple get-else get-some`, `q` for a query in a query, and [functions of your own](#functions-of-your-own) |
 | The schema | `[?a :db/ident ?name]`, `:db/valueType`, `:db/cardinality`, `:db/unique`, with the words of Datomic: `:db.type/long`, `:db.cardinality/many`, `:db.unique/value` |
+| Words | `[(fulltext $ :a/b ?words) [[?e ?v ?tx ?score]]]`, for an attribute that [has them in its index](#searching-for-words) |
 | Transactions | `[(tx-ids $ from to) [?tx ...]]`, `[(tx-data $ ?tx) [[?e ?a ?v ?tx ?began]]]`, from the database and not from a log |
 | `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)`, `(rand ?x)`, `(rand n ?x)`, `(sample n ?x)` |
 | Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows`, `:seed` |
@@ -215,6 +216,36 @@ It gives a value, or `.Nil`, which drops the row, or says why it can't, which is
 Each call counts for `:max-rows`, but one call that never ends isn't stopped. The names of clot's own functions are taken.
 Blood 0.0.23 has no functions with captures in a struct, so what it needs has to be an argument: `(tax ?price ?rate)`.
 `:xform` gets the whole value: a list for an attribute with many, a map for a nested pull, and isn't called without a value.
+
+### Searching for words
+
+```rust
+fn search(mut db: clot.Db) -> clot.Cell needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+    let _ = db.declare([clot.Attr { name: "note/text", kind: .Text, fulltext: true }])?
+    let _ = db.transact([
+        .Add { e: 1, attr: "note/text", v: .Text { s: "Invoice for tea" } },
+        .Add { e: 2, attr: "note/text", v: .Text { s: "The invoice of May, and the invoice of June" } },
+        .Add { e: 3, attr: "note/text", v: .Text { s: "Tea" } },
+    ])?
+    // [[1 "Invoice for tea" 0.5773502691896257] [2 "The invoice of May, and the invoice of June" 0.4714045207910317]]
+    db.now().q("[:find ?e ?v ?score :in $ ?words :where [(fulltext $ :note/text ?words) [[?e ?v ?tx ?score]]] :order-by [?score :desc] :limit 10]", [.Text { s: "invoice" }])?
+}
+```
+
+`[[?e ?v ?tx ?score]]` can be shorter, and have `_`. It works in each view: `as_of(t)` finds what was there then, also from before the flag.
+
+- **A text is found if it has all the words**, in any order. In Datomic, which gives the text to Lucene, one of them is enough: for that, write
+  `(or-join [?e] [(fulltext $ :note/text "tea") [[?e]]] [(fulltext $ :note/text "coffee") [[?e]]])`.
+- A word is a run of letters and digits, in lower case, in any script: `it's` is two words, and a Chinese or Japanese sentence without spaces is one.
+  An accent counts, and one that is a character of its own splits the word. There are no word stems, no stop words and no search for a part of a word or for words next
+  to each other. `*`, `"`, `AND` and `OR` in the question mean nothing special. A question without a word, or with more than 32 different ones, is an error.
+- **The score** is the root of the word's share of the text, `sqrt(times it is there / words in the text)`, added up for all words
+  asked. So 1.0 for one word is a text that is only that word. It depends on nothing but the text and the question: not on other texts, so a rare word doesn't count more than a
+  common one. Equal scores come in the order of the rows.
+- **The flag can come later.** `declare` then writes the words of all texts that are there, in the same little memory. It can't be taken
+  back, and a file of format 1 can't have it. An older version of clot refuses a file with such an attribute, and
+  calls it damaged, since it doesn't know better.
+- The words are in the index by attribute, behind the facts, so what is said below about runs, crashes, `verify` and `reindex` is true for them too.
 
 **What is stricter than in Datomic**
 
@@ -336,11 +367,11 @@ their repair from other replicas: clot **finds** damage, and mends only what it 
 
 ## Tests
 
-`blood test` takes about half a minute. It cuts the power before and after each write and flush (also while recovering),
+`blood test` takes about a minute. It cuts the power before and after each write and flush (also while recovering),
 fails each write, flush and read, also where the space of old runs is used again, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
-that tries every value for every variable.
+that tries every value for every variable. Searches for words are compared with a look at all facts, in all views.
 
 ## Limits
 
@@ -359,6 +390,14 @@ that tries every value for every variable.
 - A damaged run also stops the commits that would merge it, until `reindex`.
 - `declare` checks all facts of the attributes that change, 0.3 s for a million. A `Total` takes longer, some 9 s if a million
   entities point to those that have one, in 8 MB of memory: declare it before the data. It takes at most 1,000 reasons to refuse.
-- Queries have no fulltext search. The plan doesn't know how many facts there are, so a query can be slower than it must be.
+- **Words cost.** Each different word of a text is one more key, and counts as a fact for what is in memory. A million titles of ten words take 385 MB, and 303 MB
+  if they can't be searched. They load in 30 s instead of 12, in batches of 1,000. A commit of one title takes no longer. A flag that comes after the million takes
+  22 s, in 10 MB of memory, and makes the file 2.4 times as long.
+- **A search is quick if one of its words is rare**: below 0.1 ms for a word that 23 of a million titles have, and 1 ms or less if a
+  common word is added. A word in 600,000 titles takes 1 s to count, since each text is read. `:order-by` keeps all rows until the end, so the best ten of
+  those take 1.5 s and 345 MB. `:max-rows` limits that.
+- A search reads all texts that an entity has or had under the attribute, not only those with the words.
+- Should a later version know more letters than this one, `reindex` makes the words again.
+- The plan doesn't know how many facts there are, so a query can be slower than it must be.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.
