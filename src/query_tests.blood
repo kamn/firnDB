@@ -73,14 +73,14 @@ priv fn people_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
 }
 
 /// The answer as text, or the error.
-priv fn ask(s: State, query: str, inputs: Vec<Cell>) -> str { try { "${s.q(query, inputs)?}" } catch { Error.Query { line, why } => "error $line: $why", e => "$e" } }
+priv fn ask(s: State, query: str, inputs: Vec<Cell>) -> str needs { std.sys.Fs } { try { "${s.q(query, inputs)?}" } catch { Error.Query { line, why } => "error $line: $why", e => "$e" } }
 
-priv fn past(p: Past, query: str) -> str { try { "${p.q(query, [])?}" } catch { e => "$e" } }
+priv fn past(p: Past, query: str) -> str needs { std.sys.Fs } { try { "${p.q(query, [])?}" } catch { e => "$e" } }
 
 priv fn word(s: str) -> Cell { .Text { s: s.clone() } }
 
 /// Each case is a query and how its answer starts. Reports every case that differs.
-priv fn each(s: State, cases: Vec<(str, str)>) needs { std.test.Asserts } {
+priv fn each(s: State, cases: Vec<(str, str)>) needs { std.sys.Fs, std.test.Asserts } {
     let wrong = ""
     for c in cases {
         let got = ask(s, c.0, [])
@@ -458,12 +458,12 @@ test "decimals and instants in queries" {
         if !wrong.is_empty() { std.test.fail_msg(wrong) }
         assert ask(s, "[:find ?e :in $ ?p :where [?e :price ?p]]", [.Decimal { d: Decimal.parse("1.50")? }]) == "[[1] [3]]"
         assert ask(s, "[:find ?e :in $ ?t :where [?e :from ?a] [(>= ?a ?t)]]", [.Instant { ms: 2 * DAY }]) == "[[2]]"
-        assert ask(s, "[:find ?t . :where [1 :db/txInstant ?t]]", []) == "#inst \"${instant_text(db.log()[0].at)}\""
+        assert ask(s, "[:find ?t . :where [1 :db/txInstant ?t]]", []) == "#inst \"${instant_text(made_at(db, 1)?)}\""
     }
 }
 
 /// An error that has `part`, or else what came.
-priv fn fails_with(s: State, query: str, inputs: Vec<Cell>, part: str) -> str {
+priv fn fails_with(s: State, query: str, inputs: Vec<Cell>, part: str) -> str needs { std.sys.Fs } {
     let got = ask(s, query, inputs)
     if got.starts_with("error") && got.contains(part) { "" } else { "\n$query\n   gave   $got\n   wanted error $part" }
 }
@@ -763,7 +763,7 @@ test "functions take decimals and instants, also from rows" {
 }
 
 /// How the answer differs from `want`, which can be `error ` and a part of its message.
-priv fn differs(s: State, query: str, want: str) -> str {
+priv fn differs(s: State, query: str, want: str) -> str needs { std.sys.Fs } {
     let got = ask(s, query, [])
     let same = if want.starts_with("error ") { got.starts_with("error") && got.contains(want[6..want.len()]) } else { got == want }
     if same { "" } else { "\n$query\n   gave   $got\n   wanted $want" }

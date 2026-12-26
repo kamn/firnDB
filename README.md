@@ -25,8 +25,8 @@ fn tour() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
         .Add { e: ana + 1, attr: "task/percent", v: .Int { n: 40 } },
     ])?
     let _ = db.transact([.Add { e: ana + 1, attr: "task/percent", v: .Int { n: 90 } }])?
-    let _now = db.now().get(ana + 1, "task/percent")    // 90
-    let _then = db.as_of(t).get(ana + 1, "task/percent") // 40
+    let _now = db.now().get(ana + 1, "task/percent")?     // 90
+    let _then = db.as_of(t).get(ana + 1, "task/percent")? // 40
     // Refused, with nothing written: the task would point to someone without an email.
     // db.transact([.Del { e: ana, attr: "user/email", v: .Text { s: "ana@example.com" } }])?
 }
@@ -77,7 +77,7 @@ Datalog, in the notation of [Datomic](https://docs.datomic.com/query/query-data-
 [Datahike](https://github.com/replikativ/datahike). `q` returns a `Cell`: nil, a value, a list or a map.
 
 ```rust
-fn questions(db: clot.Db) fails { clot.Error } {
+fn questions(db: clot.Db) needs { std.sys.Fs } fails { clot.Error } {
     let s = db.now()
     // Who has a task that is more than half done?
     let _names = s.q("[:find [?n ...] :in $ ?min :where [?t :task/percent ?p] [(> ?p ?min)] [?t :task/owner ?u] [?u :user/name ?n]]", [.Int { n: 50 }])?   // ["Ana"]
@@ -109,11 +109,14 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 `now()`, `as_of(t)`, `since(t)` and `history()` are views. They copy nothing and cost nothing to make, however old `t` is. The
 compiler refuses to change the database while one is still used: keep `db.t()`, and ask for `as_of` of it afterwards.
 
+A read needs the disk and can fail, so each one has `needs { std.sys.Fs } fails { clot.Error }`: a read that fails is an error
+and never an empty answer, and the next one can work. `db.tx(t)` is what one transaction changed, read from its place in the file.
+
 ```rust
 fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
     let t = db.t()
     let _ = db.transact([.Add { e, attr: "task/percent", v: .Int { n: 95 } }])?
-    db.as_of(t).get(e, "task/percent") == db.now().get(e, "task/percent")   // false, if it was not 95 before
+    db.as_of(t).get(e, "task/percent")? == db.now().get(e, "task/percent")?   // false, if it was not 95 before
 }
 ```
 

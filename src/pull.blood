@@ -78,9 +78,9 @@ priv fn compile_pick(s: State, f: Form, line: u64) -> Pick fails { Error } {
 priv fn just_id(e: u64) -> Cell { .Dict { entries: [("db/id", .Ref { e })] } }
 
 /// `path` is the entities from the first one to this one's parent.
-priv fn pull_entity(s: State, p: Pattern, e: u64, path: Vec<u64>, mut m: Meter) -> Cell fails { Error } {
+priv fn pull_entity(s: State, p: Pattern, e: u64, path: Vec<u64>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
     if path.len() > MAX_PATH { fail bad(0, "a pull is more than $MAX_PATH entities deep") }
-    let facts = s.facts(e)
+    let facts = s.facts(e)?
     let here = path.clone()
     here.push(e)
     let out: Vec<(str, Cell)> = []
@@ -100,11 +100,11 @@ priv fn pull_entity(s: State, p: Pattern, e: u64, path: Vec<u64>, mut m: Meter) 
 }
 
 /// What `k` finds at `e`, if anything. `p` is the pattern that `k` is in.
-priv fn pull_pick(s: State, p: Pattern, k: Pick, e: u64, facts: Vec<Fact>, here: Vec<u64>, mut m: Meter) -> Option<Cell> fails { Error } {
+priv fn pull_pick(s: State, p: Pattern, k: Pick, e: u64, facts: Vec<Fact>, here: Vec<u64>, mut m: Meter) -> Option<Cell> needs { std.sys.Fs } fails { Error } {
     let .Some(a) = k.attr else { return .None }
     let found: Vec<Cell> = []
     if k.back {
-        for x in having(s, a, .Ref { e }) { found.push(.Ref { e: x }) }
+        for x in having(s, a, .Ref { e })? { found.push(.Ref { e: x }) }
     } else { for f in facts { if f.a == a { found.push(Cell.of(f.v)) } } }
     found.truncate(k.limit)
     spend(mut m, found.len())?
@@ -130,7 +130,7 @@ priv fn pull_pick(s: State, p: Pattern, k: Pick, e: u64, facts: Vec<Fact>, here:
 }
 
 /// The entity `e` as a map: `s.pull("[:user/name {:task/_owner [*]}]", 1)`.
-pub fn State.pull(s: State, pattern: str, e: u64) -> Cell fails { Error } {
+pub fn State.pull(s: State, pattern: str, e: u64) -> Cell needs { std.sys.Fs } fails { Error } {
     let p = compile_pull(s, read_edn(pattern)?, 1)?
     let m = Meter { used: 0, max: MAX_ROWS }
     pull_entity(s, p, e, [], mut m)?

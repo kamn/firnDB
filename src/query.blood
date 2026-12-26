@@ -250,7 +250,7 @@ priv fn Cell.kind(c: Cell) -> Option<Kind> {
 priv fn ty_of(c: Cell) -> Ty { if c.kind() is .Some(k) { .Is { k } } else { .Other } }
 
 /// The entity that a number or a lookup ref names. 0 is no entity.
-priv fn entity_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
+priv fn entity_of(s: State, f: Form, line: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     match f {
         .Int { n } => if n >= 0 { return n.to_u64() },
         .Vector { items, .. } => if items.len() == 2 {
@@ -259,7 +259,7 @@ priv fn entity_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
             if !attr.unique { fail bad(line, ":${attr.name} is not unique, so it can't name an entity") }
             if s.history { fail bad(line, "a lookup ref on a history can mean several entities: use a pattern") }
             let v = constant(s, items[1], .Is { k: attr.kind }, line)?
-            if v.value() is .Some(x) { return having(s, a, x).get_cloned(0) ?? 0 }
+            if v.value() is .Some(x) { return having(s, a, x)?.get_cloned(0) ?? 0 }
             return 0
         },
         _ => (),
@@ -286,7 +286,7 @@ priv fn as_decimal(c: Cell) -> Cell { if c is .Int { n } { .Decimal { d: whole(n
 priv fn fitted(c: Cell, k: Kind) -> Cell { if k == .Decimal { as_decimal(c) } else { c.clone() } }
 
 /// A constant, which has to be of kind `want`.
-priv fn constant(s: State, f: Form, want: Ty, line: u64) -> Cell fails { Error } {
+priv fn constant(s: State, f: Form, want: Ty, line: u64) -> Cell needs { std.sys.Fs } fails { Error } {
     if want == (.Is { k: .Ref }) { return .Ref { e: entity_of(s, f, line)? } }
     let c = plain(f, line)?
     if want is .Is { k } { c = fitted(c, k) }
@@ -426,7 +426,7 @@ priv fn is_regex_fn(name: str) -> bool { name == "re-find" || name == "re-matche
 
 /// Compiles the clauses `forms`. `head` is what comes from outside: each clause can use it, and a `not`
 /// shares it. `own` is the database that `$` means here.
-priv fn Compiler.body(mut c: Compiler, dbs: Vec<view State>, head: Vec<str>, forms: Vec<Form>, own: Option<u64>, line: u64) -> Body fails { Error } {
+priv fn Compiler.body(mut c: Compiler, dbs: Vec<view State>, head: Vec<str>, forms: Vec<Form>, own: Option<u64>, line: u64) -> Body needs { std.sys.Fs } fails { Error } {
     let vars = head.clone()
     let known = head.clone()
     for f in forms { uses(f, false, mut known) }
@@ -447,7 +447,7 @@ priv fn Compiler.body(mut c: Compiler, dbs: Vec<view State>, head: Vec<str>, for
     Body { line, vars: move vars, head: move slots, clauses: move clauses, tys: [], names: [] }
 }
 
-priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, all: Vec<Form>, own: Option<u64>, line: u64) -> Clause fails { Error } {
+priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, all: Vec<Form>, own: Option<u64>, line: u64) -> Clause needs { std.sys.Fs } fails { Error } {
     let name = if all.is_empty() { "" } else { symbol(all[0]) }
     let named = name.starts_with("$")
     let items = all.slice(if named { 1 } else { 0 }, all.len())
@@ -475,7 +475,7 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     Clause { line, step: .Fact { src, e, attr, a, v, t, op }, never, fails: false }
 }
 
-priv fn Compiler.row_pattern(c: Compiler, s: State, list: Rows, mut vars: Vec<str>, items: Vec<Form>, src: u64, line: u64) -> Clause fails { Error } {
+priv fn Compiler.row_pattern(c: Compiler, s: State, list: Rows, mut vars: Vec<str>, items: Vec<Form>, src: u64, line: u64) -> Clause needs { std.sys.Fs } fails { Error } {
     if items.is_empty() { fail bad(line, "a pattern on rows needs a place") }
     if items.len() > list.tys.len() && !list.rows.is_empty() { fail bad(line, "a pattern has ${items.len()} places, and a row has ${list.tys.len()}") }
     let at: Vec<Term> = []
@@ -493,14 +493,14 @@ priv fn Compiler.row_pattern(c: Compiler, s: State, list: Rows, mut vars: Vec<st
 
 priv fn is_nobody(t: Term) -> bool { t is .Const { c: .Ref { e: 0 } } }
 
-priv fn Compiler.term(c: Compiler, s: State, mut vars: Vec<str>, f: Form, want: Ty, line: u64) -> Term fails { Error } {
+priv fn Compiler.term(c: Compiler, s: State, mut vars: Vec<str>, f: Form, want: Ty, line: u64) -> Term needs { std.sys.Fs } fails { Error } {
     if open_term(mut vars, f) is .Some(t) { return t }
     if f == .Nil { fail bad(line, "nil is never stored: use missing? to ask for what isn't there") }
     .Const { c: constant(s, f, want, line)? }
 }
 
 /// `not`, `or`, their joins, or a rule.
-priv fn Compiler.call(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, known: Vec<str>, items: Vec<Form>, own: Option<u64>, line: u64) -> Clause fails { Error } {
+priv fn Compiler.call(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, known: Vec<str>, items: Vec<Form>, own: Option<u64>, line: u64) -> Clause needs { std.sys.Fs } fails { Error } {
     let (src_name, name, rest) = split_call(items, line)?
     let src: Option<u64> = if src_name.is_empty() { own } else { .Some(c.source(src_name, own, line)?) }
     if name == "and" { fail bad(line, "`and` has a use only inside `or`") }
@@ -562,7 +562,7 @@ priv fn Compiler.call(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>,
 }
 
 /// The place of rule `name` for database `src`. It is compiled at the first call.
-priv fn Compiler.rule(mut c: Compiler, dbs: Vec<view State>, name: str, src: Option<u64>, line: u64) -> u64 fails { Error } {
+priv fn Compiler.rule(mut c: Compiler, dbs: Vec<view State>, name: str, src: Option<u64>, line: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let id = "$src $name"
     if c.made.lookup(id) is .Some(i) { return i }
     if c.around.contains(name) { fail bad(line, "rule ($name) depends on itself through q") }
@@ -613,7 +613,7 @@ priv fn read_defs(f: Form) -> Vec<Def> fails { Error } {
 }
 
 /// `[(f x y)]` or `[(f x y) binding]`.
-priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, call: Vec<Form>, items: Vec<Form>, own: Option<u64>, line: u64) -> Clause fails { Error } {
+priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, call: Vec<Form>, items: Vec<Form>, own: Option<u64>, line: u64) -> Clause needs { std.sys.Fs } fails { Error } {
     let full = if call.is_empty() { "" } else { symbol(call[0]) }
     let name = if full == "not=" { "!=" } else if full.starts_with("clojure.string/") { full["clojure.string/".len()..full.len()].clone() } else { full }
     if items.len() > 2 { fail bad(line, "($name) has more than one binding") }
@@ -1204,7 +1204,7 @@ priv fn number(parts: Map<str, Vec<Form>>, name: str, or: u64, line: u64) -> u64
 }
 
 /// `given` is what stands behind the names of `:in`, in turn. `around` is for a query in a query.
-priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, around: Option<Vec<str>>) -> Program fails { Error } {
+priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, around: Option<Vec<str>>) -> Program needs { std.sys.Fs } fails { Error } {
     let line = line_of(f, or_line)
     let parts = query_parts(f, line)?
     let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], regexes: Map.new(), doing: [], around: around.clone() ?? [] }
@@ -1396,7 +1396,7 @@ priv fn bind_row(row: Vec<Cell>, xs: Vec<Option<u64>>, c: Cell, line: u64, mut o
 }
 
 /// Adds to `out` each way in which `row` fits the facts.
-priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>>) {
+priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>>) needs { std.sys.Fs } fails { Error } {
     let .Fact { e, attr, a, v, t, op, .. } = step else { return }
     let want_a = attr
     let name = value_in(row, a)
@@ -1407,22 +1407,20 @@ priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>
     // Who has the value, with an attribute that isn't known: one after the other.
     let each = !of_one && want_a is .None && v_known is .Some(_)
     let adds = clause_vars(step, false).any { i => row[i] == .Nil }
-    let on = true
     for i in 0..(if each { s.attrs.len() } else { 1 }) {
         let prefix = if value_in(row, e) is .Ref { e: x } { of_entity(x, want_a, v_known) } else if each { of_attr(i, v_known) } else if want_a is .Some(x) { of_attr(x, v_known) } else { "" }
-        scan(s, of_one || prefix.is_empty(), prefix, { move h =>
+        let c = scan(s, of_one || prefix.is_empty(), prefix)
+        while next_hit(mut c)? is .Some(h) {
             let val = Cell.of(h.f.v)
-            if want_v != .Nil && want_v != val { return true }
+            if want_v != .Nil && want_v != val { continue }
             let r = row.clone()
             let ok = unify(mut r, e, .Ref { e: h.e }) && (attr is .Some(_) || a is .Any || unify(mut r, a, .Text { s: s.attrs[h.f.a].name.clone() }))
                 && unify(mut r, v, val) && unify(mut r, t, .Int { n: h.f.t.to_i64() }) && unify(mut r, op, .Bool { b: h.f.add })
-            if !ok { return true }
+            if !ok { continue }
             out.push(r)
             // Another match would only give the same row again.
-            on = adds
-            on
-        })
-        if !on { return }
+            if !adds { return }
+        }
     }
 }
 
@@ -1489,7 +1487,7 @@ priv fn Engine.table(mut e: Engine, p: Program, goal: Goal, mut m: Meter) -> u64
 
 /// Whether `goal` has an answer, for a `not`. It is solved to its end apart from what is going on now:
 /// `check_not` made sure that nothing in it waits for that.
-priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal, mut m: Meter) -> bool fails { Error } {
+priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
     if !e.done.contains(goal) {
         let jobs: Vec<Job> = []
         let open: Map<Goal, u64> = Map.new()
@@ -1504,7 +1502,7 @@ priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal
     !e.tables[e.done.lookup(goal) ?? 0].rows.is_empty()
 }
 
-priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Meter) fails { Error } {
+priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
     while e.jobs.try_pop() is .Some(job) {
         match job {
             .Start { table, body, row } => e.run(p, dbs, table, body, 0, [row], mut m)?,
@@ -1536,7 +1534,7 @@ priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Met
 }
 
 /// Takes `rows` through the steps of a body from step `at`, up to the next call of a rule or the end.
-priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, from: u64, move rows: Vec<Vec<Cell>>, mut m: Meter) fails { Error } {
+priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, from: u64, move rows: Vec<Vec<Cell>>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
     let plan: view Plan = p.plans[e.tables[table].plan]
     let b: view Body = p.rules[plan.rule].bodies[body]
     let order: view Vec<u64> = plan.orders[body]
@@ -1546,7 +1544,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         let cl: view Clause = b.clauses[order[at]]
         let next: Vec<Vec<Cell>> = []
         if !cl.never { match cl.step {
-            .Fact { src, .. } => for r in rows { let n = next.len(); match_facts(dbs[src], cl.step, r, mut next); spend(mut m, next.len() - n)? },
+            .Fact { src, .. } => for r in rows { let n = next.len(); match_facts(dbs[src], cl.step, r, mut next)?; spend(mut m, next.len() - n)? },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next); spend(mut m, next.len() - n + 1)? },
             .Row { src, .. } => for r in rows { match_rows(dbs[src], cl.step, r, mut m, mut next)? },
             .Fn { name, src, attrs, sub, args, out, .. } => {
@@ -1684,7 +1682,7 @@ priv fn trimmed(s: str) -> str {
     if to == 0 { "" } else { s[from..to].clone() }
 }
 
-priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs: Vec<Cell>, line: u64) -> Cell fails { Error } {
+priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs: Vec<Cell>, line: u64) -> Cell needs { std.sys.Fs } fails { Error } {
     let numbers = xs.all { x => has_number(x) }
     let times = xs.all { x => x is .Instant { .. } }
     match name {
@@ -1729,7 +1727,7 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
         "str" => { let s = ""; for x in xs { match x { .Text { s: y } => s.push(y), .Decimal { d } => s.push(d.text()), .Instant { ms } => s.push(instant_text(ms)), _ => s.push("$x") } }; return .Text { s } },
         "get-else" | "get-some" | "missing?" => {
             let .Ref { e } = xs[0] else { fail bad(line, "($name) takes an entity, and got ${xs[0]}") }
-            let facts = dbs[src].facts(e)
+            let facts = dbs[src].facts(e)?
             for a in attrs {
                 let .Some(f) = facts.find({ f => f.a == a }) else { continue }
                 if name == "missing?" { return .Bool { b: false } }
@@ -1846,7 +1844,7 @@ priv fn in_order(a: Cell, b: Cell) -> std.Ordering {
     if a is .Decimal { .. } || b is .Decimal { .. } { std.Ord.cmp(as_decimal(a), as_decimal(b)) } else { std.Ord.cmp(a, b) }
 }
 
-priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell fails { Error } {
+priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
     let main: view Body = p.rules[0].bodies[0]
     let rows: Vec<Vec<Cell>> = [Vec.filled(main.vars.len(), Cell.Nil)]
     for i in 0..inputs.len() {
@@ -1926,7 +1924,7 @@ priv fn read_rows(c: Cell, name: str) -> Rows fails { Error } {
 /// Answers `query`. `srcs` are what the `$` names in `:in` stand for, in turn. If there are more of those
 /// names, the others are rows, and come from `inputs`. `inputs` is the rest of `:in` in turn: values, lists
 /// for `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and rows, and texts in EDN for `%` and for the pattern of a pull.
-pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error } {
+pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } {
     let f = read_edn(query)?
     let ins: Vec<Form> = names_in(query_parts(f, line_of(f, 1))?)
     let given: Vec<Given> = []
@@ -1970,6 +1968,6 @@ pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error
 priv fn state_of(d: Source, list: State) -> view State from { d, list } { match d { .Now { s } => s, .Past { p } => p.s, .Rows { .. } => list } }
 
 /// Answers a query about this database, which is the first `$` name in `:in`. Others stand for rows in `inputs`.
-pub fn State.q(s: State, query: str, inputs: Vec<Cell>) -> Cell fails { Error } { q(query, [.Now { s }], inputs)? }
+pub fn State.q(s: State, query: str, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Now { s }], inputs)? }
 
-pub fn Past.q(p: Past, query: str, inputs: Vec<Cell>) -> Cell fails { Error } { q(query, [.Past { p }], inputs)? }
+pub fn Past.q(p: Past, query: str, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Past { p }], inputs)? }

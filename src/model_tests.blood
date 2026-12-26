@@ -249,20 +249,20 @@ priv fn Model.show(s: Model) -> str {
 }
 
 /// The same for a view, once by entity and once by attribute.
-priv fn insides(s: State) -> str {
+priv fn insides(s: State) -> str needs { std.sys.Fs } fails { Error } {
     let times: Vec<i64> = if s.of is .Facts { f } { f.times.slice(0, s.t) } else { [] }
     let lines: Vec<str> = ["${s.attrs.to_vec()} $times"]
-    for e in s.entities() { lines.push("$e: ${s.facts(e)}") }
+    for e in s.entities()? { lines.push("$e: ${s.facts(e)?}") }
     let index: Map<str, Vec<u64>> = Map.new()
     let having: Map<u64, Set<u64>> = Map.new()
     for a in 0..s.attrs.len() {
-        scan(s, false, of_attr(a, .None), { move h =>
+        let c = scan(s, false, of_attr(a, .None))
+        while next_hit(mut c)? is .Some(h) {
             assert h.f.a == a
             index.push_entry(key(a, h.f.v), h.e)
             let i = having.ensure_default(a)
             having.with_value_mut(i) { es => let _ = es.insert(h.e) }
-            true
-        })
+        }
     }
     let more: Vec<str> = []
     for k in index.keys() { let es = index.get_cloned(k) ?? []; es.sort(); more.push("$k: $es") }
@@ -291,25 +291,34 @@ priv fn random_op(mut t: std.Tape) -> Op {
     if t.pick(3) == 0 { del(e, names[i], v) } else { add(e, names[i], v) }
 }
 
+/// Every transaction, and nothing before the first or after the last.
+priv fn log_of(db: Db) -> Vec<Tx> needs { std.sys.Fs } fails { Error } {
+    assert db.tx(0)? == .None && db.tx(db.t() + 1)? == .None && db.tx(std.u64.MAX)? == .None
+    let out: Vec<Tx> = []
+    for t in 1..db.t() + 1 { if db.tx(t)? is .Some(x) { assert x.t == t; out.push(x.clone()) } }
+    assert out.len() == db.t()
+    out
+}
+
 /// The first question that the database answers in another way than the model. `was` is the model after each transaction.
-priv fn unlike(db: Db, m: Model, was: Vec<Model>, log: Vec<Tx>) -> str {
-    if insides(db.now()) != m.show() { return "now: ${insides(db.now())}\n and not ${m.show()}" }
-    for i in 0..was.len() { if insides(db.as_of(i)) != was[i].show() { return "as_of($i): ${insides(db.as_of(i))}\n and not ${was[i].show()}" } }
-    if insides(db.as_of(std.u64.MAX)) != m.show() { return "as_of of a later time" }
+priv fn unlike(db: Db, m: Model, was: Vec<Model>, log: Vec<Tx>) -> str needs { std.sys.Fs } fails { Error } {
+    if insides(db.now())? != m.show() { return "now: ${insides(db.now())?}\n and not ${m.show()}" }
+    for i in 0..was.len() { if insides(db.as_of(i))? != was[i].show() { return "as_of($i): ${insides(db.as_of(i))?}\n and not ${was[i].show()}" } }
+    if insides(db.as_of(std.u64.MAX))? != m.show() { return "as_of of a later time" }
     let history = empty_model()
     let top: u64 = 0
     for tx in log { for d in tx.datoms { top = std.num.max(top, d.e); history.put(d.e, Fact { a: d.a, v: d.v.clone(), t: tx.t, add: d.add }) } }
     history.attrs = m.attrs.clone()
     history.times = m.times.clone()
-    if insides(db.history().s) != history.show() { return "history: ${insides(db.history().s)}\n and not ${history.show()}" }
+    if insides(db.history().s)? != history.show() { return "history: ${insides(db.history().s)?}\n and not ${history.show()}" }
     for t in 0..was.len() + 1 {
         let since = empty_model()
         since.attrs = m.attrs.clone()
         since.times = m.times.clone()
         for e in m.entities() { for f in m.facts(e) { if f.t > t { since.put(e, f.clone()) } } }
-        if insides(db.since(t).s) != since.show() { return "since($t): ${insides(db.since(t).s)}\n and not ${since.show()}" }
+        if insides(db.since(t).s)? != since.show() { return "since($t): ${insides(db.since(t).s)?}\n and not ${since.show()}" }
     }
-    for at in -1..(if m.times.is_empty() { 0 } else { m.times[m.times.len() - 1] }) + 2 { if db.t_at(at) != m.times.count({ x => x <= at }) { return "t_at($at)" } }
+    for at in -1..(if m.times.is_empty() { 0 } else { m.times[m.times.len() - 1] }) + 2 { if db.t_at(at)? != m.times.count({ x => x <= at }) { return "t_at($at)" } }
     if db.fresh() != top + 1 { return "fresh: ${db.fresh()}, and not ${top + 1}" }
     ""
 }
@@ -362,17 +371,17 @@ test "random transactions: the same facts, refusals and past as the model has" {
                     }
                     if !same_refusal(said, want, ops) { std.test.fail_msg("said $said\n and not $want"); return false }
                     if said.is_empty() { done += 1 } else if declares { undeclared += 1 } else { refused += 1 }
-                    if !db.now().check_all().is_empty() { std.test.fail_msg("facts that break the rules") }
-                    if db.t() == was.len() { m.times.push(db.log()[db.t() - 1].at); was.push(m.clone()) }
+                    if !db.now().check_all()?.is_empty() { std.test.fail_msg("facts that break the rules") }
+                    if db.t() == was.len() { m.times.push(made_at(db, db.t())?); was.push(m.clone()) }
                     // A refusal and a transaction without a change leave everything as it is.
-                    let wrong = unlike(db, m, was, db.log().to_vec())
+                    let wrong = unlike(db, m, was, log_of(db)?)?
                     if !wrong.is_empty() { std.test.fail_msg(wrong); return false }
                     std.sys.Clock.sleep(std.time.millis(t.pick(3).to_i64()))
                 }
                 }
                 let db = Db.open("/r.clot")?
                 defer Db.close(move db)
-                let wrong = unlike(db, m, was, db.log().to_vec())
+                let wrong = unlike(db, m, was, log_of(db)?)?
                 if !wrong.is_empty() { std.test.fail_msg("opened again: $wrong") }
                 wrong.is_empty()
             } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
@@ -403,14 +412,10 @@ test "facts of one transaction can begin and end in it, and what ended is out of
             // A frame that has no mark yet is taken over.
             let db = Db.open("/a.clot")?
             defer Db.close(move db)
-            assert unlike(db, m, was, txs.slice(0, i + 1)) == ""
+            assert unlike(db, m, was, txs.slice(0, i + 1))? == ""
         }
         let db = Db.open("/a.clot")?
         defer Db.close(move db)
-        // Who has seen enough isn't asked about the past.
-        let asked: u64 = 0
-        scan(db.history().s, true, "", { move _h => asked += 1; false })
-        assert asked == 1
         // A datom of no entity, or of an attribute that isn't declared, is no fact.
         for bad in [Datom { e: 0, a: 0, v: int(5), add: true }, Datom { e: 1, a: 1, v: int(5), add: true }] {
             let b = new_file()

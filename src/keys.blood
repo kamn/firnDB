@@ -146,18 +146,43 @@ priv fn take_keys(mut s: Keys, h: Hit) {
     let _ = s.by_attr.remove(a)
 }
 
+/// Keys back to back: `ends[i]` is where key `i` ends.
+priv struct Block { text: str, ends: Vec<u64> }
+
+priv fn no_block() -> Block { Block { text: "", ends: [] } }
+
+priv fn key_at(b: Block, i: u64) -> view str { b.text[if i == 0 { 0 } else { b.ends[i - 1] }..b.ends[i]] }
+
+/// Goes through the keys that start with `prefix`, in order.
+priv struct Walk { keys: view Keys, by_entity: bool, prefix: str, block: Block, i: u64, more: bool }
+
+priv fn walk(keys: Keys, by_entity: bool, prefix: str) -> Walk from { keys } {
+    Walk { keys, by_entity, prefix: prefix.clone(), block: no_block(), i: 0, more: true }
+}
+
 @derive(Copy)
 priv struct Stop {}
 
-/// Calls `f` to read each key that starts with `prefix`, in order, until it says no. True if it never did.
-priv fn each_key(s: Keys, by_entity: bool, prefix: str, f: (mut Reading) -> bool) -> bool {
-    let from: std.Bound<str> = .Included { value: prefix.clone() }
-    let set: view std.BTreeSet<str> = if by_entity { s.by_entity } else { s.by_attr }
-    let on = true
-    let _ = try { set.for_each_range(from, .Unbounded, { k =>
-        let mine = k.starts_with(prefix)
-        if mine { let r = Reading { k, at: 0 }; on = f(mut r) }
-        if !mine || !on { fail Stop {} }
-    }); true } catch { Stop {} => false }
-    on
+/// The next key, or nothing after the last one. `BTreeSet` can only call back, so this copies some keys at a
+/// time: few at first, since most who ask want one or two.
+priv fn next_key(mut w: Walk) -> Option<view str> {
+    if w.i == w.block.ends.len() {
+        let set: view std.BTreeSet<str> = if w.by_entity { w.keys.by_entity } else { w.keys.by_attr }
+        if !w.more { return .None }
+        let n = w.block.ends.len()
+        let from: std.Bound<str> = if n == 0 { .Included { value: w.prefix.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
+        let size: u64 = if n == 0 { 4 } else { std.num.min(4 * n, 256) }
+        let b = no_block()
+        w.more = try { set.for_each_range(from, .Unbounded, { k =>
+            if !k.starts_with(w.prefix) { fail Stop {} }
+            b.text.push(k)
+            b.ends.push(b.text.len())
+            if b.ends.len() == size { fail Stop {} }
+        }); false } catch { Stop {} => b.ends.len() == size }
+        w.block = move b
+        w.i = 0
+        if w.block.ends.is_empty() { return .None }
+    }
+    w.i += 1
+    .Some(key_at(w.block, w.i - 1))
 }
