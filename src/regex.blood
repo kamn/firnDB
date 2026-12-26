@@ -1,0 +1,419 @@
+/// Regular expressions, with the notation and the meaning of Java's. All ways to match go through the text
+/// side by side (a Pike VM), so the time is at most the size of the pattern times that of the text.
+namespace clot
+
+/// How many instructions a pattern can have, and how many times its groups.
+priv const MAX_REGEX: u64 = 10_000
+priv const MAX_SLOTS: u64 = 1_000_000
+
+/// A group that took no part.
+priv const UNSET: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv struct Range { lo: u32, hi: u32 }
+
+/// What one place takes: a character in `ranges`, or not in them. `fold`: a letter from a to z in both cases.
+priv struct Chars { not: bool, fold: bool, ranges: Vec<Range> }
+
+@derive(Copy, Eq)
+priv enum Edge { Start, End, Word, NoWord }
+
+priv enum Node {
+    Empty,
+    /// The place of the `Chars` in `sets`.
+    One { set: u64 },
+    At { edge: Edge },
+    Group { n: u64, of: Vec<Node> },
+    Row { of: Vec<Node> },
+    Either { of: Vec<Node> },
+    /// `of` has one part.
+    Repeat { of: Vec<Node>, min: u64, max: Option<u64>, lazy: bool },
+}
+
+/// `to` is the next instruction. `Fork` prefers `a`.
+@derive(Copy)
+priv enum Inst { One { set: u64, to: u64 }, At { edge: Edge, to: u64 }, Save { slot: u64, to: u64 }, Fork { a: u64, b: u64 }, Jump { to: u64 }, Match }
+
+priv struct Regex { groups: u64, sets: Vec<Chars>, code: Vec<Inst> }
+
+// ---- Reading ----
+
+priv struct RegexReader { s: str, at: u64, line: u64, fold: bool, groups: u64, sets: Vec<Chars> }
+
+priv fn RegexReader.bad(r: RegexReader, why: str) -> Error { bad(r.line, "the pattern ${std.text.fmt_quoted(if r.s.len() > 200 { "..." } else { r.s })}: $why") }
+
+/// The byte at `at`, or 0 at the end.
+priv fn RegexReader.peek(r: RegexReader) -> u8 { if r.at < r.s.len() { r.s.byte(r.at) } else { 0 } }
+
+priv fn RegexReader.eat(mut r: RegexReader, s: str) -> bool { if r.s.matches_at(r.at, s) { r.at += s.len(); true } else { false } }
+
+priv fn RegexReader.next(mut r: RegexReader) -> u32 {
+    let d = std.text.decode_char(r.s, r.at)
+    r.at += d.len
+    d.c
+}
+
+priv fn RegexReader.one(mut r: RegexReader, not: bool, move ranges: Vec<Range>) -> Node {
+    r.sets.push(Chars { not, fold: r.fold, ranges: move ranges })
+    .One { set: r.sets.len() - 1 }
+}
+
+/// `x|y|z`, up to the end or a `)`.
+priv fn RegexReader.either(mut r: RegexReader, depth: u64) -> Node fails { Error } {
+    if depth > MAX_DEPTH { fail r.bad("is nested more than $MAX_DEPTH deep") }
+    let of: Vec<Node> = [r.row(depth)?]
+    while r.eat("|") { of.push(r.row(depth)?) }
+    .Either { of }
+}
+
+priv fn RegexReader.row(mut r: RegexReader, depth: u64) -> Node fails { Error } {
+    let of: Vec<Node> = []
+    while r.at < r.s.len() && r.peek() != '|' && r.peek() != ')' {
+        // It holds to the end of the group, also in the alternatives that follow.
+        if r.eat("(?i)") { r.fold = true; continue }
+        let x = r.atom(depth)?
+        of.push(r.repeat(move x)?)
+    }
+    if of.is_empty() { .Empty } else { .Row { of } }
+}
+
+priv fn RegexReader.atom(mut r: RegexReader, depth: u64) -> Node fails { Error } {
+    if r.eat("(") { return r.group(depth)? }
+    if r.eat("[") { return r.class()? }
+    if r.eat("^") { return .At { edge: .Start } }
+    if r.eat("$") { return .At { edge: .End } }
+    if r.eat("\\b") { return .At { edge: .Word } }
+    if r.eat("\\B") { return .At { edge: .NoWord } }
+    // The ends of lines, as in Java.
+    if r.eat(".") { return r.one(true, [Range { lo: 10, hi: 10 }, Range { lo: 13, hi: 13 }, Range { lo: 133, hi: 133 }, Range { lo: 8232, hi: 8233 }]) }
+    if r.eat("\\") { let xs = r.escape()?; return r.one(false, move xs) }
+    let c = r.peek()
+    if c == '*' || c == '+' || c == '?' || c == '{' { fail r.bad("there is nothing to repeat before a ${std.text.from_scalar(c.to_u32())}") }
+    let x = r.next()
+    r.one(false, [Range { lo: x, hi: x }])
+}
+
+priv fn RegexReader.group(mut r: RegexReader, depth: u64) -> Node fails { Error } {
+    let n: Option<u64> = .None
+    if !r.eat("?:") {
+        if r.eat("?") {
+            for x in ["=", "!", "<=", "<!"] { if r.eat(x) { fail r.bad("there is no lookaround, such as (?$x") } }
+            if r.eat("<") { fail r.bad("there are no names of groups") }
+            fail r.bad("(?${if r.at < r.s.len() { std.text.from_scalar(r.next()) } else { "" }} is not supported, only (?: and (?i)")
+        }
+        r.groups += 1
+        n = .Some(r.groups)
+    }
+    let fold = r.fold
+    let x = r.either(depth + 1)?
+    r.fold = fold
+    if !r.eat(")") { fail r.bad("a ( is never closed") }
+    if n is .Some(i) { .Group { n: i, of: [move x] } } else { x }
+}
+
+priv fn RegexReader.repeat(mut r: RegexReader, move x: Node) -> Node fails { Error } {
+    let min: u64 = 0
+    let max: Option<u64> = .None
+    if r.eat("*") {}
+    else if r.eat("+") { min = 1 }
+    else if r.eat("?") { max = .Some(1) }
+    else if r.eat("{") {
+        min = r.number()?
+        max = .Some(min)
+        if r.eat(",") { max = if r.peek() == '}' { .None } else { .Some(r.number()?) } }
+        if !r.eat("}") { fail r.bad("{ needs numbers, as in {2}, {2,} or {2,3}") }
+        if max is .Some(m) && m < min { fail r.bad("{$min,$m} has its numbers the wrong way round") }
+    } else { return x }
+    let lazy = r.eat("?")
+    if !lazy && r.eat("+") { fail r.bad("possessive repeats, such as *+, are not supported") }
+    let c = r.peek()
+    if c == '*' || c == '+' || c == '?' || c == '{' { fail r.bad("has two repeats in a row: put the first in a (?:...)") }
+    .Repeat { of: [move x], min, max, lazy }
+}
+
+priv fn RegexReader.number(mut r: RegexReader) -> u64 fails { Error } {
+    let from = r.at
+    let n: u64 = 0
+    while std.text.is_ascii_digit(r.peek()) {
+        n = n * 10 + (r.peek() - '0').to_u64()
+        if n > MAX_REGEX { fail r.bad("is too large") }
+        r.at += 1
+    }
+    if r.at == from { fail r.bad("{ needs numbers, as in {2}, {2,} or {2,3}") }
+    n
+}
+
+/// What a `\` before the next character means: one character, or a class such as `\d`.
+priv fn RegexReader.escape(mut r: RegexReader) -> Vec<Range> fails { Error } {
+    if r.at >= r.s.len() { fail r.bad("ends in a \\") }
+    let c = r.next()
+    let class: Vec<Range> = match c {
+        'd' | 'D' => [Range { lo: '0', hi: '9' }],
+        's' | 'S' => [Range { lo: 9, hi: 13 }, Range { lo: ' ', hi: ' ' }],
+        'w' | 'W' => [Range { lo: '0', hi: '9' }, Range { lo: 'A', hi: 'Z' }, Range { lo: '_', hi: '_' }, Range { lo: 'a', hi: 'z' }],
+        _ => {
+            let x: u32 = match c { 't' => 9, 'n' => 10, 'f' => 12, 'r' => 13, _ => c }
+            if x == c && c >= '1' && c <= '9' { fail r.bad("\\${std.text.from_scalar(c)}: there are no backreferences") }
+            if x == c && c < 128 && std.text.is_ascii_alnum(c.to_u8()) { fail r.bad("\\${std.text.from_scalar(c)} is not supported here") }
+            [Range { lo: x, hi: x }]
+        },
+    }
+    if c != 'D' && c != 'S' && c != 'W' { return class }
+    // All the others.
+    let out: Vec<Range> = []
+    let from: u32 = 0
+    for x in class { out.push(Range { lo: from, hi: x.lo - 1 }); from = x.hi + 1 }
+    out.push(Range { lo: from, hi: std.u32.MAX })
+    out
+}
+
+/// `[...]`, from after its `[`.
+priv fn RegexReader.class(mut r: RegexReader) -> Node fails { Error } {
+    let not = r.eat("^")
+    let out: Vec<Range> = []
+    // A ] that comes first is a character.
+    while out.is_empty() || r.peek() != ']' {
+        let xs = r.class_part()?
+        let one = xs.len() == 1 && xs[0].lo == xs[0].hi
+        if one && r.peek() == '-' && r.at + 1 < r.s.len() && r.s.byte(r.at + 1) != ']' {
+            r.at += 1
+            let to = r.class_part()?
+            if to.len() != 1 || to[0].lo != to[0].hi { fail r.bad("a range in a [...] needs single characters") }
+            if to[0].hi < xs[0].lo { fail r.bad("the range ${std.text.from_scalar(xs[0].lo)}-${std.text.from_scalar(to[0].hi)} is backwards") }
+            xs[0].hi = to[0].hi
+        }
+        out.append_move(move xs)
+    }
+    r.at += 1
+    r.one(not, move out)
+}
+
+priv fn RegexReader.class_part(mut r: RegexReader) -> Vec<Range> fails { Error } {
+    if r.at >= r.s.len() { fail r.bad("a [ is never closed") }
+    if r.eat("[") { fail r.bad("a [ in a [...] is not supported: write \\[ for the character") }
+    if r.eat("&&") { fail r.bad("&& in a [...] is not supported") }
+    if r.eat("\\") { return r.escape()? }
+    let c = r.next()
+    [Range { lo: c, hi: c }]
+}
+
+// ---- Compiling ----
+
+/// The program of a pattern. `line` is for its mistakes.
+priv fn compile_regex(pattern: str, line: u64) -> Regex fails { Error } {
+    let r = RegexReader { s: pattern.clone(), at: 0, line, fold: false, groups: 0, sets: [] }
+    let whole = r.either(0)?
+    if r.at < r.s.len() { fail r.bad("has a ) too many") }
+    let code: Vec<Inst> = []
+    let fits = emit(mut code, .Group { n: 0, of: [move whole] }) && put_inst(mut code, .Match)
+    if !fits || code.len() * (r.groups + 1) > MAX_SLOTS { fail r.bad("is too large") }
+    Regex { groups: r.groups, sets: move r.sets, code: move code }
+}
+
+/// Whether `x` can match without taking a character.
+priv fn can_be_empty(x: Node) -> bool {
+    match x {
+        .Empty | .At { .. } => true,
+        .One { .. } => false,
+        .Group { of, .. } | .Row { of } => of.all { y => can_be_empty(y) },
+        .Either { of } => of.any { y => can_be_empty(y) },
+        .Repeat { of, min, .. } => min == 0 || can_be_empty(of[0]),
+    }
+}
+
+/// Adds an instruction. False if there are too many.
+priv fn put_inst(mut code: Vec<Inst>, i: Inst) -> bool { code.push(i); code.len() < MAX_REGEX }
+
+priv fn fork(first: u64, or: u64, lazy: bool) -> Inst { if lazy { .Fork { a: or, b: first } } else { .Fork { a: first, b: or } } }
+
+/// Adds the instructions of `x`, which go on to what is added next. Each node adds at least one, so this ends
+/// when there are too many, and then it is false.
+priv fn emit(mut code: Vec<Inst>, x: Node) -> bool {
+    let next = code.len() + 1
+    match x {
+        .Empty => put_inst(mut code, .Jump { to: next }),
+        .One { set } => put_inst(mut code, .One { set, to: next }),
+        .At { edge } => put_inst(mut code, .At { edge, to: next }),
+        .Group { n, of } => put_inst(mut code, .Save { slot: 2 * n, to: next }) && emit(mut code, of[0]) && { let to = code.len() + 1; put_inst(mut code, .Save { slot: 2 * n + 1, to }) },
+        .Row { of } => { for y in of { if !emit(mut code, y) { return false } }; true },
+        .Either { of } => {
+            let ends: Vec<u64> = []
+            for i in 0..of.len() {
+                let at = code.len()
+                let last = i + 1 == of.len()
+                if !(last || put_inst(mut code, .Match)) || !emit(mut code, of[i]) { return false }
+                if last { break }
+                ends.push(code.len())
+                if !put_inst(mut code, .Match) { return false }
+                code[at] = .Fork { a: at + 1, b: code.len() }
+            }
+            for e in ends { code[e] = .Jump { to: code.len() } }
+            true
+        },
+        .Repeat { of, min, max, lazy } => emit_repeat(mut code, of[0], min, max, lazy),
+    }
+}
+
+priv fn emit_repeat(mut code: Vec<Inst>, x: Node, min: u64, max: Option<u64>, lazy: bool) -> bool {
+    if max == .Some(0) { return emit(mut code, .Empty) }
+    // A turn that takes nothing ends the loop, as in Java. So `x` is there twice: a turn starts in the first
+    // copy, and with its first character it goes over to the second.
+    let twice = max != .Some(1) && can_be_empty(x)
+    // The instructions that go to the end of the loop: a fork before a turn, or a jump after an empty one.
+    let (forks, jumps): (Vec<u64>, Vec<u64>) = ([], [])
+    let turns: u64 = 0
+    while max != .Some(turns) {
+        if turns >= min { forks.push(code.len()); if !put_inst(mut code, .Match) { return false } }
+        let start = code.len()
+        if !emit(mut code, x) { return false }
+        if twice {
+            jumps.push(code.len())
+            if !put_inst(mut code, .Match) { return false }
+            let by = code.len() - start
+            for i in start..start + by - 1 {
+                let copy: Inst = match code[i] {
+                    .One { set, to } => { code[i] = .One { set, to: to + by }; .One { set, to: to + by } },
+                    .At { edge, to } => .At { edge, to: to + by },
+                    .Save { slot, to } => .Save { slot, to: to + by },
+                    .Fork { a, b } => .Fork { a: a + by, b: b + by },
+                    .Jump { to } => .Jump { to: to + by },
+                    .Match => .Match,
+                }
+                if !put_inst(mut code, copy) { return false }
+            }
+        }
+        turns += 1
+        if max is .None && turns >= min {
+            let end = code.len() + 1
+            if !put_inst(mut code, fork(start, end, lazy)) { return false }
+            break
+        }
+    }
+    for i in forks { code[i] = fork(i + 1, code.len(), lazy) }
+    for i in jumps { code[i] = .Jump { to: code.len() } }
+    true
+}
+
+// ---- Matching ----
+
+priv fn Chars.has(x: Chars, c: u32) -> bool {
+    let letter = c < 128 && std.text.is_ascii_alpha(c.to_u8())
+    let other: u32 = if x.fold && letter { c ^ 32 } else { c }
+    for r in x.ranges { if (r.lo <= c && c <= r.hi) || (r.lo <= other && other <= r.hi) { return !x.not } }
+    x.not
+}
+
+priv fn is_word_at(s: str, at: u64) -> bool { at < s.len() && (s.byte(at) == '_' || std.text.is_ascii_alnum(s.byte(at))) }
+
+/// Whether byte `at` of `s` is at `edge`.
+priv fn is_at(s: str, at: u64, edge: Edge) -> bool {
+    match edge {
+        .Start => at == 0,
+        // The end is also before a last end of line, but not inside of `\r\n`.
+        .End => {
+            let left = s.len() - at
+            left == 0 || (left <= 3 && !(at > 0 && s.byte(at) == '\n' && s.byte(at - 1) == '\r') && ["\n", "\r\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"].any({ x => x.len() == left && s.matches_at(at, x) }))
+        },
+        .Word => (at > 0 && is_word_at(s, at - 1)) != is_word_at(s, at),
+        .NoWord => (at > 0 && is_word_at(s, at - 1)) == is_word_at(s, at),
+    }
+}
+
+/// The ways to match that are alive at one place of the text, the preferred first. `ats` has the slots of
+/// all of them in turn.
+priv struct Threads { pcs: Vec<u64>, ats: Vec<u64> }
+
+/// `seen[pc]` is the last round in which a thread came to `pc`: only the first one goes on from there.
+priv struct Search { slots: u64, seen: Vec<u64>, round: u64, work: u64, stack: Vec<(u64, u64, u64)> }
+
+/// Follows a thread from `pc` to the instructions that take a character, and adds those to `out`.
+priv fn follow(mut f: Search, re: Regex, s: str, at: u64, pc: u64, mut ats: Vec<u64>, mut out: Threads) {
+    // An instruction to go to, or a slot to put back to what it was.
+    f.stack.push((pc, UNSET, 0))
+    while f.stack.try_pop() is .Some((i, slot, old)) {
+        if slot != UNSET { ats[slot] = old; continue }
+        if f.seen[i] == f.round { continue }
+        f.seen[i] = f.round
+        f.work += 1
+        match re.code[i] {
+            .Jump { to } => f.stack.push((to, UNSET, 0)),
+            .Fork { a, b } => { f.stack.push((b, UNSET, 0)); f.stack.push((a, UNSET, 0)) },
+            .Save { slot: k, to } => {
+                if k < f.slots { f.stack.push((0, k, ats[k])); ats[k] = at }
+                f.stack.push((to, UNSET, 0))
+            },
+            .At { edge, to } => if is_at(s, at, edge) { f.stack.push((to, UNSET, 0)) },
+            .One { .. } | .Match => {
+                out.pcs.push(i)
+                for k in 0..f.slots { out.ats.push(ats[k]) }
+                f.work += f.slots
+            },
+        }
+    }
+}
+
+/// The first match of `re` in `s` from byte `from` on: where each group starts and ends, for as many of these
+/// as `slots`. `whole`: only a match of all of `s`.
+priv fn find(re: Regex, s: str, from: u64, whole: bool, slots: u64, mut m: Meter) -> Option<Vec<u64>> fails { Error } {
+    let f = Search { slots, seen: Vec.filled(re.code.len(), 0), round: 1, work: re.code.len(), stack: [] }
+    let (now, next): (Threads, Threads) = (Threads { pcs: [], ats: [] }, Threads { pcs: [], ats: [] })
+    let ats: Vec<u64> = Vec.filled(slots, UNSET)
+    let best: Option<Vec<u64>> = .None
+    let at = from
+    loop {
+        if best is .None && (at == from || !whole) {
+            for k in 0..slots { ats[k] = UNSET }
+            follow(mut f, re, s, at, 0, mut ats, mut now)
+        }
+        if now.pcs.is_empty() && (whole || best is .Some(_)) { break }
+        let d = std.text.decode_char_bounded(s, at, s.len())
+        f.round += 1
+        for t in 0..now.pcs.len() {
+            match re.code[now.pcs[t]] {
+                .One { set, to } => {
+                    f.work += re.sets[set].ranges.len()
+                    if d.len == 0 || !re.sets[set].has(d.c) { continue }
+                    for k in 0..slots { ats[k] = now.ats[t * slots + k] }
+                    follow(mut f, re, s, at + d.len, to, mut ats, mut next)
+                },
+                // Those after it are not preferred.
+                .Match => if !whole || at == s.len() { best = .Some(now.ats.slice(t * slots, (t + 1) * slots)); break },
+                _ => (),
+            }
+        }
+        if at == s.len() || (best is .Some(_) && slots == 0) { break }
+        at += d.len
+        std.mem.swap(mut now, mut next)
+        next.pcs.truncate(0)
+        next.ats.truncate(0)
+        spend(mut m, f.work / 64)?
+        f.work %= 64
+    }
+    spend(mut m, f.work / 64 + 1)?
+    best
+}
+
+/// What `re-find`, `re-matches` and `re-seq` give: a text, or a list with the groups if there are any, and nil
+/// without a match. As a `test`, whether there is one.
+priv fn apply_regex(re: Regex, name: str, s: str, test_only: bool, line: u64, mut m: Meter) -> Cell fails { Error } {
+    let out: Vec<Cell> = []
+    let from: u64 = 0
+    let size: u64 = 0
+    while from <= s.len() {
+        let .Some(ats) = find(re, s, from, name == "re-matches", if test_only { 0 } else { 2 * re.groups + 2 }, mut m)? else { break }
+        if test_only { return .Bool { b: true } }
+        let more: u64 = 0
+        for n in 0..re.groups + 1 { more += 1 + if ats[2 * n] == UNSET { 0 } else { ats[2 * n + 1] - ats[2 * n] } }
+        size += more
+        if size > MAX_SIZE { fail bad(line, "($name) makes a value that is too large") }
+        spend(mut m, more / 64)?
+        let parts: Vec<Cell> = []
+        for n in 0..re.groups + 1 { parts.push(if ats[2 * n] == UNSET { .Nil } else { .Text { s: s[ats[2 * n]..ats[2 * n + 1]].clone() } }) }
+        let got: Cell = if re.groups == 0 { parts[0].clone() } else { .List { items: parts } }
+        if name != "re-seq" { return got }
+        out.push(got)
+        // After an empty match the search goes on one character later.
+        from = if ats[1] > ats[0] { ats[1] } else if ats[1] < s.len() { ats[1] + std.text.scalar_len(s.byte(ats[1])) } else { s.len() + 1 }
+    }
+    if test_only { .Bool { b: false } } else if out.is_empty() { .Nil } else { .List { items: out } }
+}

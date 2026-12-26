@@ -9,6 +9,8 @@ priv enum Form {
     Decimal { d: Decimal },
     Instant { ms: i64 },
     Text { s: str },
+    /// `#"..."`, with its backslashes.
+    Regex { s: str },
     /// Without its colon.
     Keyword { s: str },
     Symbol { s: str },
@@ -61,7 +63,8 @@ priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
         if items.len() % 2 == 1 { fail bad(line, "a map has a key without a value") }
         return .Dict { line, items }
     }
-    if c == '"' { return .Text { s: r.string()? } }
+    if c == '"' { return .Text { s: r.string(false)? } }
+    if r.text.matches_at(r.at, "#\"") { r.at += 1; return .Regex { s: r.string(true)? } }
     if c == ')' || c == ']' || c == '}' { fail bad(line, "there is a closing bracket too many, or of the wrong kind") }
     let from = r.at
     while r.at < r.text.len() && !is_end(r.peek()) { r.at += 1 }
@@ -69,7 +72,7 @@ priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
     if word == "#inst" {
         r.skip()
         if r.peek() != '"' { fail bad(r.line, "#inst needs a text") }
-        let s = r.string()?
+        let s = r.string(false)?
         return try { .Instant { ms: parse_instant(s)? } } catch { _ => fail bad(line, "#inst \"$s\" is not a date, or a date and a time with Z or an offset, to the millisecond") }
     }
     if c == '#' || c == '\\' || c == '\'' || c == '`' || c == '@' || c == '^' || c == '~' {
@@ -104,7 +107,8 @@ priv fn Reader.items(mut r: Reader, close: u8, line: u64, depth: u64) -> Vec<For
     }
 }
 
-priv fn Reader.string(mut r: Reader) -> str fails { Error } {
+/// `raw`: a backslash stays, and so does what follows it.
+priv fn Reader.string(mut r: Reader, raw: bool) -> str fails { Error } {
     let line = r.line
     let out = ""
     r.at += 1
@@ -114,6 +118,7 @@ priv fn Reader.string(mut r: Reader) -> str fails { Error } {
         let c = r.peek()
         if c == '\n' { r.line += 1 }
         if c != '"' && c != '\\' { r.at += 1; continue }
+        if raw && c == '\\' { r.at += 1; if r.peek() == '"' || r.peek() == '\\' { r.at += 1 }; continue }
         out.push(r.text[from..r.at])
         r.at += 1
         if c == '"' { return out }

@@ -86,7 +86,8 @@ priv enum Step {
     /// `tys` is the kind of what the rows have in each place.
     Row { src: u64, at: Vec<Term>, tys: Vec<Ty> },
     Call { rule: u64, args: Vec<Term>, neg: bool },
-    Fn { name: str, src: u64, attrs: Vec<u64>, sub: u64, args: Vec<Term>, out: Out },
+    /// `gives` is what is known of the kind of the result.
+    Fn { name: str, src: u64, attrs: Vec<u64>, sub: u64, args: Vec<Term>, gives: Ty, out: Out },
 }
 
 /// `never`: it names an entity that isn't there. `fails`: it can end the query with an error.
@@ -131,6 +132,8 @@ priv struct Program {
     plans: Vec<Plan>,
     shapes: Map<Shape, u64>,
     subs: Vec<Program>,
+    /// The patterns that are written in the query.
+    regexes: Map<str, Regex>,
     inputs: Vec<Out>,
     elems: Vec<Elem>,
     form: FindShape,
@@ -157,6 +160,7 @@ priv struct Compiler {
     made: Map<str, u64>,
     rules: Vec<Pred>,
     subs: Vec<Program>,
+    regexes: Map<str, Regex>,
     /// The rules being compiled, and those around the query that this one is in.
     doing: Vec<str>,
     around: Vec<str>,
@@ -305,6 +309,7 @@ priv fn plain(f: Form, line: u64) -> Cell fails { Error } {
             .List { items: out }
         },
         .Symbol { s } => fail bad(line, "$s means nothing here"),
+        .Regex { s } => fail bad(line, "#${std.text.fmt_quoted(s)} can stand here only as the pattern of re-find, re-matches, re-seq or re-pattern"),
         _ => fail bad(line, "a list or a map can't be a value here"),
     }
 }
@@ -345,17 +350,31 @@ priv fn binding(mut vars: Vec<str>, f: Form, line: u64) -> Out fails { Error } {
 }
 
 /// The least and most arguments of a function, the kind of them, the kind of its result, and whether it
-/// is a test.
+/// is a test. See `arg_kind` too.
 priv fn signature(name: str) -> Option<(u64, u64, Ty, Ty, bool)> {
-    let text: Ty = .Is { k: .Text }
+    let (int, text, truth): (Ty, Ty, Ty) = (.Is { k: .Int }, .Is { k: .Text }, .Is { k: .Bool })
+    let many: u64 = std.u64.MAX
     match name {
-        "=" | "!=" | "<" | "<=" | ">" | ">=" => .Some((2, 2, .Any, .Is { k: .Bool }, true)),
-        "starts-with?" | "ends-with?" | "includes?" => .Some((2, 2, text, .Is { k: .Bool }, true)),
-        "+" | "-" | "*" | "/" | "quot" | "rem" | "mod" => .Some((2, 2, .Number, .Number, false)),
-        "inc" | "dec" => .Some((1, 1, .Number, .Number, false)),
-        "lower-case" | "upper-case" => .Some((1, 1, text, text, false)),
-        "str" => .Some((1, 99, .Any, text, false)),
-        "tuple" => .Some((1, 99, .Any, .Any, false)),
+        "=" | "!=" | "<" | "<=" | ">" | ">=" => .Some((2, many, .Any, truth, true)),
+        "starts-with?" | "ends-with?" | "includes?" => .Some((2, 2, text, truth, true)),
+        "blank?" => .Some((1, 1, text, truth, true)),
+        "even?" | "odd?" => .Some((1, 1, int, truth, true)),
+        "zero?" | "pos?" | "neg?" => .Some((1, 1, .Number, truth, true)),
+        "string?" | "int?" | "number?" | "boolean?" => .Some((1, 1, .Any, truth, true)),
+        // As a test they are true or false, and else they give the match.
+        "re-find" | "re-matches" => .Some((2, 2, text, .Any, true)),
+        "re-seq" => .Some((2, 2, text, .Any, false)),
+        "+" | "-" | "*" | "min" | "max" => .Some((1, many, .Number, .Number, false)),
+        "/" => .Some((2, many, .Number, .Number, false)),
+        "quot" | "rem" | "mod" => .Some((2, 2, .Number, .Number, false)),
+        "inc" | "dec" | "abs" => .Some((1, 1, .Number, .Number, false)),
+        "lower-case" | "upper-case" | "trim" | "re-pattern" => .Some((1, 1, text, text, false)),
+        "subs" => .Some((2, 3, text, text, false)),
+        "join" => .Some((2, 2, text, text, false)),
+        "replace" => .Some((3, 3, text, text, false)),
+        "count" => .Some((1, 1, .Any, int, false)),
+        "str" => .Some((1, many, .Any, text, false)),
+        "tuple" => .Some((1, many, .Any, .Any, false)),
         "identity" | "untuple" | "ground" => .Some((1, 1, .Any, .Any, false)),
         _ => .None,
     }
@@ -374,15 +393,36 @@ priv fn makes(name: str, x: Kind, y: Kind) -> Option<Kind> {
     }
 }
 
-/// The same for what is known of the kinds. `Open` if no kinds fit.
+/// The kinds that `name` can make of arguments of which this is known. `Open` if no kinds fit.
 priv fn makes_of(name: str, args: Vec<Ty>) -> Ty {
+    let picks = name == "min" || name == "max"
+    let can: Vec<Vec<Kind>> = []
+    for t in args { let ks: Vec<Kind> = []; for k in NUMBERS { if !clash(t, .Is { k }) { ks.push(k) } }; can.push(ks) }
+    if name == "abs" || name == "zero?" || name == "pos?" || name == "neg?" { can[0] = can[0].filter { k => k != .Instant } }
+    // As when it runs: `(- x)` is `0 - x`, and `(inc x)` is `x + 1`.
+    if args.len() == 1 && (name == "+" || name == "-" || name == "*") { can = [[.Int], can[0].clone()] }
+    if name == "inc" || name == "dec" { can.push([.Int]) }
+    let acc = can[0].clone()
+    for n in 1..can.len() {
+        let next: Vec<Kind> = []
+        for x in acc { for y in can[n] {
+            // The least of 1 and 0.5 is of the kind that it had.
+            if picks { if x == y || (x != .Instant && y != .Instant) { next.push(x); next.push(y) } } else if makes(name, x, y) is .Some(k) { next.push(k) }
+        } }
+        acc = move next
+    }
     let out: Ty = .Open
-    let second: Ty = if args.len() > 1 { args[1] } else { .Is { k: .Int } }
-    for x in NUMBERS { for y in NUMBERS {
-        if !clash(args[0], .Is { k: x }) && !clash(second, .Is { k: y }) && makes(name, x, y) is .Some(k) { out = both(out, .Is { k }) }
-    } }
+    for k in acc { out = both(out, .Is { k }) }
     out
 }
+
+/// The kind of argument `i`, if they are not all of the kind in the signature.
+priv fn arg_kind(name: str, i: u64, all: Ty) -> Ty {
+    if i == 0 { all } else if name == "subs" { .Is { k: .Int } } else if name == "join" { .Any } else { all }
+}
+
+/// Whether the first argument is a pattern.
+priv fn is_regex_fn(name: str) -> bool { name == "re-find" || name == "re-matches" || name == "re-seq" || name == "re-pattern" }
 
 /// Compiles the clauses `forms`. `head` is what comes from outside: each clause can use it, and a `not`
 /// shares it. `own` is the database that `$` means here.
@@ -575,7 +615,7 @@ priv fn read_defs(f: Form) -> Vec<Def> fails { Error } {
 /// `[(f x y)]` or `[(f x y) binding]`.
 priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, call: Vec<Form>, items: Vec<Form>, own: Option<u64>, line: u64) -> Clause fails { Error } {
     let full = if call.is_empty() { "" } else { symbol(call[0]) }
-    let name = if full.starts_with("clojure.string/") { full["clojure.string/".len()..full.len()].clone() } else { full }
+    let name = if full == "not=" { "!=" } else if full.starts_with("clojure.string/") { full["clojure.string/".len()..full.len()].clone() } else { full }
     if items.len() > 2 { fail bad(line, "($name) has more than one binding") }
     let args: Vec<Term> = []
     let attrs: Vec<u64> = []
@@ -584,6 +624,7 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
     let never = false
     let fails = true
     let tests = false
+    let gives: Ty = .Any
     let rest = call.slice(1, call.len())
     if name == "q" {
         if rest.is_empty() { fail bad(line, "(q) needs a query") }
@@ -625,20 +666,28 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
         tests = name == "missing?"
         fails = false
     } else {
-        let .Some((least, most, _, _, is_test)) = signature(name) else { fail bad(line, "there is no function ($full)") }
-        if rest.len() < least || rest.len() > most { fail bad(line, "($name) takes $least arguments, and has ${rest.len()}") }
-        for f in rest { args.push(arg_term(mut vars, f, line)?) }
+        let .Some((least, most, _, result, is_test)) = signature(name) else { fail bad(line, "there is no function ($full)") }
+        if rest.len() < least || rest.len() > most { fail bad(line, "($name) takes ${if least == most { "$least" } else if most == std.u64.MAX { "at least $least" } else { "$least to $most" }} arguments, and has ${rest.len()}") }
+        gives = result
+        for i in 0..rest.len() {
+            args.push(if i == 0 && is_regex_fn(name) && rest[0] is .Regex { s } { .Const { c: .Text { s: s.clone() } } } else { arg_term(mut vars, rest[i], line)? })
+        }
+        if is_regex_fn(name) && args[0] is .Const { c: .Text { s } } {
+            let re = compile_regex(s, line)?
+            if name != "re-seq" && re.groups == 0 { gives = .Is { k: .Text } }
+            c.regexes.insert(s.clone(), move re)
+        }
         if name == "ground" && !(args[0] is .Const { .. }) { fail bad(line, "(ground) takes a constant") }
         tests = is_test
         // The others can't fail either, if the kinds of their arguments are known. See `settle`.
-        fails = !["=", "!=", "str", "tuple", "identity", "ground"].any({ x => x == name })
+        fails = !["=", "!=", "str", "tuple", "identity", "ground", "string?", "int?", "number?", "boolean?"].any({ x => x == name })
     }
     for a in args { if a is .Any { fail bad(line, "($name) can't take _") } }
     let out: Out = if items.len() == 2 { binding(mut vars, items[1], line)? } else { .Test }
     if out is .Test && !tests { fail bad(line, "the result of ($name) goes nowhere: add a variable after it") }
     // Taking a result apart can fail: it may have another shape.
     if !(out is .Test) && !(out is .One { .. }) { fails = true }
-    Clause { line, step: .Fn { name, src, attrs, sub, args, out }, never, fails }
+    Clause { line, step: .Fn { name, src, attrs, sub, args, gives, out }, never, fails }
 }
 
 /// The variables that a result goes to.
@@ -663,10 +712,10 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) 
         .Time { t, at, .. } => { out.push((t.clone(), .Is { k: .Int })); out.push((at.clone(), .Is { k: .Instant })) },
         .Row { at, tys, .. } => for i in 0..at.len() { out.push((at[i].clone(), tys[i])) },
         .Call { rule, args, .. } => for i in 0..args.len() { out.push((args[i].clone(), rules[rule].tys[i])) },
-        .Fn { name, src, attrs, args, out: to, .. } => {
-            let (arg, res): (Ty, Ty) = if signature(name) is .Some(s) { (s.2, s.3) } else { (.Any, .Any) }
-            for i in 0..args.len() { out.push((args[i].clone(), if !attrs.is_empty() && i == 0 { .Is { k: .Ref } } else { arg })) }
-            if res == .Number { res = makes_of(name, args.map { a => term_ty(ks, a) }) }
+        .Fn { name, src, attrs, args, gives, out: to, .. } => {
+            let arg: Ty = if signature(name) is .Some(s) { s.2 } else { .Any }
+            let res = if gives == .Number { makes_of(name, args.map { a => term_ty(ks, a) }) } else { gives }
+            for i in 0..args.len() { out.push((args[i].clone(), if !attrs.is_empty() && i == 0 { .Is { k: .Ref } } else { arg_kind(name, i, arg) })) }
             if name == "get-else" {
                 let k = dbs[src].attrs[attrs[0]].kind
                 res = if args[1] is .Const { c } && c.kind() == .Some(k) { .Is { k } } else { .Any }
@@ -843,28 +892,32 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                         }
                     }
                     cl.step = .Call { rule, args: fixed, neg }
-                } else if cl.step is .Fn { name, src, attrs, sub, args, out } && signature(name) is .Some(sig) {
+                } else if cl.step is .Fn { name, src, attrs, sub, args, gives, out } && signature(name) is .Some(sig) {
                     let fixed: Vec<Term> = []
-                    let first: Ty = term_ty(ks, args[0])
                     let compares = ["=", "!=", "<", "<=", ">", ">="].any({ x => x == name })
-                    // An entity can be compared with a number that is written in the query.
-                    if compares && args[0] is .Const { .. } { first = term_ty(ks, args[1]) }
-                    for a in args {
-                        let want: Ty = if compares { first } else { sig.2 }
+                    // What is compared has one kind: that of the first variable that has one. An entity can be
+                    // compared with a number that is written in the query.
+                    let first: Ty = term_ty(ks, args[args.len() - 1])
+                    for a in args { if a is .Var { i: v } && is_one(ks[v]) { first = ks[v]; break } }
+                    for n in 0..args.len() {
+                        let a = args[n].clone()
+                        let have = term_ty(ks, a)
+                        if have is .Is { k } && (name == "count" && k != .Text || name == "join" && n == 1) { fail bad(cl.line, "($name) takes ${if name == "count" { "a text or a list" } else { "a list" }}, and gets ${kind_word(k)}") }
+                        let want: Ty = if compares { first } else if name == "count" { have } else { arg_kind(name, n, sig.2) }
                         // A whole number can be compared with a decimal or a mean, and a decimal stays what it is.
-                        let mixed = compares && has_size(want) && has_size(term_ty(ks, a))
+                        let mixed = compares && has_size(want) && has_size(have)
                         fixed.push(if mixed { a.clone() } else { settled(a, want, cl.line)? })
-                        let have = term_ty(ks, fixed[fixed.len() - 1])
+                        have = term_ty(ks, fixed[n])
                         if a is .Var { i: v } && !sure[v] { typed = false }
                         if !(want is .Is { .. }) || !(have is .Is { .. }) { typed = false }
                         if !mixed && clash(have, want) { fail bad(cl.line, "($name) compares ${word_of(want)} with ${word_of(have)}, which are never equal") }
                     }
-                    if sig.3 == .Number && makes_of(name, fixed.map { a => term_ty(ks, a) }) == .Open {
+                    if sig.2 == .Number && makes_of(name, fixed.map { a => term_ty(ks, a) }) == .Open {
                         fail bad(cl.line, "($name) can't take ${std.text.join(fixed.map({ a => word_of(term_ty(ks, a)) }), " and ")}")
                     }
-                    let safe = compares || sig.2 == (.Is { k: .Text })
+                    let safe = if is_regex_fn(name) { args[0] is .Const { .. } } else { sig.4 || ["lower-case", "upper-case", "trim", "count"].any({ x => x == name }) }
                     if typed && safe && (out is .Test || out is .One { .. }) { cl.fails = false }
-                    cl.step = .Fn { name: name.clone(), src, attrs: attrs.clone(), sub, args: fixed, out: out.clone() }
+                    cl.step = .Fn { name: name.clone(), src, attrs: attrs.clone(), sub, args: fixed, gives, out: out.clone() }
                 }
                 rules[r].bodies[j].clauses[i] = move cl
             }
@@ -893,8 +946,12 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
         for r in 0..rules.len() { for j in 0..rules[r].bodies.len() { for i in 0..rules[r].bodies[j].clauses.len() {
             let cl = rules[r].bodies[j].clauses[i].clone()
             let b = rules[r].bodies[j].clone()
-            for v in computed_vars(rules, dbs, cl, kinds(rules, dbs, b)) {
-                if rank(b.tys[v]) >= 2 || !b.names[v].is_empty() { rules[r].bodies[j].clauses[i].fails = true }
+            // The place of a result comes last. If its kind is fixed, only a name of an attribute can be refused.
+            let known = kinds(rules, dbs, b)
+            let ps = places(rules, dbs, cl, known)
+            let fixed = cl.step is .Fn { .. } && !ps.is_empty() && ps[ps.len() - 1].1 is .Is { .. }
+            for v in computed_vars(rules, dbs, cl, known) {
+                if (rank(b.tys[v]) >= 2 && !fixed) || !b.names[v].is_empty() { rules[r].bodies[j].clauses[i].fails = true }
                 for h in 0..b.head.len() { if b.head[h] == v && !rules[r].computed[h] { rules[r].computed[h] = true; news = true } }
             }
         } } }
@@ -1150,7 +1207,7 @@ priv fn number(parts: Map<str, Vec<Form>>, name: str, or: u64, line: u64) -> u64
 priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, around: Option<Vec<str>>) -> Program fails { Error } {
     let line = line_of(f, or_line)
     let parts = query_parts(f, line)?
-    let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], doing: [], around: around.clone() ?? [] }
+    let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], regexes: Map.new(), doing: [], around: around.clone() ?? [] }
     if (around is .Some(_)) && parts.contains("max-rows") { fail bad(line, "only the outer query has :max-rows") }
     let ins: Vec<Form> = names_in(parts)
     if ins.len() != given.len() { fail bad(line, ":in names ${ins.len()} things, and ${given.len()} are given") }
@@ -1235,7 +1292,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, 
         order.push((i, false))
     }
     Program {
-        rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, inputs, elems, form, keys, order,
+        rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, inputs, elems, form, keys, order,
         offset: number(parts, "offset", 0, line)?, limit: number(parts, "limit", std.u64.MAX, line)?,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
@@ -1294,6 +1351,8 @@ priv struct Engine {
     /// The goals being solved, and those that are solved to the end.
     open: Map<Goal, u64>,
     done: Map<Goal, u64>,
+    /// The patterns that are not written in the query.
+    regexes: Map<str, Regex>,
 }
 
 /// The value of `t` in `row`, or nil.
@@ -1493,7 +1552,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
             .Fact { src, .. } => for r in rows { let n = next.len(); match_facts(dbs[src], cl.step, r, mut next); spend(mut m, next.len() - n)? },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next); spend(mut m, next.len() - n + 1)? },
             .Row { src, .. } => for r in rows { match_rows(dbs[src], cl.step, r, mut m, mut next)? },
-            .Fn { name, src, attrs, sub, args, out } => {
+            .Fn { name, src, attrs, sub, args, out, .. } => {
                 let known: Map<Vec<Cell>, Cell> = Map.new()
                 for r in rows {
                     let xs: Vec<Cell> = args.map { t => value_in(r, t) }
@@ -1506,9 +1565,28 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                     if name == "q" {
                         if !known.contains(xs) { known.insert(xs.clone(), run_program(p.subs[sub], dbs, xs, mut m)?) }
                         if known.get_view(xs) is .Some(c) { bind(clean, out, c, cl.line, mut got)? }
+                    } else if is_regex_fn(name) {
+                        let .Text { s: pattern } = xs[0] else { fail bad(cl.line, "($name) takes texts, and got ${xs[0]}") }
+                        let known_re: Option<view Regex> = p.regexes.get_view(pattern)
+                        if known_re is .None {
+                            if !e.regexes.contains(pattern) {
+                                spend(mut m, pattern.len())?
+                                let made = compile_regex(pattern, cl.line)?
+                                spend(mut m, made.code.len())?
+                                e.regexes.insert(pattern.clone(), move made)
+                            }
+                            known_re = e.regexes.get_view(pattern)
+                        }
+                        let .Some(re) = known_re else { continue }
+                        let c = xs[0].clone()
+                        if name != "re-pattern" {
+                            let .Text { s } = xs[1] else { fail bad(cl.line, "($name) takes texts, and got ${xs[1]}") }
+                            c = apply_regex(re, name, s, out is .Test, cl.line, mut m)?
+                        }
+                        bind(clean, out, c, cl.line, mut got)?
                     } else {
                         let c = apply_fn(dbs, name, src, attrs, xs, cl.line)?
-                        if name == "str" || name == "tuple" {
+                        if ["str", "tuple", "join", "replace", "subs"].any({ x => x == name }) {
                             let size = weigh(c, 0)
                             if size > MAX_SIZE { fail bad(cl.line, "($name) makes a value that is too large") }
                             spend(mut m, size / 64)?
@@ -1569,13 +1647,16 @@ priv fn real(c: Cell) -> f64 { match c { .Int { n } => n.to_f64(), .Decimal { d 
 
 priv fn as_real(c: Cell) -> Cell { if (c is .Int { .. }) || (c is .Decimal { .. }) { .Real { x: real(c) } } else { c.clone() } }
 
+
+priv fn has_number(c: Cell) -> bool { c is .Int { .. } || c is .Decimal { .. } || c is .Real { .. } }
+
+/// For `=` and the orders.
 priv fn compare(name: str, a: Cell, b: Cell, line: u64) -> bool fails { Error } {
     let (x, y) = (a.clone(), b.clone())
     if a is .Decimal { .. } || b is .Decimal { .. } { x = as_decimal(a); y = as_decimal(b) }
     // A mean from an inner query can be compared with a number.
     if a is .Real { .. } || b is .Real { .. } { x = as_real(a); y = as_real(b) }
     if name == "=" { return x == y }
-    if name == "!=" { return x != y }
     let same = x.kind() == y.kind() && (x.kind() is .Some(_) || (x is .Real { .. } && y is .Real { .. }))
     if !same { fail bad(line, "($name) can't compare $a with $b") }
     let o = std.Ord.cmp(x, y)
@@ -1585,9 +1666,66 @@ priv fn compare(name: str, a: Cell, b: Cell, line: u64) -> bool fails { Error } 
 /// A whole number, or the milliseconds of an instant.
 priv fn count_of(c: Cell) -> Option<i64> { match c { .Int { n } => .Some(n), .Instant { ms } => .Some(ms), _ => .None } }
 
+/// The byte where character `n` of `s` starts. A character is a Unicode code point.
+priv fn byte_of(s: str, n: i64) -> Option<u64> {
+    let (at, left): (u64, i64) = (0, n)
+    while left > 0 && at < s.len() { at += std.text.scalar_len(s.byte(at)); left -= 1 }
+    if left == 0 { .Some(at) } else { .None }
+}
+
+/// `s` without the white space at both ends: what Java's `Character.isWhitespace` says, as in Clojure.
+priv fn trimmed(s: str) -> str {
+    let (from, to): (u64, u64) = (s.len(), 0)
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let fixed = c == 133 || c == 160 || c == 8199 || c == 8239
+        if !(std.text.is_whitespace(d.c) && !fixed) && !(c >= 28 && c <= 31) { if to == 0 { from = at }; to = at + d.len }
+        at += d.len
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
 priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs: Vec<Cell>, line: u64) -> Cell fails { Error } {
+    let numbers = xs.all { x => has_number(x) }
+    let times = xs.all { x => x is .Instant { .. } }
     match name {
-        "=" | "!=" | "<" | "<=" | ">" | ">=" => return .Bool { b: compare(name, xs[0], xs[1], line)? },
+        "=" | "!=" | "<" | "<=" | ">" | ">=" => {
+            // Each pair is looked at, so that a mistake in a later one shows.
+            let all = true
+            for i in 1..xs.len() { if !compare(if name == "!=" { "=" } else { name }, xs[i - 1], xs[i], line)? { all = false } }
+            return .Bool { b: all != (name == "!=") }
+        },
+        // Two at a time. `(- x)` is `0 - x`.
+        "+" | "-" | "*" | "/" if xs.len() != 2 => {
+            let from: u64 = if xs.len() > 1 { 1 } else { 0 }
+            let acc: Cell = if from == 1 { xs[0].clone() } else { .Int { n: if name == "*" { 1 } else { 0 } } }
+            for i in from..xs.len() { acc = apply_fn(dbs, name, src, attrs, [acc, xs[i].clone()], line)? }
+            return acc
+        },
+        "min" | "max" | "abs" | "zero?" | "pos?" | "neg?" if !numbers && !(times && (name == "min" || name == "max")) => fail bad(line, "($name) takes numbers, and got $xs"),
+        "min" | "max" => {
+            let best = xs[0].clone()
+            for x in xs {
+                if compare(if name == "min" { "<" } else { ">" }, x, best, line)? { best = x.clone() }
+            }
+            return best
+        },
+        "abs" => return if compare("<", xs[0], .Int { n: 0 }, line)? { apply_fn(dbs, "-", src, attrs, xs, line)? } else { xs[0].clone() },
+        "zero?" | "pos?" | "neg?" => {
+            let (neg, pos) = (compare("<", xs[0], .Int { n: 0 }, line)?, compare(">", xs[0], .Int { n: 0 }, line)?)
+            return .Bool { b: if name == "neg?" { neg } else if name == "pos?" { pos } else { !neg && !pos } }
+        },
+        "string?" => return .Bool { b: xs[0] is .Text { .. } },
+        "boolean?" => return .Bool { b: xs[0] is .Bool { .. } },
+        "int?" => return .Bool { b: xs[0] is .Int { .. } },
+        "number?" => return .Bool { b: has_number(xs[0]) },
+        "count" => match xs[0] {
+            .Text { s } => return .Int { n: std.text.char_count(s).to_i64() },
+            .List { items } => return .Int { n: items.len().to_i64() },
+            _ => fail bad(line, "(count) takes a text or a list, and got ${xs[0]}"),
+        },
         "ground" | "identity" => return xs[0].clone(),
         "tuple" => return .List { items: xs.clone() },
         "untuple" => { if xs[0] is .List { .. } { return xs[0].clone() }; fail bad(line, "(untuple) takes a tuple, and got ${xs[0]}") },
@@ -1608,12 +1746,32 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
     if xs[0] is .Text { s: a } {
         if name == "lower-case" { return .Text { s: std.text.lower(a) } }
         if name == "upper-case" { return .Text { s: std.text.upper(a) } }
+        if name == "trim" { return .Text { s: trimmed(a) } }
+        if name == "blank?" { return .Bool { b: trimmed(a).is_empty() } }
+        if name == "subs" && xs[1] is .Int { n } {
+            let to: Option<u64> = if xs.len() == 2 { .Some(a.len()) } else if xs[2] is .Int { n: k } { byte_of(a, k) } else { fail bad(line, "(subs) can't take $xs") }
+            if byte_of(a, n) is .Some(i) && to is .Some(j) && i <= j { return .Text { s: a[i..j].clone() } }
+            fail bad(line, "(subs) goes from ${xs[1]}${if xs.len() == 3 { " to ${xs[2]}" } else { "" }}, which is out of range: the text has ${std.text.char_count(a)} characters")
+        }
+        if name == "join" {
+            let .List { items } = xs[1] else { fail bad(line, "(join) takes a list, and got ${xs[1]}") }
+            if a.len() * items.len() > MAX_SIZE { fail bad(line, "(join) makes a value that is too large") }
+            // As in Clojure, nil is no text.
+            let parts: Vec<str> = items.map { x => match x { .Text { s } => s.clone(), .Nil => "", _ => "$x" } }
+            return .Text { s: std.text.join(parts, a) }
+        }
+        if name == "replace" && xs[1] is .Text { s: old } && xs[2] is .Text { s: new } {
+            if old.is_empty() { fail bad(line, "(replace) needs a text to look for, and got an empty one") }
+            if a.count(old) * new.len() > MAX_SIZE { fail bad(line, "(replace) makes a value that is too large") }
+            return .Text { s: a.replace(old, new) }
+        }
         if xs.len() == 2 && xs[1] is .Text { s: b } {
             if name == "starts-with?" { return .Bool { b: a.starts_with(b) } }
             if name == "ends-with?" { return .Bool { b: a.ends_with(b) } }
             if name == "includes?" { return .Bool { b: a.contains(b) } }
         }
     }
+    if xs[0] is .Int { n } && (name == "even?" || name == "odd?") { return .Bool { b: (n % 2 == 0) == (name == "even?") } }
     let y: Cell = if xs.len() == 2 { xs[1].clone() } else { .Int { n: 1 } }
     let made: Option<Kind> = if xs[0].kind() is .Some(k) && y.kind() is .Some(l) { makes(name, k, l) } else { .None }
     if as_decimal(xs[0]) is .Decimal { d: a } && as_decimal(y) is .Decimal { d: b } && made == .Some(.Decimal) {
@@ -1701,7 +1859,7 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         rows = move next
     }
     for r in rows { for i in 0..r.len() { if r[i] != .Nil { admit(dbs, main, i, main.tys[i], r[i], main.line)? } } }
-    let e = Engine { tables: [Table { plan: 0, wants: [], rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new() }
+    let e = Engine { tables: [Table { plan: 0, wants: [], rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new() }
     e.run(p, dbs, 0, 0, 0, rows, mut m)?
     e.drain(p, dbs, mut m)?
 
