@@ -199,7 +199,7 @@ that tries every value for every variable.
 ## Limits
 
 - One process at a time, for reading too.
-- All facts are in memory, and `open` reads the whole file.
+- All facts are in memory, about 320 bytes for a small one, and `open` reads the whole file.
 - Each commit waits for two full flushes. Put many facts in one transaction.
 - Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
   doesn't know how many facts there are, so a query can be slower than it must be.
