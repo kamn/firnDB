@@ -84,6 +84,7 @@ pub enum Source { Now { s: view State }, Past { p: view Past }, Rows { c: view C
 /// nil for none, or says why it can't. The same arguments must always give the same.
 pub struct Func { pub name: str, pub run: fn([Cell]) -> std.Result<Cell, str> }
 
+@derive(Eq)
 priv enum Term { Any, Var { i: u64 }, Const { c: Cell } }
 
 /// Where a function puts its result. `None` is `_`.
@@ -104,8 +105,9 @@ priv enum Step {
 /// Which words the value must have, and where the score goes.
 priv struct Ask { words: Term, score: Term }
 
-/// `never`: it names an entity that isn't there. `fails`: it can end the query with an error.
-priv struct Clause { line: u64, step: Step, never: bool, fails: bool }
+/// `never`: it names an entity that isn't there. `fails`: it can end the query with an error. `plain`: it is a pattern, and finds
+/// all facts that fit its terms.
+priv struct Clause { line: u64, step: Step, never: bool, fails: bool, plain: bool = false }
 
 /// What is known of the kind of a variable. `Open`: only that a call that isn't understood yet has it.
 /// `Number`: one of `NUMBERS`. `Other`: a mean, a list or a map, which only rows can ask for.
@@ -156,6 +158,8 @@ priv struct Program {
     keys: Vec<str>,
     /// Whether no row comes twice, if the query starts from one. See `comes_once`.
     once: bool,
+    /// Whether it is a query in a query.
+    inner: bool,
     order: Vec<(u64, bool)>,
     offset: u64,
     limit: u64,
@@ -505,7 +509,7 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let t: Term = if items.len() > 3 { c.term(s, mut vars, items[3], .Is { k: .Int }, line)? } else { .Any }
     let op: Term = if items.len() > 4 { c.term(s, mut vars, items[4], .Is { k: .Bool }, line)? } else { .Any }
     let never = is_nobody(e) || is_nobody(v)
-    Clause { line, step: .Fact { src, e, attr, a, v, t, op, ask: .None }, never, fails: false }
+    Clause { line, step: .Fact { src, e, attr, a, v, t, op, ask: .None }, never, fails: false, plain: true }
 }
 
 /// What the schema can be asked for. An attribute is its own name here, as where it is a variable in `[?e ?a ?v]`.
@@ -1465,7 +1469,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
     }
     let once = comes_once(dbs, c.rules[0].bodies[0], p.plans[0].orders[0], n_in)
     Program {
-        once, rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
+        once, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
         offset: number(parts, "offset", 0, line)?, limit: number(parts, "limit", std.u64.MAX, line)?,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
@@ -1502,8 +1506,8 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// `fns` are the functions that were given. Blood 0.0.23 refuses a function that has a closure in a loop and gives a `Meter` on
 /// after it, since a `Func` could be that closure. So `Engine.run` and `match_rows` have none.
 /// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
-/// table went on to more goals.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
+/// table went on to more goals. So is `counted`: how often no row was made at all.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1547,6 +1551,8 @@ priv struct Engine {
     key: Vec<Cell>,
     last: u64,
     keep: Keep,
+    /// Whether the facts that a pattern finds don't count for the budget: see `run_program`.
+    free: bool,
 }
 
 /// How the rows of the query itself are kept.
@@ -1899,8 +1905,9 @@ priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table:
     let step: view Step = b.clauses[order[at]].step
     let .Fact { src, .. } = step else { return false }
     let grew = false
+    let costs: u64 = if e.free { 0 } else { 1 }
     match_facts(dbs[src], step, b.clauses[order[at]].line, r) { x =>
-        spend(mut m, 1)?
+        spend(mut m, costs)?
         if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
         next.push(x.clone())
         if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
@@ -1919,6 +1926,45 @@ priv fn Engine.land(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cel
     for j in 0..own.len() { if !(own[j] is .Nil) { answer[j] = own[j].clone() } }
     if table == 0 && e.keep == .Once { e.once.push(answer) } else if !e.tables[table].rows.insert(answer) { return false }
     spend(mut m, 1)?
+    true
+}
+
+/// Counts the groups of the query itself, if it has nothing but one pattern and only counts the facts that this finds. False
+/// if it can't. No row comes twice, so each fact is one of its group.
+priv fn Engine.count_facts(mut e: Engine, p: Program, dbs: Vec<view State>, row: Vec<Cell>, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
+    let b: view Body = p.rules[0].bodies[0]
+    if b.clauses.len() != 1 || !b.clauses[0].plain || b.clauses[0].never { return false }
+    let .Fact { src, e: who, attr, v, t, op, .. } = b.clauses[0].step else { return false }
+    let .Some(a) = attr else { return false }
+    let s: view State = dbs[src]
+    let known = value_in(row, v)
+    // Not where one fact is enough: the entity must be looked for, or else the value.
+    let finds = match who { .Var { i } => row[i] is .Nil && v != who, .Any => v is .Var { .. } && known is .Nil, _ => false }
+    if s.history || !finds || !(t is .Any) || !(op is .Any) { return false }
+    let val = known.value()
+    if known != .Nil && val is .None { return false }
+    let by_value = !e.by.is_empty()
+    for x in p.elems {
+        let at: Term = .Var { i: b.head[col_of(x)] }
+        let fits = match x {
+            .Agg { name: "count", .. } => true,
+            // An entity comes once for each value.
+            .Agg { name: "count-distinct", .. } => at == who && (by_value || val is .Some(_) || !s.attrs[a].many),
+            .Agg { .. } => false,
+            _ => at == v,
+        }
+        if !fits { return false }
+    }
+    m.counted += 1
+    let prefix = if known != .Nil { of_attr(a, val) } else { of_kind(a, s.attrs[a].kind) }
+    let g = groups_of(s, prefix, by_value)?
+    while next_group(mut g)? is .Some((k, n)) {
+        spend(mut m, if e.free { 1 } else { n.to_u64() + 1 })?
+        let c: Cell = if by_value { Cell.of(value_in_key(k)) } else { .Nil }
+        let key: Vec<Cell> = Vec.filled(e.by.len(), c)
+        let _ = e.groups.put(move key, ())
+        for x in p.elems { if x is .Agg { .. } { e.tallies.push(.Count { n: n.to_u64() }) } }
+    }
     true
 }
 
@@ -2349,9 +2395,12 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     let counts = grouped && (p.elems.all { x => !(x is .Agg { .. }) || (x is .Agg { name, n, col } && tally_for(name, n, main.tys[main.head[col]], once) is .Some(_)) })
     let keep: Keep = if counts { .Groups } else if once { .Once } else { .Table }
     if counts { m.ways[0] += 1 } else if once { m.ways[1] += 1 }
+    // One pattern by itself finds no more facts than the file has, and here nobody keeps them. In a query in a query, or for
+    // each of several inputs, it would find them again and again.
+    let free = counts && !p.inner && main.clauses.len() == 1 && main.clauses[0].plain && rows.len() <= 1
     let cols: Vec<u64> = [col_of(x) for x in p.elems if !(x is .Agg { .. })]
-    let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, key: [], last: 0, by: [main.head[c] for c in cols] }
-    e.run(p, dbs, 0, 0, 0, rows, mut m)?
+    let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, key: [], last: 0, by: [main.head[c] for c in cols] }
+    if !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { e.run(p, dbs, 0, 0, 0, rows, mut m)? }
     e.drain(p, dbs, mut m)?
 
     let found: [Vec<Cell>] = if once { e.once.view_of() } else { e.tables[0].rows.items_view() }

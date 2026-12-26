@@ -256,7 +256,7 @@ fn search(mut db: clot.Db) -> clot.Cell needs { std.sys.Clock, std.sys.Fs } fail
 | Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order. A filter written before a division protects it |
 | nil as an input | Refused, or matches nothing | An error |
 | `?x .` or `[?x ?y]` with several answers | Takes one of them | An error |
-| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Each step counts the rows it finds, and then each answer, or if groups are counted on the way each row that brings a new group or a new value for `count-distinct` and the like. A rule that has to start again gets back what it spent, up to the limit once in all. Only the outer query can set it |
+| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Each step counts the rows it finds, and then each answer, or if groups are counted on the way each row that brings a new group or a new value for `count-distinct` and the like. What a query with a single pattern only counts or adds up is free, however many facts that are, and only what it keeps counts. A rule that has to start again gets back what it spent, up to the limit once in all. Only the outer query can set it |
 | `pull` | At most 1,000 values for each attribute | All, unless you give a `:limit` |
 | The same query twice | Rows in any order | The same rows in the same order |
 
@@ -371,14 +371,17 @@ their repair from other replicas: clot **finds** damage, and mends only what it 
 fails each write, flush and read, also where the space of old runs is used again, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
-that tries every value for every variable. Searches for words are compared with a look at all facts, in all views.
+that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
+Searches for words are compared with a look at all facts, in all views.
 
 ## Limits
 
 - One process at a time, for reading too.
 - A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
-  `stddev`, the rows are kept: some 200 MB for a million. The rest takes some 10 MB, for any number of facts.
+  `stddev`, the rows are kept: some 200 MB for a million. A `count` with one pattern, such as
+  `[:find ?g (count ?e) :where [?e :a ?g]]`, makes no rows at all: it reads a million facts in some 15 ms, and only those of one
+  value if that is given. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
   longer: mostly some 10 ms, and when it merges large runs up to about 0.2 s. From some 13 million facts on, a large merge
   does a twentieth in each of these commits, which takes longer.
