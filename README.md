@@ -86,6 +86,9 @@ fn questions(db: clot.Db) fails { clot.Error } {
     // Everyone above entity 3, with rules. A circle in the data is no problem.
     let up = "[[(up ?a ?b) [?a :user/boss ?b]] [(up ?a ?b) [?a :user/boss ?c] (up ?c ?b)]]"
     let _above = s.q("[:find [?b ...] :in $ % ?a :where (up ?a ?b)]", [.Text { s: up }, .Ref { e: 3 }])?
+    // Your own rows as a second source, matched by position.
+    let cities: clot.Cell = .List { items: [.List { items: [.Text { s: "Ana" }, .Text { s: "Rome" }] }] }
+    let _where = s.q("[:find ?e ?city :in $ $$cities :where [?e :user/name ?n] [$$cities ?n ?city]]", [cities])?   // [[1 "Rome"]]
     // One entity as a map, and the tasks that point to it.
     let _ana = s.pull("[:user/name {:task/_owner [:task/percent]}]", 1)?   // {:user/name "Ana", :task/_owner [{:task/percent 90}]}
 }
@@ -93,13 +96,13 @@ fn questions(db: clot.Db) fails { clot.Error } {
 
 | Part | What there is |
 |---|---|
-| Clauses | `[e a v tx op]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?when]` |
+| Clauses | `[e a v tx op]`, `[$rows ?x ?y ...]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?when]` |
 | Tests | `= != < <= > >=`, `missing?`, `starts-with?`, `ends-with?`, `includes?` |
 | Functions | `+ - * / quot rem mod inc dec str lower-case upper-case ground identity tuple untuple get-else get-some`, and `q` for a query in a query |
 | `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)` |
 | Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows` |
 | Pull | `*`, `:db/id`, `:a/_b` (backwards), nesting, `...` or a number for recursion, `:as`, `:default`, `:limit` |
-| Time | `now()`, `as_of(t)`, `since(t)`, `history()`. `clot.q` asks several at once |
+| Time | `now()`, `as_of(t)`, `since(t)`, `history()`. `clot.q` asks several at once, and rows without a database |
 
 Inputs never become query text, so an input can't change the query. In a Blood string, write `$$name` for `$name`.
 
@@ -133,6 +136,12 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 - Aggregates see each different row once: use `:with ?e` to add up the ages of people of the same age.
 - `pull`, `get-else`, `missing?` and `[:user/email "..."]` need one value for each attribute, so on `history()` they
   are errors. On `since(t)`, `[:user/email "..."]` finds only an email that was recorded after `t`.
+- In `s.q` the first `$` name is the database, and each other one takes a list of rows from the inputs. In `clot.q`
+  a source is `.Now`, `.Past` or `.Rows`. A pattern can be shorter than the rows, but not longer than any of them.
+- If all rows have one kind in a place, a value of another kind there is an error. Otherwise it matches by value, so
+  there the number 5 is not entity 5. A list without rows matches nothing, whatever is asked.
+- Rows have no attributes: `[$rows ?e :user/name ?n]`, lookup refs, `pull`, `get-else`, `get-some` and `missing?` on them are
+  errors. For a value in the second place write the text `"open"`, not `:open`.
 - `as_of(t)` knows only the attributes that were declared by then.
 - A variable whose attribute is a variable too, as in `[?e ?a ?v]`, can have any kind, so there a value of another kind
   matches nothing.
@@ -162,7 +171,7 @@ their repair from other replicas: clot **finds** damage and doesn't mend it. Kee
 
 `blood test` takes some seconds. It cuts the power before and after each write and flush (also while recovering),
 fails each write and flush, damages every byte of a file, cuts the file at each length, and compares random
-transactions with a full check. Random queries, with rules and `not`, are compared with a second way of answering
+transactions with a full check. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
 that tries every value for every variable.
 
 ## Limits

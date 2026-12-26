@@ -583,14 +583,202 @@ test "queries over the past" {
     }
 }
 
+// ---- Lists of rows ----
+
+priv fn rows_of(rows: Vec<Vec<Cell>>) -> Cell { .List { items: rows.map { r => .List { items: r.clone() } } } }
+
+priv fn num(n: i64) -> Cell { .Int { n } }
+
+priv fn ent(e: u64) -> Cell { .Ref { e } }
+
+/// Name, city, entity, a mean, text or number, and a sixth place.
+priv fn places_list() -> Cell {
+    rows_of([
+        [word("Ana"), word("Rome"), ent(1), .Real { x: 1.5 }, word("a"), num(7)],
+        [word("Bo"), word("Oslo"), ent(2), .Real { x: 30.0 }, num(30), num(7)],
+        [word("Bo"), word("Rome"), ent(1), .Real { x: 2.5 }, num(41), num(8)],
+        [word("Zed"), word("Zed"), ent(9), .Real { x: 2.5 }, ent(3), num(9)],
+    ])
+}
+
+test "rows can hold decimals and instants" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let half = Decimal.parse("2.50")?
+        let rows: Cell = .List { items: [.List { items: [.Int { n: 1 }, .Decimal { d: half }, .Instant { ms: 0 }] }, .List { items: [.Int { n: 2 }, .Decimal { d: Decimal.parse("3")? }, .Instant { ms: 5 }] }] }
+        assert ask(s, "[:find ?a :in $ $$r :where [$$r ?a 3]]", [rows.clone()]) == "[[2]]"
+        assert ask(s, "[:find ?a :in $ $$r :where [$$r ?a 2.5]]", [rows.clone()]) == "[[1]]"
+        assert ask(s, "[:find ?a :in $ $$r :where [$$r ?a _ #inst \"1970-01-01\"]]", [rows.clone()]) == "[[1]]"
+        assert ask(s, "[:find ?a :in $ $$r :where [$$r ?a ?p] [(> ?p ?a)]]", [rows.clone()]) == "[[1] [2]]"
+        assert ask(s, "[:find (sum ?p) . :in $ $$r :where [$$r _ ?p]]", [rows.clone()]) == "5.5M"
+        assert ask(s, "[:find ?a :in $ $$r :where [$$r ?a ?p] [_ :p/age ?p]]", [rows]).contains("never equal")
+    }
+}
+
+test "a list of rows is a source, matched by position" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let r = places_list()
+        let rules = word("[[(in ?n ?c) [?n ?c]] [(near ?a ?b) [?a ?c] [?b ?c] [(!= ?a ?b)]] [(home ?e ?c) [?e :p/name ?n] [$$r ?n ?c]] [(aged ?e ?a) [?e :p/age ?a]]
+            [(both ?x) [?x :p/name]] [(both ?x) [$$r _ _ _ _ ?x]] [(five ?x) [(identity 5) ?x] [_ _ _ ?x]] [(five ?x) [_ _ _ _ _ ?x]]]")
+        let cases: Vec<(str, str)> = [
+            ("[:find ?n ?c :in $ $$r % :where [?e :p/name ?n] [$$r ?n ?c]]", "[[\"Ana\" \"Rome\"] [\"Bo\" \"Oslo\"] [\"Bo\" \"Rome\"]]"),
+            ("[:find ?n ?c :in $ $$r % :where [$$r ?n ?c] [?e :p/name ?n]]", "[[\"Ana\" \"Rome\"] [\"Bo\" \"Oslo\"] [\"Bo\" \"Rome\"]]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r ?n]]", "[\"Ana\" \"Bo\" \"Zed\"]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r ?n \"Rome\"]]", "[\"Ana\" \"Bo\"]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r ?n _ _ _ _ 7]]", "[\"Ana\" \"Bo\"]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r ?n ?n]]", "[\"Zed\"]"),
+            ("[:find ?n :in $ $$r % :where [?e :p/name ?n] [$$r ?n ?n]]", "[]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r ?n _ 1]]", "[\"Ana\" \"Bo\"]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r :Zed ?n]]", "[\"Zed\"]"),
+            ("[:find ?n ?m :in $ $$r % :where [$$r ?n _ _ ?m] [(< ?m 2)]]", "[[\"Ana\" 1.5]]"),
+            // A place of decimals takes whole numbers that are written in the query, as an attribute does.
+            ("[:find ?n :in $ $$r % :where [(ground [[\"Ana\" 2.0] [\"Bo\" 2.5]]) [[?n ?p]]] [$$r ?n] [(> ?p 2)]]", "[[\"Bo\"]]"),
+            // By value where a place has several kinds.
+            ("[:find ?e :in $ $$r % :where [$$r _ _ _ _ ?a] [?e :p/age ?a]]", "[[1] [2] [3]]"),
+            ("[:find ?n :in $ $$r % :where [$$r _ _ _ _ ?e] [?e :p/name ?n]]", "[[\"Cy\"]]"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ _ _ 3]]", "[]"),
+            ("[:find ?e :in $ $$r % :where [?e :p/name] (not [$$r _ _ ?e])]", "[[3] [4] [5] [6]]"),
+            ("[:find [?e ...] :in $ $$r % :where [?e :p/name ?n] ($$r not [?n])]", "[3 4 5 6]"),
+            ("[:find [?x ...] :in $ $$r % :where (or-join [?x] [$$r ?x \"Rome\"] (and [?e :p/name ?x] [?e :p/age 41]))]", "[\"Ana\" \"Bo\" \"Cy\"]"),
+            ("[:find ?n ?c :in $ $$r % :where ($$r in ?n ?c)]", "[[\"Ana\" \"Rome\"] [\"Bo\" \"Oslo\"] [\"Bo\" \"Rome\"] [\"Zed\" \"Zed\"]]"),
+            ("[:find ?n :in $ $$r % :where ($$r in ?n \"Oslo\")]", "[[\"Bo\"]]"),
+            ("[:find ?n :in $ $$r % :where ($$r near \"Ana\" ?n)]", "[[\"Bo\"]]"),
+            ("[:find ?c :in $ $$r % :where (home 2 ?c)]", "[[\"Oslo\"] [\"Rome\"]]"),
+            ("[:find ?n ?k :in $ $$r % :where [?e :p/name ?n] [(q [:find (count ?c) . :in $ ?n :where [?n ?c]] $$r ?n) ?k]]", "[[\"Ana\" 1] [\"Bo\" 2]]"),
+            ("[:find ?n (count ?c) (max ?k) :in $ $$r % :where [$$r ?n ?c _ _ _ ?k]]", "[[\"Ana\" 1 7] [\"Bo\" 2 8] [\"Zed\" 1 9]]"),
+            ("[:find (pull ?e [:p/age]) :in $ $$r % :where [$$r \"Bo\" \"Oslo\" ?e]]", "[[{:p/age 30}]]"),
+            ("[:find [?n ...] :in $ $$r % :where [$$r ?n] (both \"a\")]", "[\"Ana\" \"Bo\" \"Zed\"]"),
+            // What can be refused waits for the filter before it.
+            ("[:find ?n :in $ $$r % :where [(ground 1) ?t] [(!= ?t ?w)] [(identity 5) ?x] [(ground 1) ?w] [$$r ?n _ _ ?x]]", "[]"),
+            // Mistakes.
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ _ _ _ ?x] ($$r five ?x)]", "error ?x must be a mean, a list or a map, and gets 5"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ _ _ _ _ _]]", "error 7 places, and a row has 6"),
+            ("[:find ?n :in $ $$r % :where [?e :p/name ?n]\n [$$r]]", "error 2: a pattern on rows needs a place"),
+            ("[:find ?n :in $ $$r % :where [$$r 5 ?n]]", "error 5 is not a text"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ _ _ _ \"7\"]]", "error \"7\" is not a whole number"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ -1]]", "error -1 is not an entity"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ _ 30]]", "error 30 is not a mean, a list or a map"),
+            ("[:find ?n :in $ $$r % :where ($$r in 5 ?n)]", "error 5 is not a text"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n nil]]", "error nil is never stored"),
+            ("[:find ?e :in $ $$r % :where [?e :p/age ?a] [$$r ?a]]", "error ?a is a text here and a whole number in another place"),
+            ("[:find ?e :in $ $$r % :where [?e :p/age ?a] [$$r _ _ ?a]]", "error ?a is an entity here and a whole number"),
+            ("[:find ?e :in $ $$r % :where [?e :p/age ?a] [$$r _ _ _ ?a]]", "error ?a is a mean, a list or a map here and a whole number"),
+            ("[:find ?e :in $ $$r % :where [$$r _ _ _ ?a] [?e :p/age ?a]]", "error ?a is a whole number here and a mean"),
+            ("[:find ?e :in $ $$r % :where [?e :p/age ?a] (not [$$r ?a])]", "error never equal"),
+            ("[:find ?e :in $ $$r % :where (aged ?e ?a) ($$r in ?a _)]", "error never equal"),
+            ("[:find ?a :in $ $$r % :where [$$r ?a _ _ _ _ ?a]]", "error never equal"),
+            ("[:find ?n :in $ $$r % :where [(+ 1 2) ?x] [$$r ?n _ _ ?x]]", "error never equal"),
+            ("[:find ?n :in $ $$r % :where [(q [:find ?y . :where [(ground 5) ?y]] $) ?x] [$$r ?n _ _ ?x]]", "error ?x must be a mean, a list or a map, and gets 5"),
+            ("[:find ?n :in $ $$r % :where [(q [:find ?y . :where [(ground 5) ?y]] $) ?x] (not [$$r ?x])\n [?e :p/name ?n]]", "error ?x must be a text, and gets 5"),
+            // What needs a database.
+            ("[:find ?n :in $ $$r % :where [$$r ?e :p/name ?n]]", "error rows have no attributes"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n :db/txInstant]]", "error rows have no attributes"),
+            ("[:find ?n :in $ $$r % :where [$$r ?n _ [:p/name \"Bo\"]]]", "error a list can't stand in a pattern on rows"),
+            ("[:find ?n :in $ $$r % :where ($$r in [:p/name \"Bo\"] ?n)]", "error rows have no attributes"),
+            ("[:find ?n :in $ $$r % :where ($$r aged 1 ?n)]", "error in rule (aged), rows have no attributes"),
+            ("[:find (pull $$r ?e [*]) :in $ $$r % :where [?e :p/name]]", "error (pull) needs a database"),
+            ("[:find ?x :in $ $$r % :where [(get-else $$r 1 :p/age 0) ?x]]", "error rows have no attributes"),
+            ("[:find ?x :in $ $$r % :where [(get-some $$r 1 :p/age) ?x]]", "error rows have no attributes"),
+            ("[:find ?e :in $ $$r % :where [?e :p/name] [(missing? $$r ?e :p/age)]]", "error rows have no attributes"),
+        ]
+        let wrong = ""
+        for c in cases {
+            let got = ask(s, c.0, [r.clone(), rules.clone()])
+            if !(if c.1.starts_with("error ") { got.starts_with("error") && got.contains(c.1["error ".len()..c.1.len()]) } else { got == c.1 }) { wrong.push("\n${c.0}\n   gave   $got\n   wanted ${c.1}") }
+        }
+        // An input is refused where a pattern on facts would refuse it.
+        wrong.push(fails_with(s, "[:find ?c :in $ $$r ?n :where [$$r ?n ?c]]", [r.clone(), num(5)], "?n must be a text"))
+        wrong.push(fails_with(s, "[:find ?c :in $ $$r ?m :where [$$r _ ?c _ ?m]]", [r.clone(), num(30)], "?m must be a mean"))
+        wrong.push(fails_with(s, "[:find ?c :in $ $$r ?e :where [$$r _ ?c ?e]]", [r.clone(), num(1)], "?e must be an entity"))
+        wrong.push(fails_with(s, "[:find ?c :in $ $$r % ?m :where ($$r of ?c ?m)]", [r.clone(), word("[[(of ?c ?m) [_ ?c _ ?m]]]"), num(30)], "?m must be a mean"))
+        wrong.push(fails_with(s, "[:find ?c :in $ $$r % ?m :where ($$r of ?m ?c)]", [r.clone(), word("[[(of [?m] ?c) [_ ?c _ ?m]]]"), num(30)], "?m must be a mean"))
+        // The rows themselves.
+        for c in [(word("x"), "$$r must be a list of rows"), (.List { items: [word("x")] }, "$$r must be a list of rows"), (rows_of([[num(1)], [.Nil]]), "nil"), (rows_of([[.List { items: [.Nil] }]]), "nil"), (rows_of([[]]), "a row has 0")] {
+            wrong.push(fails_with(s, "[:find ?a :in $ $$r :where [$$r ?a]]", [c.0.clone()], c.1))
+        }
+        let ragged = rows_of([[num(1), num(2), num(3)], [num(4), num(5)]])
+        wrong.push(fails_with(s, "[:find ?a :in $ $$r :where [$$r ?a _ _]]", [ragged.clone()], "3 places, and a row has 2"))
+        wrong.push(fails_with(s, "[:find ?a :in $$r $ :where [$$r ?a] [?e :p/name]]", [r.clone()], "$ must come before"))
+        wrong.push(fails_with(s, "[:find ?a :in $ $$r :where [?a :p/name]]", [], "more than the 0 inputs"))
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        assert ask(s, "[:find ?a ?b :in $ $$r :where [$$r ?a ?b]]", [ragged]) == "[[1 2] [4 5]]"
+        // No rows: no error, however many places and of whatever kind.
+        let none = rows_of([])
+        assert ask(s, "[:find ?e :in $ $$r :where [?e :p/age ?a] [$$r ?a ?a \"x\" 5 _ _ _]]", [none.clone()]) == "[]"
+        assert ask(s, "[:find [?e ...] :in $ $$r :where [?e :p/age ?a] (not [$$r ?a])]", [none.clone()]) == "[1 2 3]"
+        // They don't hide that the 1 is an entity either.
+        assert ask(s, "[:find [?e ...] :in $ $$r % :where (under ?e 1)]", [none, word("[[(under ?a ?b) [?a :p/boss ?b]] [(under ?a ?b) [$$r ?a ?b]]]")]) == "[2 3]"
+    }
+}
+
+test "rows can come without a database, before one, or from another query" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let r = places_list()
+        let pairs = rows_of([[num(1), num(2)], [num(2), num(3)], [num(3), num(1)], [num(4), num(5)]])
+        let up = word("[[(up ?a ?b) [?a ?b]] [(up ?a ?b) [?a ?c] (up ?c ?b)]]")
+        assert "${q("[:find [?b ...] :in $ % :where (up 1 ?b)]", [.Rows { c: pairs }], [up.clone()])?}" == "[1 2 3]"
+        assert "${q("[:find [?b ...] :in $$p % :where ($$p up 4 ?b)]", [], [pairs.clone(), up])?}" == "[5]"
+        assert "${q("[:find ?n ?c :in $$r $ :where [$$r ?n ?c ?e] [?e :p/age 30] [?e :p/name ?n]]", [.Rows { c: r }, .Now { s }], [])?}" == "[[\"Ana\" \"Rome\"] [\"Bo\" \"Oslo\"]]"
+        assert "${q("[:find ?a ?n :in $$p $$r ?k :where [$$p ?a ?k] [$$r ?n _ _ _ _ 7]]", [.Rows { c: pairs }], [r, num(3)])?}" == "[[2 \"Ana\"] [2 \"Bo\"]]"
+        assert "${db.history().q("[:find ?v :in $ $$p :where [1 :p/age ?v ?t] [$$p _ ?t]]", [pairs.clone()])?}" == "[[30]]"
+        let found = s.q("[:find ?b (avg ?a) :where [?e :p/boss ?b] [?e :p/age ?a]]", [])?
+        assert ask(s, "[:find ?n ?m :in $ $$m :where [$$m ?e ?m] [?e :p/name ?n]]", [found]) == "[[\"Ana\" 35.5]]"
+        let missing = try { "${q("[:find ?a :in $$p :where [?a ?b]]", [.Rows { c: pairs }], [])?}" } catch { e => "$e" }
+        assert missing.contains("no database $$ to ask")
+    }
+}
+
+test "rows are looked up by the places that have a value" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let ops: Vec<Op> = []
+        for i in 10..2010u64 { ops.push(add(i, "p/age", int(i.to_i64()))); ops.push(add(i, "p/ok", .Bool { b: true })) }
+        let _ = db.transact(ops)?
+        let s = db.now()
+        let rows: Vec<Vec<Cell>> = []
+        for i in 0..1000i64 { rows.push([num(i), num(i % 2), num(i)]) }
+        let list = rows_of(rows)
+        // One look at each row for each index, not at each row for each fact.
+        assert ask(s, "[:find (count ?e) . :in $ $$r :where [?e :p/ok true] [?e :p/age ?a] [$$r ?a] :max-rows 12000]", [list.clone()]) == "991"
+        assert ask(s, "[:find (count ?e) . :in $ $$r :where [?e :p/age ?a] [$$r ?a ?b] [$$r ?a ?b ?a] :max-rows 8000]", [list.clone()]) == "993"
+        // The rows go first, so that the facts are looked up by their value.
+        assert ask(s, "[:find (count ?a) . :in $ $$r :where [_ :p/age ?a] [$$r ?a] :max-rows 4500]", [list.clone()]) == "990"
+        assert ask(s, "[:find ?a . :in $ $$r :where [_ :p/age ?a] [$$r ?a 1 11] :max-rows 1010]", [list.clone()]) == "11"
+        // Here they wait for the function, or each fact would meet each row.
+        assert ask(s, "[:find (count ?b) . :in $ $$r :where [_ :p/age ?a] [(+ ?a 1) ?b] [$$r ?b] :max-rows 12000]", [list.clone()]) == "989"
+        // An index is made once, also for a query in a query that runs for each row.
+        assert ask(s, "[:find (sum ?c) . :with ?a :in $ $$r :where [$$r ?a 1] [(q [:find ?c . :in $ ?a :where [?a _ ?c]] $$r ?a) ?c] :max-rows 8000]", [list.clone()]) == "250000"
+        assert ask(s, "[:find ?b :in $ $$r :where [$$r 5 ?b] :max-rows 900]", [list.clone()]).contains("more than 900 rows")
+        // One match is enough if it adds nothing, and a clause that only filters goes before one that adds.
+        assert ask(s, "[:find (count ?a) . :in $ $$r :where [$$r ?a ?b] [$$r _ ?b] :max-rows 6000]", [list.clone()]) == "1000"
+        let one = rows_of([[num(5), num(5)]])
+        assert ask(s, "[:find (count ?z) . :in $ $$r $$s :where [$$r ?a ?b ?c] [$$r ?z ?b] [$$s ?a ?c] :max-rows 6000]", [list.clone(), one.clone()]) == "500"
+        assert ask(s, "[:find ?x ?y :in $ $$r $$s :where [$$r 5 ?x] [$$s 5 ?y]]", [list.clone(), one]) == "[[1 5]]"
+        // Rows that are looked at and don't match count as well.
+        assert ask(s, "[:find ?a :in $ $$r :where [$$r ?a] [$$r ?b ?b ?c] [(= ?c 5)] :max-rows 100000]", [list]).contains("more than 100000 rows")
+    }
+}
+
 // ---- Random queries against brute force ----
 
 // The other side tries every value for every variable, so it has no order, no index and no tables. A
 // variable is one letter: `i j k` stand for the numbers 0 to 4, the others for the entities 1 to 3.
-// `l` and `k` occur only inside a `not` or a join.
+// `l` and `k` occur only inside a `not` or a join. `$r` is a list with six places: an entity, a number, an
+// entity, a number, a number and an entity. The rule `link` is for that list only.
 
 priv enum Atom {
     Pat { e: str, a: str, v: str, t: str },
+    /// `src` is `$r`, or nothing in a rule that is applied to the list.
+    Row { src: str, at: Vec<str> },
     Cmp { op: str, x: str, y: str },
     Not { of: Vec<Atom> },
     Or { x: Vec<Atom>, y: Vec<Atom>, join: str },
@@ -604,6 +792,7 @@ priv fn write_all(xs: Vec<Atom>) -> str { let out = ""; for x in xs { out.push(w
 priv fn write_atom(x: Atom) -> str {
     match x {
         .Pat { e, a, v, t } => "[$e :$a $v $t]",
+        .Row { src, at } => "[$src ${std.text.join(at, " ")}]",
         .Cmp { op, x: l, y: r } => "[($op $l $r)]",
         .Not { of } => "(not ${write_all(of)})",
         .Or { x: l, y: r, join } => if join.is_empty() { "(or (and ${write_all(l)}) (and ${write_all(r)}))" } else { "(or-join [$join] (and ${write_all(l)}) (and ${write_all(r)}))" },
@@ -615,6 +804,7 @@ priv fn write_atom(x: Atom) -> str {
 priv fn vars_of(x: Atom, deep: bool, mut out: Vec<str>) {
     let ts: Vec<str> = match x {
         .Pat { e, v, t, .. } => [e.clone(), v.clone(), t.clone()],
+        .Row { at, .. } => at.clone(),
         .Cmp { x: l, y: r, .. } => [l.clone(), r.clone()],
         .Not { of } => { if deep { for y in of { vars_of(y, deep, mut out) } }; [] },
         .Or { x: l, y: r, join } => { let js: Vec<str> = []; if deep || join.is_empty() { for y in l { vars_of(y, deep, mut out) }; for y in r { vars_of(y, deep, mut out) } }; for t in std.text.split(join, " ") { js.push(t.clone()) }; js },
@@ -633,15 +823,23 @@ priv fn known(env: Vec<(str, i64)>, t: str) -> Option<i64> {
 
 priv fn fits(env: Vec<(str, i64)>, t: str, v: i64) -> bool { if known(env, t) is .Some(x) { x == v } else { true } }
 
-priv fn true_in(x: Atom, env: Vec<(str, i64)>, facts: Vec<Mini>, rels: Vec<(str, Vec<i64>)>) -> bool {
+priv fn true_in(x: Atom, env: Vec<(str, i64)>, facts: Vec<Mini>, list: Vec<Vec<i64>>, rels: Vec<(str, Vec<i64>)>) -> bool {
     match x {
         .Pat { e, a, v, t } => { for f in facts { if f.a == a && fits(env, e, f.e) && fits(env, if a == "m" && v == "1" { "1.0" } else { v }, f.v) && fits(env, t, f.t) { return true } }; false },
+        .Row { at, .. } => {
+            for row in list {
+                let ok = true
+                for i in 0..at.len() { if !fits(env, at[i], row[i]) { ok = false } }
+                if ok { return true }
+            }
+            false
+        },
         .Cmp { op, x: l, y: r } => { let (p, q) = (halves(env, l), halves(env, r)); if op == "<" { p < q } else if op == "=" { p == q } else { p != q } },
-        .Not { of } => !some_way(of, env, facts, rels),
-        .Or { x: l, y: r, .. } => some_way(l, env, facts, rels) || some_way(r, env, facts, rels),
+        .Not { of } => !some_way(of, env, facts, list, rels),
+        .Or { x: l, y: r, .. } => some_way(l, env, facts, list, rels) || some_way(r, env, facts, list, rels),
         .Call { name, args } => {
             for r in rels {
-                if r.0 != name { continue }
+                if r.0 != name && !(name == "link" && r.0 == "$$r link") { continue }
                 let ok = true
                 for i in 0..args.len() { if !fits(env, args[i], r.1[i]) { ok = false } }
                 if ok { return true }
@@ -664,20 +862,20 @@ priv fn shown(v: str, n: i64) -> str { if is_decimal(v) { "${half(n)}" } else if
 priv fn domain(v: str) -> Vec<i64> { if is_decimal(v) || v == "?w" { return [0, 1, 2, 3] }; if v == "?i" || v == "?j" || v == "?k" { [0, 1, 2, 3, 4] } else { [1, 2, 3] } }
 
 /// Whether some values of the variables that `env` lacks make all of `xs` true.
-priv fn some_way(xs: Vec<Atom>, env: Vec<(str, i64)>, facts: Vec<Mini>, rels: Vec<(str, Vec<i64>)>) -> bool {
+priv fn some_way(xs: Vec<Atom>, env: Vec<(str, i64)>, facts: Vec<Mini>, list: Vec<Vec<i64>>, rels: Vec<(str, Vec<i64>)>) -> bool {
     let vs: Vec<str> = []
     for x in xs { vars_of(x, false, mut vs) }
     for v in vs {
         if env.any({ x => x.0 == v }) { continue }
-        for n in domain(v) { let more = env.clone(); more.push((v.clone(), n)); if some_way(xs, more, facts, rels) { return true } }
+        for n in domain(v) { let more = env.clone(); more.push((v.clone(), n)); if some_way(xs, more, facts, list, rels) { return true } }
         return false
     }
-    for x in xs { if !true_in(x, env, facts, rels) { return false } }
+    for x in xs { if !true_in(x, env, facts, list, rels) { return false } }
     true
 }
 
 /// All values of `head` for which `body` is true.
-priv fn all_ways(head: Vec<str>, body: Vec<Atom>, facts: Vec<Mini>, rels: Vec<(str, Vec<i64>)>) -> Vec<Vec<i64>> {
+priv fn all_ways(head: Vec<str>, body: Vec<Atom>, facts: Vec<Mini>, list: Vec<Vec<i64>>, rels: Vec<(str, Vec<i64>)>) -> Vec<Vec<i64>> {
     let envs: Vec<Vec<(str, i64)>> = [[]]
     for h in head {
         let next: Vec<Vec<(str, i64)>> = []
@@ -685,11 +883,12 @@ priv fn all_ways(head: Vec<str>, body: Vec<Atom>, facts: Vec<Mini>, rels: Vec<(s
         envs = next
     }
     let out: Vec<Vec<i64>> = []
-    for env in envs { if some_way(body, env, facts, rels) { out.push(env.map { x => x.1 }) } }
+    for env in envs { if some_way(body, env, facts, list, rels) { out.push(env.map { x => x.1 }) } }
     out
 }
 
 priv fn pat(e: str, a: str, v: str) -> Atom { .Pat { e: e.clone(), a: a.clone(), v: v.clone(), t: "_" } }
+priv fn row(src: str, at: Vec<str>) -> Atom { .Row { src: src.clone(), at: at.clone() } }
 priv fn call(name: str, x: str, y: str) -> Atom { .Call { name: name.clone(), args: [x.clone(), y.clone()] } }
 
 /// The rules of one trial. `u` comes last, since it needs the others complete.
@@ -697,8 +896,10 @@ priv fn random_rules(mut t: std.Tape) -> Vec<(str, Vec<str>, Vec<Atom>)> {
     let ab: Vec<str> = ["?a", "?b"]
     let step = pat("?a", "e", "?b")
     let more: Vec<Vec<Atom>> = [[pat("?a", "e", "?c"), call("r", "?c", "?b")], [call("r", "?a", "?c"), pat("?c", "e", "?b")],
-        [call("r", "?a", "?c"), call("r", "?c", "?b")], [pat("?a", "e", "?c"), call("s", "?c", "?b")], [pat("?c", "e", "?a"), call("r", "?c", "?b"), pat("?a", "n", "?i")]]
-    [("r", ab.clone(), [step.clone()]), ("r", ab.clone(), more[t.pick(5)].clone()), ("s", ab.clone(), [call("r", "?a", "?b")]), ("s", ab.clone(), [call("r", "?b", "?a"), pat("?a", "n", "1")]),
+        [call("r", "?a", "?c"), call("r", "?c", "?b")], [pat("?a", "e", "?c"), call("s", "?c", "?b")], [pat("?c", "e", "?a"), call("r", "?c", "?b"), pat("?a", "n", "?i")],
+        [row("$$r", ["?a", "_", "?c"]), call("r", "?c", "?b")], [call("r", "?a", "?c"), call("$$r link", "?c", "?b")]]
+    [("r", ab.clone(), [step.clone()]), ("r", ab.clone(), more[t.pick(7)].clone()), ("s", ab.clone(), [call("r", "?a", "?b")]), ("s", ab.clone(), [call("r", "?b", "?a"), pat("?a", "n", "1")]),
+        ("$$r link", ab.clone(), [row("", ["?a", "_", "?b"])]), ("$$r link", ab.clone(), [row("", ["?a", "?i", "?c"]), call("link", "?c", "?b"), row("", ["_", "?i"])]),
         ("u", ["?a"], [pat("?a", "n", "?i"), .Not { of: [call("r", "?a", "?a")] }])]
 }
 
@@ -715,18 +916,26 @@ priv fn random_pat(mut t: std.Tape, es: Vec<str>, is: Vec<str>) -> Atom {
     if t.bool() { .Pat { e, a: "e", v: pick_of(mut t, es), t: when } } else { .Pat { e, a: "n", v: pick_of(mut t, is), t: when } }
 }
 
+priv fn random_row(mut t: std.Tape, es: Vec<str>, is: Vec<str>) -> Atom {
+    let at: Vec<str> = []
+    for i in 0..1 + t.pick(6) { at.push(if t.pick(3) == 0 { "_" } else if i == 0 || i == 2 || i == 5 { pick_of(mut t, es) } else { pick_of(mut t, is) }) }
+    row("$$r", at)
+}
+
 priv fn random_atom(mut t: std.Tape) -> Atom {
     let es: Vec<str> = ["?x", "?x", "?y", "?y", "2"]
     let is: Vec<str> = ["?i", "?i", "?j", "1", "_"]
-    match t.pick(11) {
+    match t.pick(14) {
         0 | 1 | 2 => random_pat(mut t, es, is),
         3 => .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?i", y: pick_of(mut t, ["?j", "2"]) },
         4 => .Cmp { op: "!=", x: "?x", y: "?y" },
         5 => {
             // The first clause ties the `not` to the outside, and gives the local ones a value.
             let of: Vec<Atom> = [pat(pick_of(mut t, ["?x", "?y"]), "e", "?l")]
+            if t.pick(3) == 0 { of = [row("$$r", [pick_of(mut t, ["?x", "?y"]), pick_of(mut t, ["?k", "?i", "_"]), "?l"])] }
             if t.bool() { of.push(random_pat(mut t, ["?l", "?x"], ["?k", "?i"])) }
-            if t.pick(3) == 0 { of = [call(pick_of(mut t, ["r", "s"]), pick_of(mut t, ["?x", "?y"]), pick_of(mut t, ["?x", "?y", "?l"]))] }
+            else if t.bool() { of.push(random_row(mut t, ["?l", "?x"], ["?k", "?i"])) }
+            if t.pick(3) == 0 { of = [call(pick_of(mut t, ["r", "s", "$$r link"]), pick_of(mut t, ["?x", "?y"]), pick_of(mut t, ["?x", "?y", "?l"]))] }
             else if t.pick(3) == 0 { of.push(.Not { of: [pat("?l", "n", pick_of(mut t, ["?j", "?i", "1"]))] }) }
             .Not { of }
         },
@@ -738,8 +947,9 @@ priv fn random_atom(mut t: std.Tape) -> Atom {
         // These bring what they compare, so that most of them have an answer.
         8 => .Or { x: [pat("?x", "m", "?m"), .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?m", y: pick_of(mut t, ["1", "1.5", "0.5"]) }], y: [pat("?x", "m", "?m"), pat("?x", "n", "?k"), .Cmp { op: pick_of(mut t, ["<", "="]), x: "?k", y: "?m" }], join: "?x ?m" },
         9 => .Or { x: [pat("?x", "w", "?w"), .Cmp { op: pick_of(mut t, ["<", "=", "!="]), x: "?w", y: "#inst \"1970-01-01T00:00:00.002Z\"" }], y: [pat("?l", "e", "?x"), pat("?l", "w", "?w")], join: "?x ?w" },
-        7 => .Or { x: [pat("?x", "e", "?l"), pat("?l", "n", "?k")], y: [pat("?l", "e", "?x")], join: "?x" },
-        _ => if t.pick(3) == 0 { .Call { name: "u", args: [pick_of(mut t, es)] } } else { call(pick_of(mut t, ["r", "s"]), pick_of(mut t, es), pick_of(mut t, es)) },
+        7 => .Or { x: [pat("?x", "e", "?l"), pat("?l", "n", "?k")], y: [if t.bool() { row("$$r", ["?l", "_", "?x"]) } else { pat("?l", "e", "?x") }], join: "?x" },
+        10 | 11 => random_row(mut t, es, is),
+        _ => if t.pick(3) == 0 { .Call { name: "u", args: [pick_of(mut t, es)] } } else { call(pick_of(mut t, ["r", "s", "$$r link"]), pick_of(mut t, es), pick_of(mut t, es)) },
     }
 }
 
@@ -771,6 +981,10 @@ test "random queries agree with brute force, in any order of clauses" {
                 let mode = t.pick(3)
                 let facts: Vec<Mini> = if mode == 0 { now.clone() } else if mode == 1 { log.clone() } else { now.filter { f => f.t > 3 } }
 
+                let list: Vec<Vec<i64>> = []
+                for _i in 0..t.pick(6) { let x: Vec<u64> = [1 + t.pick(3), t.pick(5), 1 + t.pick(3), t.pick(5), t.pick(5), 1 + t.pick(3)]; list.push(x.map { n => n.to_i64() }) }
+                let cells = rows_of(list.map { x => [ent(x[0].to_u64()), num(x[1]), ent(x[2].to_u64()), num(x[3]), num(x[4]), ent(x[5].to_u64())] })
+
                 let rules = random_rules(mut t)
                 let rels: Vec<(str, Vec<i64>)> = []
                 for last in [false, true] {
@@ -780,7 +994,7 @@ test "random queries agree with brute force, in any order of clauses" {
                         for r in rules {
                             if (r.0 == "u") != last { continue }
                             let added: Vec<(str, Vec<i64>)> = []
-                            for w in all_ways(r.1, r.2, facts, rels) { if !rels.any({ x => x.0 == r.0 && x.1 == w }) { added.push((r.0.clone(), w.clone())) } }
+                            for w in all_ways(r.1, r.2, facts, list, rels) { if !rels.any({ x => x.0 == r.0 && x.1 == w }) { added.push((r.0.clone(), w.clone())) } }
                             if !added.is_empty() { grew = true; rels.append_move(move added) }
                         }
                     }
@@ -796,23 +1010,23 @@ test "random queries agree with brute force, in any order of clauses" {
                 head.retain { v => v != "?l" && v != "?k" }
                 if head.is_empty() { return true }
                 let program = "["
-                for r in rules { program.push("[(${r.0} ${std.text.join(r.1, " ")}) ${write_all(r.2)}] ") }
+                for r in rules { program.push("[(${if r.0 == "$$r link" { "link" } else { r.0 }} ${std.text.join(r.1, " ")}) ${write_all(r.2)}] ") }
                 program.push("]")
-                let query = "[:find ${std.text.join(head, " ")} :in $$ % :where ${write_all(body)}]"
+                let query = "[:find ${std.text.join(head, " ")} :in $$ $$r % :where ${write_all(body)}]"
                 let db_then = if mode == 1 { db.history() } else { db.since(3) }
-                let got = try { if mode == 0 { "${db.now().q(query, [word(program)])?}" } else { "${db_then.q(query, [word(program)])?}" } } catch { e => "$e" }
+                let got = try { if mode == 0 { "${db.now().q(query, [cells.clone(), word(program)])?}" } else { "${db_then.q(query, [cells.clone(), word(program)])?}" } } catch { e => "$e" }
                 asked += 1
                 if !(head.all { v => bound.contains(v) }) {
                     refused += 1
                     if got.contains("never gets a value") { return true }
                 }
-                let rows = all_ways(head, body, facts, rels)
+                let rows = all_ways(head, body, facts, list, rels)
                 rows.sort()
                 if !rows.is_empty() { full += 1 }
                 let want = "["
                 for i in 0..rows.len() { want.push(if i == 0 { "[" } else { " [" }); for j in 0..rows[i].len() { if j > 0 { want.push(" ") }; want.push(shown(head[j], rows[i][j])) }; want.push("]") }
                 want.push("]")
-                if got != want { std.test.fail_msg("$query\n rules $program mode $mode\n gave   $got\n wanted $want") }
+                if got != want { std.test.fail_msg("$query\n rules $program rows $cells mode $mode\n gave   $got\n wanted $want") }
                 true
             } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
         }
