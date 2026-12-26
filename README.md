@@ -217,9 +217,12 @@ that tries every value for every variable.
 
 - One process at a time, for reading too.
 - A transaction has to fit in memory, and so do the answer of a query and its rows on the way there: counting a million
-  facts takes MEMQ.
-- Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes longer: PAUSE.
-- A file is about FILE times as large as one of format 1 with the same facts. Unused runs are never cleared away.
+  facts takes about 320 MB. The rest takes some 10 MB, for any number of facts.
+- Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
+  longer: mostly some 10 ms, and when it merges all runs 0.6 s with 2 million facts and 2.5 s with 10 million.
+- A lookup takes 15 to 40 microseconds, and `declare` 3 s for 2 million facts. In memory, as in format 1, it was 1 to 8
+  microseconds and 0.6 s.
+- A file is two to four times as large as one of format 1 with the same facts. Unused runs are never cleared away.
 - A damaged run also stops the commits that would merge it, until the file is restored from a backup.
 - `declare` checks every entity. It takes at most 1,000 reasons to refuse.
 - Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
