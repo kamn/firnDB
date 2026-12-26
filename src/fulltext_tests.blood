@@ -1,0 +1,506 @@
+/// Texts found by their words, compared with a look at every fact.
+namespace clot
+
+priv fn notes() -> Vec<Attr> { [Attr { name: "note", kind: .Text, fulltext: true }, Attr { name: "tag", kind: .Text, many: true, fulltext: true }, Attr { name: "n", kind: .Int, many: true }] }
+
+const FIND: str = "[:find ?e ?v ?tx ?score :in $ ?words :where [(fulltext $ :note ?words) [[?e ?v ?tx ?score]]]]"
+
+test "words are runs of letters and digits, in lower case" {
+    let cases: Vec<(str, str)> = [("", ""), (" -- \u{0}", ""), ("Hello, World", "hello|world"), ("a_b-c 3.14", "a|b|c|3|14"), ("ÄPFEL äpfel", "äpfel|äpfel"), ("ΟΔΟΣ οδος", "οδοσ|οδοσ"),
+        ("don't", "don|t"), ("ПРИВЕТ1", "привет1"), ("数据库 😀", "数据库"), ("x", "x"), ("\nx\ty\n", "x|y")]
+    for (s, want) in cases { assert std.text.join(words_of(s), "|") == want }
+}
+
+test "a query finds texts by their words, the best ones first" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = Db.create("/w.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(notes())?
+        let _ = db.transact([add(1, "note", text("Send the invoice, then send the invoice again")), add(2, "note", text("Invoice")), add(3, "note", text("Invoice for tea")), add(4, "note", text("Nothing here")),
+            add(1, "tag", text("red tea")), add(1, "tag", text("green tea")), add(2, "tag", text("red")), add(3, "n", int(7)), add(1, "n", int(7))])?
+        let s = db.now()
+        let cases: Vec<(str, str, str)> = [
+            ("[:find ?e ?score :in $ ?w :where [(fulltext $ :note ?w) [[?e _ _ ?score]]] :order-by [?score :desc]]", "INVOICE", "[[2 1.0] [3 0.5773502691896257] [1 0.5]]"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", "tea invoice", "[[3]]"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", "tea nothing", "[]"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", "inv", "[]"),
+            ("[:find ?e ?v :in $ ?w :where [(fulltext $ :tag ?w) [[?e ?v]]]]", "tea", "[[1 \"green tea\"] [1 \"red tea\"]]"),
+            ("[:find ?v ?tx :in $ ?w :where [(fulltext $ :tag ?w) [[1 ?v ?tx]]]]", "tea", "error 1: a variable or _ must be here"),
+            ("[:find ?v :in $ ?w :where [?e :n 7] [(fulltext $ :tag ?w) [[?e ?v]]]]", "red", "[[\"red tea\"]]"),
+            ("[:find ?v :in $ ?w :where [(fulltext $ :tag ?w) [[?e ?v]]] [?e :n 7]]", "red", "[[\"red tea\"]]"),
+            ("[:find ?e :in $ ?w :where [?e :n 7] (not [(fulltext $ :tag ?w) [[?e]]])]", "tea", "[[3]]"),
+            ("[:find ?e :in $ ?w :where (or [(fulltext $ :tag ?w) [[?e]]] [(fulltext $ :note ?w) [[?e]]])]", "tea", "[[1] [3]]"),
+            ("[:find (count ?e) . :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", "invoice", "3"),
+            ("[:find ?e . :in $ ?w :where [(fulltext $ :note ?w) [[?e _ _ ?s]]] [(> ?s 0.9)]]", "invoice", "2"),
+            ("[:find ?e ?w :in $ ?w :where [?e :tag ?v] [(fulltext $ :note ?w) [[?e ?t]]] [(!= ?t ?v)]]", "invoice", "[[1 \"invoice\"] [2 \"invoice\"]]"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [[?e _ _ ?score]]] :order-by [?score :desc] :limit 1 :max-rows 5]", "invoice", "error 1: :order-by needs parts of :find, or their numbers from 0, each with :asc or :desc if you like"),
+            (FIND, "  ?!", "error 1: there is no word in \"  ?!\" to look for"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :n ?w) [[?e]]]]", "x", "error 1: :n can't be searched: declare it with fulltext"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :nope ?w) [[?e]]]]", "x", "error 1: :nope is not in the schema"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [?e ?v]]]", "x", "error 1: (fulltext) gives rows: bind them as in [[?e ?v ?tx ?score]]"),
+            ("[:find ?e :in $ ?w :where [(fulltext $ :note ?w) [[?e _ _ _ ?x]]]]", "x", "error 1: (fulltext) gives rows of 4 parts: entity, value, transaction, score"),
+            ("[:find ?w :in $ ?w :where [(fulltext $ :note ?w)]]", "x", "error 1: the result of (fulltext) goes nowhere: add [[?e ?v ?tx ?score]] after it"),
+            ("[:find ?e ?w :in $ ?w :where [(fulltext $ :note _) [[?e]]]]", "x", "error 1: (fulltext) can't take _"),
+            ("[:find ?e ?w :in $ ?w :where [(fulltext $ :note 5) [[?e]]]]", "x", "error 1: 5 is not a text"),
+            ("[:find ?e ?w :in $ ?w :where [(fulltext $ :note \"-\") [[?e]]]]", "x", "error 1: there is no word in \"-\" to look for"),
+            ("[:find ?e ?w :in $ ?w :where [(fulltext :note ?w) [[?e]]]]", "x", "error 1: (fulltext) takes a database, an attribute and the words to look for"),
+            // Words are not facts.
+            ("[:find ?a ?v :in $ ?w :where [2 ?a ?v] [(!= ?v ?w)]]", "x", "[[\"note\" \"Invoice\"] [\"tag\" \"red\"]]"),
+            ("[:find (count ?v) . :in $ ?w :where [?e :note ?v] [(!= ?v ?w)]]", "x", "4"),
+            ("[:find ?e :in $ ?w :where [?e ?a ?w]]", "red", "[[2]]"),
+            ("[:find ?e :in $ ?w :where [?e :tag ?w]]", "tea", "[]"),
+        ]
+        for (q, w, want) in cases { let got = ask(s, q, [.Text { s: w.clone() }]); if got != want { std.test.fail_msg("$q $w\n gives $got\n and not $want") } }
+        let said = ask(s, FIND, [.Int { n: 5 }])
+        if said != "error 1: ?words must be a text, and gets 5" { std.test.fail_msg(said) }
+        assert db.verify()?.is_empty()
+    }
+}
+
+/// What the words of a text of `random_text` are, in another way than clot finds them.
+priv fn plain_words(s: str) -> Vec<str> {
+    let x = std.text.lower(s)
+    for c in ["-", ",", "!", "\n"] { x = x.replace(c, " ") }
+    x.split(" ").filter { w => !w.is_empty() }
+}
+
+/// The answer to `FIND` for attribute `attr`, from every fact of `s`.
+priv fn looked_at_all(s: State, attr: str, asked: str) -> str needs { std.sys.Fs } fails { Error } {
+    let want = plain_words(asked)
+    want.sort()
+    let words: Vec<str> = []
+    for w in want { if !words.contains(w) { words.push(w.clone()) } }
+    let rows: Set<Cell> = Set.new()
+    for e in s.entities()? { for f in s.facts(e)? {
+        if s.attrs[f.a].name != attr { continue }
+        let x: str = match f.v { .Text { s: y } => y.clone(), _ => "" }
+        let all = plain_words(x)
+        if !words.all({ w => all.contains(w) }) { continue }
+        let sum = 0.0
+        for w in words { sum += std.f64.sqrt(all.count({ y => y == w }).to_f64() / all.len().to_f64()) }
+        let _ = rows.insert(.List { items: [.Ref { e }, .Text { s: x }, .Int { n: f.t.to_i64() }, .Real { x: sum }] })
+    } }
+    let out = rows.items()
+    out.sort()
+    "${Cell.List { items: out }}"
+}
+
+const VOCABULARY: [str; 9] = ["tea", "Tea", "TEAM", "a", "invoice", "ÄPFEL", "äpfel", "7", "77"]
+
+priv fn random_text(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _i in 0..t.pick(most + 1) { out.push([" ", ", ", "-", "!\n"][t.pick(4)]); out.push(VOCABULARY[t.pick(9)]) }
+    if t.pick(12) == 0 { out.push(" ${"long".repeat(40)}") }
+    out
+}
+
+/// The first view in which a search and a look at all facts differ, or in which a word is seen as a fact.
+priv fn search_differs(s: State, name: str, asked: Vec<str>) -> str needs { std.sys.Fs } fails { Error } {
+    if name != "during" { let _ = insides(s)? }
+    for attr in ["note", "tag"] {
+        if s.attr_id(attr) is .None { continue }
+        for w in asked {
+            let (got, want) = (ask(s, FIND.replace(":note", ":$attr"), [.Text { s: w.clone() }]), looked_at_all(s, attr, w)?)
+            if got != want { return "$name, $attr, $w: $got\n and not $want" }
+        }
+        // From the side of the entity, and the values of the attribute.
+        let q = "[:find ?e ?v ?tx ?score :in $ ?words :where [?e :$attr] [(fulltext $ :$attr ?words) [[?e ?v ?tx ?score]]]]"
+        if ask(s, q, [.Text { s: asked[0].clone() }]) != looked_at_all(s, attr, asked[0])? { return "$name, $attr, by entity" }
+        let all = ask(s, "[:find ?e ?v ?tx :where [?e :$attr ?v ?tx]]", [])
+        let rows: Set<Cell> = Set.new()
+        for e in s.entities()? { for f in s.facts(e)? { if s.attrs[f.a].name == attr { let _ = rows.insert(.List { items: [.Ref { e }, Cell.of(f.v), .Int { n: f.t.to_i64() }] }) } } }
+        let out = rows.items()
+        out.sort()
+        if all != "${Cell.List { items: out }}" { return "$name, $attr: all values are $all" }
+    }
+    ""
+}
+
+/// What memory has between the beginning of a transaction with `datoms`, of facts that are each there or not, and its end. Or the way back.
+priv fn half_done(mut db: Db, datoms: Vec<(Datom, Option<Hit>)>, on: bool) {
+    let t = db.t() + 1
+    for i in 0..datoms.len() {
+        let (d, was) = (datoms[i].0.clone(), datoms[i].1.clone())
+        if on && was is .None { put_keys(mut db.tail.live, hit_of(d, t, i), .None, true) }
+        if !on && was is .None { take_keys(mut db.tail.live, hit_of(d, t, i), .None, true) }
+        let .Some(h) = was else { continue }
+        let end: Option<(u64, u64)> = if h.f.t > db.covered { .None } else { .Some((t, i)) }
+        if on == (end is .None) { take_keys(mut db.tail.live, h, end, true) } else { put_keys(mut db.tail.live, h, end, true) }
+    }
+}
+
+/// The fact that `e` has the value `v`.
+priv fn hit_with(db: Db, e: u64, a: u64, v: Value) -> Option<Hit> needs { std.sys.Fs } fails { Error } { let c = scan(db.now(), true, of_entity(e, .Some(a), .Some(v.clone()))); next_hit(mut c)? }
+
+@derive(Copy)
+priv struct Work { found: u64, runs: u64, late: u64, open: u64 }
+
+priv fn search_trial(mut t: std.Tape, mut n: Work) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = Limits { facts: [1u64, 5, 20, 1000][t.pick(4)], cache: [0u64, 1200, 20000][t.pick(3)], block: [1u64, 100, 300][t.pick(3)], bytes: [300u64, 1_000_000][t.pick(2)], merge: [1u64, 500, 1_000_000][t.pick(3)] }
+    // The flags come at once or later.
+    let flags: Vec<bool> = [t.bool(), t.bool()]
+    let (steps, fresh) = (6 + t.pick(30), true)
+    while steps > 0 {
+        let db = start("/r.clot", fresh, l)?
+        defer Db.close(move db)
+        n.open += 1
+        if fresh {
+            let attrs = notes()
+            for i in 0..2u64 { attrs[i].fulltext = flags[i] }
+            let _ = db.declare(attrs)?
+            fresh = false
+        }
+        for _k in 0..1 + t.pick(8) {
+            if steps == 0 { break }
+            steps -= 1
+            if t.pick(8) == 0 {
+                let i = t.pick(2)
+                if !flags[i] && !db.runs.is_empty() { n.late += 1 }
+                flags[i] = true
+                // With a new rule, so that it is a change each time.
+                let _ = db.declare([Attr { rules: [.Length { min: 0, max: 1000 + db.t() }], ..notes()[i].clone() }])?
+            } else {
+                let ops: Vec<Op> = []
+                let met: Set<(u64, u64)> = Set.new()
+                for _j in 0..1 + t.pick(4) {
+                    let e = 1 + t.pick(8)
+                    let i = t.pick(3)
+                    if !met.insert((e, i)) { continue }
+                    if i == 2 { ops.push(add(e, "n", int(t.pick(3).to_i64()))); continue }
+                    let attr = ["note", "tag"][i]
+                    let there = db.now().all(e, attr)?
+                    if !there.is_empty() && t.pick(3) == 0 { ops.push(del(e, attr, there[t.pick(there.len())])) } else { ops.push(add(e, attr, text(random_text(mut t, 5)))) }
+                }
+                let _ = db.transact(ops)?
+            }
+            n.runs = std.num.max(n.runs, db.runs.len())
+            let harm = db.verify()?
+            if !harm.is_empty() { return "damage: $harm" }
+            let asked: Vec<str> = [VOCABULARY[t.pick(9)].clone(), "${VOCABULARY[t.pick(9)]} ${VOCABULARY[t.pick(9)]}", "tea a 7"]
+            if !flags[0] || !flags[1] { continue }
+            let when = t.pick(db.t() + 1)
+            let odd = search_differs(db.now(), "now", asked)?
+            if odd.is_empty() { odd = match t.pick(3) {
+                0 => search_differs(db.as_of(when), "as_of $when", asked)?,
+                1 => search_differs(db.since(when).s, "since $when", asked)?,
+                _ => search_differs(db.history().s, "history", asked)?,
+            } }
+            if !odd.is_empty() { return odd }
+            if ask(db.now(), FIND, [.Text { s: asked[1].clone() }]) != "[]" { n.found += 1 }
+            // During a transaction that is not taken.
+            let datoms: Vec<(Datom, Option<Hit>)> = []
+            for i in 0..2u64 {
+                let (e, v) = (1 + t.pick(8), text(random_text(mut t, 5)))
+                let there = db.now().all(e, ["note", "tag"][i])?
+                if i == 0 || t.bool() { if !there.is_empty() { datoms.push((Datom { e, a: i, v: there[0].clone(), add: false }, hit_with(db, e, i, there[0])?)) } }
+                if !there.contains(v) { datoms.push((Datom { e, a: i, v, add: true }, .None)) }
+            }
+            half_done(mut db, datoms, true)
+            odd = search_differs(view_at(db, db.t() + 1), "during", asked)?
+            half_done(mut db, datoms, false)
+            if !odd.is_empty() { return odd }
+            if !db.verify()?.is_empty() { return "damage after an undo" }
+        }
+    }
+    let want: Vec<str> = []
+    for again in [false, true] {
+        if again { reindex_with("/r.clot", l)? }
+        let db = start("/r.clot", false, l)?
+        defer Db.close(move db)
+        let harm = db.verify()?
+        if !harm.is_empty() { return "damage at the end, $again: $harm" }
+        if !flags[0] || !flags[1] { continue }
+        let got = "${ask(db.now(), FIND, [.Text { s: "tea" }])} ${ask(db.history().s, FIND, [.Text { s: "tea" }])}"
+        if again && got != want[0] { return "reindex: $got" }
+        want.push(got)
+    }
+    ""
+}
+
+priv fn assert_searches(seed: u64) needs { std.test.Asserts } {
+    let n = Work { found: 0, runs: 0, late: 0, open: 0 }
+    let proof = verify.check(name: "search", seed: seed, trials: 40) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            let said = try { search_trial(mut t, mut n)? } catch { e => { let x: Error = e; "$x" } }
+            if !said.is_empty() { std.test.fail_msg(said) }
+            said.is_empty()
+        }
+    }
+    proof.assert_ok()
+    assert n.found > 40 && n.runs > 3 && n.late > 5 && n.open > 80
+}
+
+test "random searches: the same as a look at all facts, in all views, 1 of 4" { assert_searches(51) }
+test "random searches: the same as a look at all facts, in all views, 2 of 4" { assert_searches(52) }
+test "random searches: the same as a look at all facts, in all views, 3 of 4" { assert_searches(53) }
+test "random searches: the same as a look at all facts, in all views, 4 of 4" { assert_searches(54) }
+
+test "words that many texts have, over many runs, and some that few have" {
+    let far: u64 = 0
+    let proof = verify.check(name: "many", seed: 61, trials: 4) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            try {
+                let db = start("/q.clot", true, Limits { facts: 200 + t.pick(300), cache: 20000, block: 300 })?
+                defer Db.close(move db)
+                let _ = db.declare(notes())?
+                for _i in 0..15u64 {
+                    let ops: Vec<Op> = []
+                    for e in 1 + t.pick(400)..401 {
+                        // Word 0 is in most, the last ones in one or two.
+                        let words = "${if t.pick(8) > 0 { "w0" } else { "" }} ${if t.pick(3) > 0 { "w1" } else { "" }} w${2 + t.pick(3)} w${5 + t.pick(1000)}"
+                        if t.pick(3) == 0 { ops.push(add(e, "note", text(words))) }
+                    }
+                    let _ = db.transact(ops)?
+                }
+                far += db.runs.len()
+                if !db.verify()?.is_empty() { return false }
+                let t1 = 2 + t.pick(14)
+                let seen = db.now().all(400, "note")?
+                let rare = if seen.is_empty() { "w9" } else if seen[0] is .Text { s } { "w1 ${s[s.rfind("w") ?? 0..s.len()]}" } else { "" }
+                for (s, name) in [(db.now(), "now"), (db.as_of(t1), "as_of"), (db.since(t1).s, "since"), (db.history().s, "history")] {
+                    let odd = search_differs(s, name, ["w0", "w0 w1", "w0 w1 w2 w0", rare.clone()])?
+                    if !odd.is_empty() { std.test.fail_msg(odd); return false }
+                }
+                true
+            } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+        }
+    }
+    proof.assert_ok()
+    assert far > 4
+}
+
+test "a word that is missing, too many, or has another end is reported, and reindex mends it" {
+    let cases: Vec<(str, str, fn(mut Db) -> ())> = [
+        ("nothing", "", { _db => }),
+        ("lost", WORDS, { db => let k = words_at(db.tail.live)[0].clone(); let _ = db.tail.live.by_attr.remove(k) }),
+        ("lost from the past", WORDS, { db => let k = words_at(db.tail.past)[0].clone(); let _ = db.tail.past.by_attr.remove(k) }),
+        ("left behind", PLACE, { db => let _ = db.tail.live.by_attr.insert(word_keys(ended_note(db), .None)[0].clone()) }),
+        ("another word", WORDS, { db => let _ = db.tail.live.by_attr.insert(word_keys(fact_of(3, 0, text("other"), 3, 0), .None)[0].clone()) }),
+        ("of an attribute without", PLACE, { db => let _ = db.tail.live.by_attr.insert(word_keys(fact_of(3, 2, text("x"), 3, 0), .None)[0].clone()) }),
+        ("no word", PLACE, { db => let _ = db.tail.live.by_attr.insert("${of_word(0, "Tea")}\u{1}\u{3}\u{0}") }),
+        ("live for past", PLACE, { db => let k = words_at(db.tail.past)[0].clone(); let _ = db.tail.past.by_attr.remove(k); let _ = db.tail.live.by_attr.insert(k) }),
+        // The same word of two texts of one entity, each with the end of the other one.
+        ("crossed", WORDS, { db =>
+            let (x, y) = (fact_of(5, 1, text("red"), 2, 5), fact_of(5, 1, text("red"), 2, 6))
+            for (h, end, now) in [(x.clone(), (4u64, 0u64), (5u64, 0u64)), (y.clone(), (5, 0), (4, 0))] { let _ = db.tail.past.by_attr.remove(word_keys(h, .Some(end))[0]); let _ = db.tail.past.by_attr.insert(word_keys(h, .Some(now))[0].clone()) }
+        }),
+    ]
+    for (name, says, change) in cases { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        {
+            let db = start("/m.clot", true, Limits { block: 100 })?
+            defer Db.close(move db)
+            let _ = db.declare(notes())?
+            let _ = db.transact([add(1, "note", text("green tea")), add(2, "note", text("tea")), add(3, "note", text("cup")), add(3, "n", int(1)), add(4, "note", text("pot")), add(5, "tag", text("red tea")), add(5, "tag", text("red cup"))])?
+            let _ = db.transact([add(1, "note", text("black tea"))])?
+            let _ = db.transact([del(5, "tag", text("red tea"))])?
+            let _ = db.transact([del(5, "tag", text("red cup"))])?
+            assert db.runs.is_empty() && db.verify()?.is_empty()
+            change(mut db)
+            let said = "${db.verify()?}"
+            if (said == "[]") != (name == "nothing") || !said.contains(says) { std.test.fail_msg("$name, in memory: $said") }
+            db.limits.facts = 1
+            let no = try { make_ready(mut db)?; "" } catch { e => "$e" }
+            // Whose end is among the live ones, without a beginning before it.
+            assert no.contains("the end of a fact that never began") == (name == "live for past") && db.runs.len() == (if no.is_empty() { 1 } else { 0 })
+            let then = "${db.verify()?}"
+            if (then == "[]") != (name == "nothing") || !then.contains(says) { std.test.fail_msg("$name, in a run: $then") }
+        }
+        assert reindex_said("/m.clot", small()) == ""
+        let db = start("/m.clot", false, small())?
+        defer Db.close(move db)
+        assert db.verify()?.is_empty() && ask(db.now(), "[:find [?e ...] :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", [.Text { s: "tea" }]) == "[1 2]"
+    } }
+}
+
+const WORDS: str = "the words are not the ones of the facts"
+
+priv fn words_at(s: Keys) -> Vec<str> { keys_of(s.by_attr).filter { k => is_word(k) } }
+
+/// The first note of entity 1, which ended.
+priv fn ended_note(db: Db) -> Hit { read_all(keys_of(db.tail.past.by_entity)[0], true).0 }
+
+/// A file with texts in several runs and in memory, some of them of the past, and no flag yet.
+priv fn unflagged(path: str, l: Limits) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start(path, true, l)?
+    errdefer Db.close(move db)
+    let attrs = notes()
+    for a in mut attrs { a.fulltext = false }
+    let _ = db.declare(attrs)?
+    for i in 0..12u64 { let _ = db.transact([add(1 + i % 5, "note", text("tea number $i and ${["a", "b", "c"][i % 3]}")), add(1 + i % 4, "tag", text("tag $i tea")), add(1, "n", int(i.to_i64()))])? }
+    let _ = db.transact([del(1, "tag", text("tag 0 tea"))])?
+    db
+}
+
+/// What is asked after the flags are there, or an error if they are not.
+priv fn all_found(db: Db) -> str needs { std.sys.Fs } fails { Error } {
+    if ask(db.now(), FIND, [.Text { s: "tea" }]) == "error 1: :note can't be searched: declare it with fulltext" { return "no flag" }
+    for (s, name) in [(db.now(), "now"), (db.as_of(9), "before the flag"), (db.history().s, "history")] {
+        let odd = search_differs(s, name, ["tea", "a tea", "number 7", "tag"])?
+        if !odd.is_empty() { return odd }
+    }
+    let harm = db.verify()?
+    if harm.is_empty() { "" } else { "$harm" }
+}
+
+test "a flag that comes later finds the texts that were there, also the old ones, and can't be taken back" {
+    for l in [small(), Limits { facts: 1, cache: 0, block: 100 }, Limits { facts: 30, cache: 1200, block: 100, merge: 100 }, Limits {}] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        {
+            let db = unflagged("/f.clot", l)?
+            defer Db.close(move db)
+            assert all_found(db)? == "no flag"
+            let t = db.declare(notes())?
+            let said = all_found(db)?
+            if !said.is_empty() || t != 15 { std.test.fail_msg(said) }
+            // A second time changes nothing.
+            let runs = db.mark.list
+            let _ = db.declare(notes())?
+            assert db.mark.list == runs || l.facts < 100
+            let off = notes()
+            off[1].fulltext = false
+            let no = try { let _ = db.declare(off)?; "" } catch { e => "$e" }
+            assert no.contains("attr: tag, why: is searchable, which can't be taken back")
+            let _ = db.transact([add(1, "note", text("tea again")), add(4, "tag", text("new tea")), del(4, "tag", text("tag 3 tea"))])?
+            assert all_found(db)? == ""
+        }
+        for again in [false, true] {
+            if again { reindex_with("/f.clot", l)? }
+            let db = start("/f.clot", false, l)?
+            defer Db.close(move db)
+            let said = all_found(db)?
+            if !said.is_empty() { std.test.fail_msg("opened, $again: $said") }
+        }
+    } }
+}
+
+test "what can't be searchable is refused, and nothing is written" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        old_file("/o.clot")?
+        let old = Db.open("/o.clot")?
+        defer Db.close(move old)
+        let db = Db.create("/n.clot")?
+        defer Db.close(move db)
+        let said = try { let _ = old.declare(notes())?; "" } catch { e => "$e" }
+        assert said.contains("attr: note, why: can't be searchable in a file of format 1") && old.t() == 0
+        let wrong = try { let _ = db.declare([Attr { name: "n", kind: .Int, fulltext: true }])?; "" } catch { e => "$e" }
+        assert wrong.contains("only a text can be searched, and this is Int") && db.t() == 0
+    }
+}
+
+test "an attribute is written as it always was, and one that can be searched so that older versions refuse it" {
+    let a = Attr { name: "x", kind: .Text, many: true, rules: [.Length { min: 1, max: 2 }] }
+    let plain = std.json.encode<Attr>(a)
+    assert plain == "{\"name\":\"x\",\"kind\":\"Text\",\"many\":true,\"unique\":false,\"rules\":[{\"Length\":{\"min\":1,\"max\":2}}]}"
+    let b = Attr { fulltext: true, ..a.clone() }
+    let other = std.json.encode<Attr>(b)
+    assert other == plain.replace("Text", "Searched")
+    assert std.json.decode<Attr>(plain)? == a && std.json.decode<Attr>(other)? == b
+    for k in KINDS { let x = Attr { name: "k", kind: k }; assert std.json.decode<Attr>(std.json.encode<Attr>(x))? == x }
+    assert (try std.json.decode<Attr>(plain.replace("Text", "Nope"))) is .Err { .. }
+}
+
+test "matches go by one by one, and count for :max-rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/s.clot", true, Limits { facts: 500 })?
+        defer Db.close(move db)
+        let _ = db.declare(notes())?
+        for i in 0..20u64 { let ops: Vec<Op> = []; for j in 1..101u64 { ops.push(add(i * 100 + j, "note", text("tea $j${if j == 7 { " rare" } else { "" }}"))) }; let _ = db.transact(ops)? }
+        let s = db.now()
+        let m = Meter {}
+        let count = "[:find (count ?e) . :where [(fulltext $ :note \"tea\") [[?e]]]"
+        // Only the count is kept.
+        assert "${answer("$count]", [.Now { s }], [], mut m)?}" == "2000" && m.ways[0] == 1 && m.used < 2010
+        assert ask(s, "$count :max-rows 1000]", []).contains("the query made more than 1000 rows")
+        // The best ten of them.
+        let best = "[:find ?e ?score :where [(fulltext $ :note \"tea\") [[?e _ _ ?score]]] :order-by [?score :desc] :limit 2"
+        assert ask(s, "$best]", []) == "[[1 0.7071067811865476] [2 0.7071067811865476]]" && ask(s, "$best :max-rows 3000]", []).contains("more than 3000 rows")
+        assert ask(s, "[:find (count ?e) . :where [(fulltext $ :note \"rare tea\") [[?e]]]]", []) == "20"
+    }
+}
+
+/// Texts without a flag, and then the flag with a cut at any write or flush.
+priv layer Flags(l: Limits): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/db")?
+        let db = try { unflagged("/db/c.clot", l)? } catch { e => fail io(e) }
+        Db.close(move db)
+        std.sys.Fs.write(ACK, [0u8])?
+    }
+    fn run() fails { std.sys.IoError } {
+        let db = try { start("/db/c.clot", false, l)? } catch { e => fail io(e) }
+        defer Db.close(move db)
+        for i in 0..2u8 {
+            try { let _ = if i == 0 { db.declare(notes())? } else { db.transact([add(2, "note", text("late tea")), del(4, "tag", text("tag 3 tea"))])? } } catch { e => fail io(e) }
+            std.sys.Fs.write(ACK, [i + 1])?
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let acked = std.sys.Fs.read(ACK)?[0]
+        try {
+            let db = start("/db/c.clot", false, l)?
+            defer Db.close(move db)
+            let said = all_found(db)?
+            if !(said.is_empty() || (said == "no flag" && acked == 0 && db.verify()?.is_empty())) || db.t() < 14 + acked.to_u64() || std.sys.Fs.size(db.fd)? != db.mark.end { return false }
+            // It goes on as if nothing had been.
+            let _ = db.declare(notes())?
+            for i in 0..6u64 { let _ = db.transact([add(1 + i % 3, "note", text("more tea $i"))])? }
+            all_found(db)?.is_empty()
+        } catch { std.sys.IoError { .. } => false, e => { let _: Error = e; false } }
+    }
+}
+
+test "a power cut at any write or flush while the words of old texts are written" {
+    for l in [small(), Limits { facts: 40, cache: 1200, block: 100 }, Limits { facts: 9, cache: 1200, block: 100, merge: 100 }] {
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Flags(l) } { std.sim.sim_fs_cut_sweep()? }
+        swept("flags", s)
+        assert s.edges() > 14
+    }
+}
+
+test "a write, flush or read that fails while the words of old texts are written leaves the file as it was" {
+    // What was written and read before the faults begin.
+    let (writes, reads): (u64, u64) = (70, 200)
+    let met: Vec<u64> = [0, 0, 0]
+    for kind in 0..3u64 { for at in 1..80u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let l = small()
+        { let db = unflagged("/c.clot", l)?; Db.close(move db) }
+        {
+            let db = start("/c.clot", false, l)?
+            defer Db.close(move db)
+            std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: reads + at } } else { std.sim.SimFsFaults { eio_at: writes + at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
+            let said = try { let _ = db.declare(notes())?; "" } catch { e => "$e" }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if !said.is_empty() {
+                met[kind] += 1
+                if kind == 2 {
+                    // The handle goes on, and what it does next is right.
+                    assert said.starts_with("Error.Io") && !db.poisoned && db.verify()?.is_empty() && all_found(db)? == "no flag" && std.sys.Fs.size(db.fd)? == db.mark.end
+                    let _ = db.transact([add(9, "note", text("tea for nine"))])?
+                    let _ = db.declare(notes())?
+                    assert all_found(db)? == ""
+                } else { assert db.poisoned }
+            } else { assert all_found(db)? == "" }
+        }
+        let db = start("/c.clot", false, l)?
+        defer Db.close(move db)
+        let then = all_found(db)?
+        if !(then.is_empty() || (then == "no flag" && kind < 2 && db.verify()?.is_empty())) { std.test.fail_msg("$kind, $at: $then") }
+    } } }
+    if !met.all({ n => n > 30 }) { std.test.fail_msg("$met") }
+}
+
+test "the words of old texts go through little memory" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let l = Limits { facts: 50, cache: 3000, block: 200 }
+        let db = unflagged("/l.clot", l)?
+        defer Db.close(move db)
+        let ops: Vec<Op> = []
+        for i in 0..400u64 { ops.push(add(100 + i, "note", text("one two three four five ${i % 7} $i"))) }
+        let _ = db.transact(ops)?
+        to_run(mut db)?
+        let (last, parts): (Option<str>, u64) = (.Some(""), 0)
+        while last is .Some(k) { last = fill_words(mut db, 0, k)?; parts += 1; assert tail_size(db) < 58; db.tail = no_tail() }
+        assert parts > 50
+        let _ = db.declare(notes())?
+        assert tail_size(db) < 10 && all_found(db)? == ""
+    }
+}

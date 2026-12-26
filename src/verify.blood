@@ -48,8 +48,8 @@ priv fn verify_marks(db: Db, mut p: Part, mut out: Vec<Damage>) -> Option<Mark> 
     older
 }
 
-/// What there is in a tree. `sound`: nothing in it is wrong. `parts` is where its blocks must be, and `size` what they take.
-priv struct Tree { sound: bool, n: u64, first: str, last: str, parts: Vec<Piece> = [Piece { from: 0, to: 0xffff_ffff_ffff_ffff }], size: u64 = 0 }
+/// What there is in a tree. `sound`: nothing in it is wrong. `words` is how many of its `n` keys are of words. `parts` is where its blocks must be, and `size` what they take.
+priv struct Tree { sound: bool, n: u64, first: str, last: str, parts: Vec<Piece> = [Piece { from: 0, to: 0xffff_ffff_ffff_ffff }], size: u64 = 0, words: u64 = 0 }
 
 /// Checks each block of the runs in use, and what is known about each run. Gives the first transaction of each one, and
 /// of what is in memory.
@@ -63,18 +63,20 @@ priv fn verify_runs(db: Db, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u
             if r.trees[tree] is .Some(root) { verify_tree(db.fd, root, tree % PAST, "", .None, mut x, mut out)? }
             bytes += x.size
             if !x.sound { sound[tree % PAST] = false; whole = false; continue }
-            if tree % PAST != BY_ATTR { size += x.n }
+            size += if tree % PAST == BY_ATTR { x.words } else { x.n }
             if x.n == 0 { continue }
             let (a, b) = (Reading { k: x.first, at: 0 }, Reading { k: x.last, at: 0 })
             if tree == BY_TX { first = next_number(mut a) }
             if tree % PAST == BY_ENTITY { low = std.num.min(low, next_number(mut a)); top = std.num.max(top, next_number(mut b)) }
         }
-        if whole && (size != r.size || low != r.low || top != r.top || first == 0 || bytes != length_of(r.parts)) {
+        if whole && (size != r.size || low != r.low || top != r.top || (first == 0 && top > 0) || bytes != length_of(r.parts)) {
             say(mut out, if r.parts.is_empty() { db.mark.foot.at } else { r.parts[0].from }, "the list of runs is wrong about what is in this one")
         }
         firsts.push(first)
     }
     firsts.push(db.covered + 1)
+    // One that has only words of older facts: they came right before the next one.
+    for i in 1..firsts.len() { let j = firsts.len() - 1 - i; if firsts[j] == 0 { firsts[j] = firsts[j + 1] } }
     firsts
 }
 
@@ -99,11 +101,15 @@ priv fn verify_tree(fd: std.os.Fd, l: Link, order: u64, from: view str, to: Opti
         if x.n == 0 { x.first = k.to_owned() }
         x.last = k.to_owned()
         x.n += 1
+        if order == BY_ATTR && is_word(k) { x.words += 1 }
     }
 }
 
 /// The run that has transaction `t`, or how many there are if it is in memory.
 priv fn run_of(firsts: Vec<u64>, t: u64) -> u64 { let i = firsts.len() - 1; while i > 0 && firsts[i] > t { i -= 1 }; i }
+
+/// Whether what came with `t` can be in run `i`.
+priv fn in_run(firsts: Vec<u64>, t: u64, i: u64, word: bool) -> bool { let r = run_of(firsts, t); r == i || (word && r < i) }
 
 /// The run, or the memory, that each source of `walks` is.
 priv fn owners(db: Db, trees: Vec<u64>) -> Vec<u64> {
@@ -207,35 +213,52 @@ priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
 /// beginning, and that end is live in its own run. A fact that ended in the same run is past there, once and with its
 /// end. And the times of one fact follow each other, which is also why each transaction of the log follows from the ones
 /// before.
+///
+/// A word of a fact goes with it, with the same end. But if the flag came later, it is in a later run than its fact. What the
+/// facts by attribute add to `words`, their words take away again.
 priv fn verify_facts(db: Db, tree: u64, firsts: Vec<u64>, mut out: Vec<Damage>) -> [u64; 4] needs { std.sys.Fs } fails { Error } {
-    let sum: [u64; 4] = [0u64; 4]
+    let (sum, words): ([u64; 4], [u64; 4]) = ([0u64; 4], [0u64; 4])
     let m = walks(db, [tree, PAST + tree], 0, "")
     let owner = owners(db, [tree, PAST + tree])
     // The last fact, where it is, and when it ended.
     let was = Hit { e: 0, i: 0, f: Fact { a: 0, v: .Bool { b: false }, t: 0, add: true } }
-    let (from, end): (u64, Option<(u64, u64)>) = (0, .None)
+    let (from, end, was_word): (u64, Option<(u64, u64)>, bool) = (0, .None, false)
     while next_raw(mut m)? is .Some((k, i)) {
         let live = i < m.live || i == m.runs.len()
         let r = Reading { k, at: 0 }
         let h = read_key(mut r, tree == BY_ENTITY)
         let over: Option<(u64, u64)> = if r.at < k.len() { .Some((next_number(mut r), next_number(mut r))) } else { .None }
+        let word = tree == BY_ATTR && is_word(k)
         let (x, y) = both_keys(h, over)
-        let right = k == (if tree == BY_ENTITY { x } else { y })
+        let searched = tree == BY_ATTR && has_words(db, h.f.a)
+        let right = (!word || searched) && k == (if tree == BY_ENTITY { x } else if word { word_keys(h, over).get_cloned(0) ?? "" } else { y })
         if over is .Some(o) {
-            count_in(mut sum, h.e, h.f.a, h.f.v, o.0, o.1, false)
-            right = right && (h.f.t, h.i) < o && run_of(firsts, o.0) == owner[i]
+            if !word { count_in(mut sum, h.e, h.f.a, h.f.v, o.0, o.1, false) }
+            right = right && (h.f.t, h.i) < o && in_run(firsts, o.0, owner[i], word)
         }
-        if end is .None && over is .Some(_) && h == was {
+        if end is .None && over is .Some(_) && h == was && word == was_word {
             right = right && live && owner[i] != from
+            if searched { balance(mut words, h, .None, word) }
         } else {
-            count_in(mut sum, h.e, h.f.a, h.f.v, h.f.t, h.i, true)
-            right = right && live == (over is .None) && run_of(firsts, h.f.t) == owner[i]
-            if h.e == was.e && h.f.a == was.f.a && h.f.v == was.f.v { right = right && (end is .Some(o) && o < (h.f.t, h.i)) }
+            if !word { count_in(mut sum, h.e, h.f.a, h.f.v, h.f.t, h.i, true) }
+            right = right && live == (over is .None) && in_run(firsts, h.f.t, owner[i], word)
+            if !word && !was_word && h.e == was.e && h.f.a == was.f.a && h.f.v == was.f.v { right = right && (end is .Some(o) && o < (h.f.t, h.i)) }
             from = owner[i]
         }
+        if searched { balance(mut words, h, over, !word) }
         if !right { say(mut out, if i < m.runs.len() { m.runs[i].root.at } else { db.mark.end }, "a fact of entity ${h.e} from transaction ${h.f.t} is not where it must be in an index") }
         was = move h
         end = over
+        was_word = word
     }
+    if words != [0u64; 4] { say(mut out, db.mark.foot.at, "the words are not the ones of the facts by attribute") }
     sum
+}
+
+/// Adds the words of `h` to `sum`, or takes them away.
+priv fn balance(mut sum: [u64; 4], h: Hit, end: Option<(u64, u64)>, plus: bool) {
+    for k in word_keys(h, end) {
+        let x = four(std.hash.blake3(std.bytes.of_str(k).view_of()))
+        for j in 0..4u64 { sum[j] = if plus { sum[j].wrapping_add(x[j]) } else { sum[j].wrapping_sub(x[j]) } }
+    }
 }

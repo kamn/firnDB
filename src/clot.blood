@@ -84,13 +84,37 @@ pub enum Rule {
     Count { by: str, min: u64, max: Option<u64> },
 }
 
-@derive(std.Json, Eq, Show)
+/// `fulltext` is for a text: a query can find its values by the words in them. It can be set later, and not taken back.
+@derive(Eq, Show)
 pub struct Attr {
     pub name: str,
     pub kind: Kind,
     pub many: bool = false,
     pub unique: bool = false,
     pub rules: Vec<Rule> = [],
+    pub fulltext: bool = false,
+}
+
+/// An `Attr` in the file. A text that can be searched has a kind of its own there: a version that doesn't know of words would
+/// skip a field, and take them for facts, but it refuses a kind that it doesn't know.
+@derive(std.Json)
+priv struct Filed { name: str, kind: str, many: bool, unique: bool, rules: Vec<Rule> }
+
+const SEARCHED: str = "Searched"
+
+impl std.Json for Attr {
+    fn to_json(a: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(Filed { name: a.name.clone(), kind: if a.fulltext { SEARCHED } else { kind_name(a.kind) }, many: a.many, unique: a.unique, rules: a.rules.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Attr fails { std.json.Bad } { std.Json.from_json_at<Attr>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Attr fails { std.json.Bad } {
+        let start = at
+        let Filed { name, kind, many, unique, rules } = std.Json.from_json_at<Filed>(bytes, mut at, depth)?
+        let fulltext = kind == SEARCHED
+        for k in KINDS { if fulltext && k == .Text || kind_name(k) == kind { return Attr { name: move name, kind: k, many, unique, rules: move rules, fulltext } } }
+        fail std.json.Bad { at: start, expected: "a kind", found: .Str }
+    }
+    fn absent() -> Attr fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "an attribute", found: .Missing } }
 }
 
 pub enum Op {
@@ -172,7 +196,7 @@ const BY_TX: u64 = 2
 /// To add to one of the first two: the same for the facts that ended.
 const PAST: u64 = 3
 
-/// The roots of its trees, how many keys the first, third and fourth of them have, and between which its entities are.
+/// The roots of its trees, how many keys the first, third and fourth of them have, with those of words in the others, and between which its entities are.
 /// `parts` is where its blocks are.
 @derive(std.Json)
 priv struct Run { parts: Vec<Piece>, size: u64, low: u64, top: u64, trees: Vec<Option<Link>> }
@@ -238,8 +262,22 @@ priv struct Scan { s: State, by_entity: bool, keys: Merged, end: Option<Hit> }
 priv fn scan(s: State, by_entity: bool, prefix: str) -> Scan from { s } {
     let .Facts { db } = s.of else { return Scan { s, by_entity, keys: Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: true }, end: .None } }
     let tree = if by_entity { BY_ENTITY } else { BY_ATTR }
+    // All facts of an attribute, and not its words.
+    let r = Reading { k: prefix, at: 0 }
+    let of_all: Option<u64> = if by_entity || prefix.is_empty() { .None } else { .Some(next_number(mut r)) }
+    let first = if of_all is .Some(a) && r.at == prefix.len() { of_kind(a, s.attrs[a].kind) } else { prefix.clone() }
     let trees: Vec<u64> = if s.t < db.mark.t || s.history { [tree, PAST + tree] } else { [tree] }
-    Scan { s, by_entity, keys: walks(db, trees, 0, prefix), end: .None }
+    Scan { s, by_entity, keys: walks(db, trees, 0, first), end: .None }
+}
+
+/// Goes on with the first key that isn't below `lo`.
+priv fn seek(mut c: Scan, lo: str) {
+    for r in mut c.keys.runs { r.lo = .Some(lo.clone()); r.block = no_block(); r.i = 0 }
+    for w in mut c.keys.sets { w.lo = lo.clone(); w.block = no_block(); w.i = 0; w.more = true }
+    c.keys.low = .None
+    c.keys.second = .None
+    c.keys.begun = false
+    c.end = .None
 }
 
 /// The next fact, or nothing after the last one.
@@ -310,6 +348,12 @@ priv fn having(s: State, a: u64, v: Value) -> Vec<u64> needs { std.sys.Fs } fail
 
 priv fn hit_of(d: Datom, t: u64, i: u64) -> Hit { Hit { e: d.e, i, f: Fact { a: d.a, v: d.v.clone(), t, add: d.add } } }
 
+/// Whether the words of attribute `a` are in the index.
+priv fn has_words(db: Db, a: u64) -> bool {
+    let now: view Vec<Attr> = db.schemas[db.schemas.len() - 1].attrs
+    (a < now.len() && now[a].fulltext) || (a < db.later.len() && db.later[a].fulltext)
+}
+
 /// Puts datom `i` of transaction `t` in effect. False, with nothing changed, if it does not fit the facts.
 ///
 /// The key of a fact in memory goes when the fact ends. One from before that is in a run, which can't change: the end
@@ -317,29 +361,33 @@ priv fn hit_of(d: Datom, t: u64, i: u64) -> Hit { Hit { e: d.e, i, f: Fact { a: 
 priv fn Db.apply(mut db: Db, d: Datom, t: u64, i: u64, mut ended: Vec<Ended>) -> bool needs { std.sys.Fs } fails { Error } {
     if d.a >= db.schemas[db.schemas.len() - 1].attrs.len() || d.e == 0 { return false }
     let was: Option<Hit> = .None
+    let words = has_words(db, d.a)
     {
         let c = scan(view_at(db, t), true, of_entity(d.e, .Some(d.a), .Some(d.v.clone())))
         was = next_hit(mut c)?
     }
     if was is .Some(h) {
         if d.add { return false }
-        if h.f.t > db.covered { take_keys(mut db.tail.live, h, .None) } else { put_keys(mut db.tail.live, h, .Some((t, i))) }
+        if h.f.t > db.covered { take_keys(mut db.tail.live, h, .None, words) } else { put_keys(mut db.tail.live, h, .Some((t, i)), words) }
         ended.push(Ended { was: h.clone(), i })
         return true
     }
-    if d.add { put_keys(mut db.tail.live, hit_of(d, t, i), .None) }
+    if d.add { put_keys(mut db.tail.live, hit_of(d, t, i), .None, words) }
     d.add
 }
 
 /// Takes the datoms of transaction `t` out again. A fact that comes back is as old as it was.
 priv fn Db.undo(mut db: Db, datoms: Vec<Datom>, t: u64, ended: Vec<Ended>) {
-    for i in 0..datoms.len() { if datoms[i].add { take_keys(mut db.tail.live, hit_of(datoms[i], t, i), .None) } }
-    for x in ended { if x.was.f.t > db.covered { put_keys(mut db.tail.live, x.was, .None) } else { take_keys(mut db.tail.live, x.was, .Some((t, x.i))) } }
+    for i in 0..datoms.len() { if datoms[i].add { let words = has_words(db, datoms[i].a); take_keys(mut db.tail.live, hit_of(datoms[i], t, i), .None, words) } }
+    for x in ended {
+        let words = has_words(db, x.was.f.a)
+        if x.was.f.t > db.covered { put_keys(mut db.tail.live, x.was, .None, words) } else { take_keys(mut db.tail.live, x.was, .Some((t, x.i)), words) }
+    }
 }
 
 /// The transaction of `frame`, which `next` marks, is there to stay. So what it ended is past.
 priv fn Db.settle(mut db: Db, tx: Tx, ended: Vec<Ended>, next: Mark) {
-    for x in ended { if x.was.f.t > db.covered { put_keys(mut db.tail.past, x.was, .Some((tx.t, x.i))) } }
+    for x in ended { if x.was.f.t > db.covered { let words = has_words(db, x.was.f.a); put_keys(mut db.tail.past, x.was, .Some((tx.t, x.i)), words) } }
     for d in tx.datoms {
         db.top = std.num.max(db.top, d.e)
         // About as long as it is in JSON. The frame can be much shorter than what it brings into memory.
@@ -357,6 +405,7 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
         let a = attrs[i].clone()
         let say: Vec<str> = []
         if a.name.is_empty() { say.push("an attribute needs a name") }
+        if a.fulltext && a.kind != .Text { say.push("only a text can be searched, and this is ${kind_name(a.kind)}") }
         let ordered: Kind = if a.kind == .Decimal || a.kind == .Instant { a.kind } else { .Int }
         for r in a.rules {
             let (want, other): (Kind, Option<str>) = match r {
@@ -711,6 +760,8 @@ pub linear struct Db {
     priv lists: [u64; 2],
     priv merge: Merge,
     priv schemas: Vec<Schema>,
+    /// While `reindex` goes through the log: the attributes at its end. So the words are there before the flag is.
+    priv later: Vec<Attr>,
     /// The time of the last transaction, and the highest entity.
     priv at: i64,
     priv top: u64,
@@ -746,7 +797,7 @@ priv fn start(path: str, make: bool, limits: Limits) -> Db needs { std.sys.Fs } 
 priv fn start_as(path: str, make: bool, again: bool, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(path, if make { .ReadWriteCreate } else { .ReadWrite })? } catch { e => fail Error.Io { what: "$e" } }
     let db = Db {
-        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }],
+        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
         at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false,
     }
     errdefer Db.close(move db)
@@ -820,7 +871,7 @@ priv fn Db.recover(mut db: Db, path: str, make: bool, again: bool) needs { std.s
             break
         }
         if next.t > best.t + 1 { fail Error.Corrupt { at, why: "the marks are older than the data" } }
-        if anew { db.mark = next.clone() } else { db.take_over(tx, next)? }
+        if anew { db.mark = next.clone(); let _ = add_attrs(mut db.schemas, tx.attrs, tx.t) } else { db.take_over(tx, next)? }
         if next.t == best.t && ((next.end != best.end && !anew) || next.hash != best.hash) {
             fail Error.Corrupt { at, why: "transaction ${next.t} is not the one that was acknowledged" }
         }
@@ -833,7 +884,12 @@ priv fn Db.recover(mut db: Db, path: str, make: bool, again: bool) needs { std.s
         try { std.sys.Fs.sync(db.fd, .Stable)? } catch { e => fail Error.Io { what: "$e" } }
         db.write_mark(m)?
     }
-    if anew && m.t > 0 { db.rebuild()? }
+    if anew && m.t > 0 {
+        db.later = db.schemas[db.schemas.len() - 1].attrs.clone()
+        db.schemas.truncate(1)
+        db.rebuild()?
+        db.later = []
+    }
 }
 
 /// Puts a transaction that is in the file in effect. `next` marks its frame, which is at the end of `db.mark`.
@@ -994,16 +1050,20 @@ pub fn Db.declare(mut db: Db, attrs: Vec<Attr>) -> u64 needs { std.sys.Clock, st
         for j in 0..i { if attrs[j].name == name { bad.push(Broken { e: 0, attr: name.clone(), why: "is declared twice" }) } }
         for o in db.now().attrs {
             if o.name == name && o.kind != attrs[i].kind { bad.push(Broken { e: 0, attr: name.clone(), why: "is ${kind_name(o.kind)} already" }) }
+            if o.name == name && o.fulltext && !attrs[i].fulltext { bad.push(Broken { e: 0, attr: name.clone(), why: "is searchable, which can't be taken back: declare it with fulltext" }) }
         }
     }
+    for a in attrs { if a.fulltext && db.mark.old { bad.push(Broken { e: 0, attr: a.name.clone(), why: "can't be searchable in a file of format 1, which has no index on the disk" }) } }
     if !bad.is_empty() { fail .Rejected { broken: bad } }
     let new = add_attrs(mut db.schemas, attrs, t)
     try {
         let was: [Attr] = if new { db.schemas[db.schemas.len() - 2].attrs.view_of() } else { db.schemas[db.schemas.len() - 1].attrs.view_of() }
         let broken = view_at(db, t).check_new(was)?
         if !broken.is_empty() { fail Error.Rejected { broken } }
-        db.commit(attrs.clone(), [], [])?
     } catch { e => { if new { db.schemas.truncate(db.schemas.len() - 1) }; fail e } }
+    // Before the frame, so the list of runs must not know of it yet.
+    if new && db.schemas.try_pop() is .Some(next) { index_words(mut db, next.attrs)?; db.schemas.push(move next) }
+    try { db.commit(attrs.clone(), [], [])? } catch { e => { if new { db.schemas.truncate(db.schemas.len() - 1) }; fail e } }
 }
 
 /// Makes all of `ops` true at once, or none. When it returns, they are on the disk.
@@ -1043,7 +1103,11 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, en
 /// Every change comes here first. If enough is in memory, it goes to a run.
 priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
-    if db.mark.old || !is_full(db) { return }
+    if !db.mark.old && is_full(db) { to_run(mut db)? }
+}
+
+/// Writes what is in memory as a run, and marks it.
+priv fn to_run(mut db: Db) needs { std.sys.Fs } fails { Error } {
     db.poisoned = true
     let stuck = false
     // If it fails, this merge begins again.
@@ -1077,7 +1141,79 @@ priv fn Db.go_to(mut db: Db, move s: Moved) {
     db.cache.with({ mut c => c = new_cache(max) })
 }
 
-priv fn tail_size(db: Db) -> u64 { db.tail.live.by_entity.len() + db.tail.past.by_entity.len() + db.tail.txs.len() }
+/// Before the attributes become `attrs`: writes the words of those that have facts and can be searched from then on. The words go
+/// through memory as facts do. No mark leads to the runs that this makes until the commit has one for both, so after a crash
+/// neither is there.
+priv fn index_words(mut db: Db, attrs: Vec<Attr>) needs { std.sys.Fs } fails { Error } {
+    let todo: Vec<u64> = []
+    for a in 0..db.schemas[db.schemas.len() - 1].attrs.len() {
+        if attrs[a].fulltext && !has_words(db, a) && db.history().s.any(false, of_attr(a, .None))? { todo.push(a) }
+    }
+    if todo.is_empty() { return }
+    if tail_size(db) > 0 { to_run(mut db)? }
+    db.poisoned = true
+    let end = db.mark.end
+    let before = Moved { runs: db.runs.clone(), dead: [], free: db.free.clone(), reach: db.reach, mark: db.mark.clone(), merge: no_merge() }
+    let stuck = false
+    try { db.write_words(todo, end, mut stuck)? } catch { e => {
+        db.go_to(move before)
+        if !stuck { cut_off(db.fd, end)?; db.poisoned = false }
+        fail e
+    } }
+    db.poisoned = false
+}
+
+priv fn Db.write_words(mut db: Db, todo: Vec<u64>, end: u64, mut stuck: bool) needs { std.sys.Fs } fails { Error } {
+    // What the marks lead to stays. The runs that are written here can take the place of each other.
+    let old = parts_of(db.runs)
+    let log = without([Piece { from: DATA, to: end }], join(join(free_in(db), old), foot_place(db.mark.foot)))
+    let room = room_in(db, end)
+    for a in todo {
+        let last: Option<str> = .Some("")
+        while last is .Some(k) {
+            last = fill_words(mut db, a, k)?
+            if last is .None && a == todo[todo.len() - 1] { break }
+            let s = write_index(db, room, end, false, .Some(log.clone()), no_merge(), mut stuck)?
+            room = join(without(room, parts_of(s.runs)), without(s.dead, old))
+            db.go_to(move s)
+        }
+    }
+    // An earlier run can have gone further than what is left. Nothing may be behind the last one.
+    cut_off(db.fd, end_in(room, end))?
+    let s = write_index(db, room, end, true, .Some(log), no_merge(), mut stuck)?
+    if s.mark.end > end {
+        // The frame comes behind it before there is a mark. Without its length this is torn until then.
+        try { let _ = std.sys.Fs.write_at(db.fd, end, [0u8; 8])?; std.sys.Fs.sync(db.fd, .Stable)? } catch { e => { stuck = true; fail Error.Io { what: "$e" } } }
+    }
+    db.mark = s.mark.clone()
+    db.go_to(move s)
+}
+
+/// Brings the words of the facts of `a` after the key `last` into memory, which has nothing else, until it is full. Gives the
+/// last key that was read, or nothing after the end.
+priv fn fill_words(mut db: Db, a: u64, last: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let to = no_tail()
+    let read = last.clone()
+    let over = false
+    {
+        let m = walks(db, [BY_ATTR, PAST + BY_ATTR], 0, of_kind(a, .Text))
+        if !last.is_empty() { for r in mut m.runs { r.lo = .Some(last.clone()) } }
+        go_on(mut m, last)?
+        m.begun = true
+        while words_in(to.live) + words_in(to.past) < db.limits.facts && to.bytes < db.limits.bytes {
+            let .Some((k, past)) = next_key(mut m)? else { over = true; break }
+            let r = Reading { k, at: 0 }
+            let h = read_key(mut r, false)
+            let end: Option<(u64, u64)> = if r.at < k.len() { .Some((next_number(mut r), next_number(mut r))) } else { .None }
+            for w in word_keys(h, end) { to.bytes += w.len(); let _ = if past { to.past.by_attr.insert(w.clone()) } else { to.live.by_attr.insert(w.clone()) } }
+            read = k
+        }
+    }
+    db.tail = move to
+    if over { .None } else { .Some(read) }
+}
+
+priv fn tail_size(db: Db) -> u64 { db.tail.live.by_entity.len() + db.tail.past.by_entity.len() + db.tail.txs.len() + words_in(db.tail.live) + words_in(db.tail.past) }
 
 priv fn is_full(db: Db) -> bool { tail_size(db) >= db.limits.facts || db.tail.bytes >= db.limits.bytes }
 
@@ -1173,7 +1309,7 @@ priv fn gather(db: Db, mut g: Merge, memory: bool, budget: u64, mut w: Writer) -
             put_key(mut w, k)?
             // All facts are here, so none of them can end without having begun.
             if g.from == 0 && tree < BY_TX && ends_alone(k, tree == BY_ENTITY) { fail Error.Corrupt { at: w.at, why: "an index has the end of a fact that never began: this is a mistake in clot" } }
-            if tree % PAST != BY_ATTR { g.run.size += 1 }
+            if tree % PAST != BY_ATTR || is_word(k) { g.run.size += 1 }
             if tree % PAST == BY_ENTITY {
                 let r = Reading { k, at: 0 }
                 let e = next_number(mut r)

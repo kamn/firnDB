@@ -1,7 +1,7 @@
 /// Facts as sorted keys. The order of the keys is the order of what they stand for:
 ///
 ///   by entity      e | a | value | t | i
-///   by attribute   a | value | e | t | i
+///   by attribute   a | value | e | t | i, and for each word of a text that can be searched  a | word | e | t | i
 ///   transactions   t | when it was made | where its frame is | how long that is | its hash, as four numbers
 ///
 /// `i` is the place of the datom in its transaction, so that the facts of an entity can be put in the order
@@ -63,6 +63,34 @@ priv fn push_value(mut k: Vec<u8>, v: Value) {
     }
 }
 
+/// The first byte of a word where a value would be. It is higher than those of all kinds, so the words of an attribute come
+/// after its facts.
+const WORD: u64 = 8
+
+/// What the keys start with of the facts of `a` that have the word `w`. There is no zero in a word.
+priv fn of_word(a: u64, w: str) -> str {
+    let k: Vec<u8> = Vec.with_capacity(64)
+    push_number(mut k, a)
+    k.push(WORD.to_u8())
+    k.push_str(w)
+    k.push(0)
+    k.push(0)
+    text_of(k)
+}
+
+/// A key for each word in the text of `h`, by attribute.
+priv fn word_keys(h: Hit, end: Option<(u64, u64)>) -> Vec<str> {
+    let .Text { s } = h.f.v else { return [] }
+    let rest: Vec<u8> = []
+    for n in [h.e, h.f.t, h.i] { push_number(mut rest, n) }
+    if end is .Some(x) { for n in [x.0, x.1] { push_number(mut rest, n) } }
+    let tail = text_of(rest)
+    each_once(words_of(s)).map { w => "${of_word(h.f.a, w)}$tail" }
+}
+
+/// Whether a key by attribute is one of a word.
+priv fn is_word(k: str) -> bool { let r = Reading { k, at: 0 }; let _ = next_number(mut r); r.k.byte(r.at).to_u64() == WORD }
+
 /// A key and how far it has been read.
 @derive(Copy)
 priv struct Reading { k: view str, at: u64 }
@@ -95,7 +123,7 @@ priv fn next_value(mut r: Reading) -> Value {
         2 => .Ref { e: next_number(mut r) },
         3 => .Bool { b: next_byte(mut r) == 1 },
         6 => { let hi = next_digits(mut r, 10, 0); .Uuid { u: Uuid { id: std.Uuid { hi, lo: next_digits(mut r, 10, 0) } } } },
-        4 | 7 => {
+        4 | 7 | WORD => {
             let from = r.at
             let escaped = false
             while r.k.byte(r.at) != 0 || r.k.byte(r.at + 1) != 0 { if r.k.byte(r.at) == 0 { escaped = true }; r.at += 1 }
@@ -124,6 +152,14 @@ priv fn of_attr(a: u64, v: Option<Value>) -> str {
     push_number(mut k, a)
     if v is .Some(x) { push_value(mut k, x) }
     text_of(k)
+}
+
+/// What the keys of all facts of `a` start with, by attribute, if they are of the kind `k`.
+priv fn of_kind(a: u64, k: Kind) -> str {
+    let out: Vec<u8> = []
+    push_number(mut out, a)
+    out.push(match k { .Int => 0, .Instant => 1, .Ref => 2, .Bool => 3, .Text => 4, .Decimal => 5, .Uuid => 6, .Bytes => 7 })
+    text_of(out)
 }
 
 /// The key of `h` by entity, and the one by attribute. `end` is the `t` and `i` of its end.
@@ -179,8 +215,8 @@ priv fn read_spot(k: str) -> Spot {
 /// that is right. But a mistake could have been written with one.
 priv fn is_key(k: view str, order: u64) -> bool {
     let at: u64 = 0
-    // Numbers, signed numbers, a value.
-    let parts = match order { BY_ENTITY => "nnvnn", BY_ATTR => "nvnnn", _ => "nsnnnnnn" }
+    // Numbers, signed numbers, a value, a value or a word.
+    let parts = match order { BY_ENTITY => "nnvnn", BY_ATTR => "nwnnn", _ => "nsnnnnnn" }
     for i in 0..parts.len() { if !passes(k, mut at, parts.byte(i)) { return false } }
     // The end of a fact.
     if at < k.len() && order != BY_TX && !(passes(k, mut at, 'n') && passes(k, mut at, 'n')) { return false }
@@ -191,12 +227,13 @@ priv fn passes(k: view str, mut at: u64, part: u8) -> bool {
     if at >= k.len() { return false }
     let head = k.byte(at).to_u64()
     at += 1
-    if part == 'v' {
+    if part == 'v' || part == 'w' {
+        if part == 'v' && head == WORD { return false }
         match head {
             0 | 1 => return passes(k, mut at, 's'),
             2 => return passes(k, mut at, 'n'),
             3 => at += 1,
-            4 | 7 => { while at + 1 < k.len() && (k.byte(at) != 0 || k.byte(at + 1) != 0) { at += 1 }; at += 2 },
+            4 | 7 | WORD => { while at + 1 < k.len() && (k.byte(at) != 0 || k.byte(at + 1) != 0) { at += 1 }; at += 2 },
             5 => { if !passes(k, mut at, 's') { return false }; at += 1 },
             6 => { if k.len() - at < 20 { return false }; for i in at..at + 20 { if k.byte(i) > 127 { return false } }; at += 20 },
             _ => return false,
@@ -212,18 +249,21 @@ priv fn passes(k: view str, mut at: u64, part: u8) -> bool {
     true
 }
 
-/// The same keys in both orders.
+/// The same keys in both orders, and those of words only by attribute.
 priv struct Keys { by_entity: std.BTreeSet<str>, by_attr: std.BTreeSet<str> }
 
 priv fn no_keys() -> Keys { Keys { by_entity: std.BTreeSet.new(), by_attr: std.BTreeSet.new() } }
 
-priv fn put_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>) {
+/// `words`: also those of the words in it.
+priv fn put_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>, words: bool = false) {
+    if words { for k in word_keys(h, end) { let _ = s.by_attr.insert(k.clone()) } }
     let (e, a) = both_keys(h, end)
     let _ = s.by_entity.insert(move e)
     let _ = s.by_attr.insert(move a)
 }
 
-priv fn take_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>) {
+priv fn take_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>, words: bool = false) {
+    if words { for k in word_keys(h, end) { let _ = s.by_attr.remove(k) } }
     let (e, a) = both_keys(h, end)
     let _ = s.by_entity.remove(e)
     let _ = s.by_attr.remove(a)
@@ -236,11 +276,14 @@ priv fn no_block() -> Block { Block { text: "", ends: [] } }
 
 priv fn key_at(b: Block, i: u64) -> view str { b.text[if i == 0 { 0 } else { b.ends[i - 1] }..b.ends[i]] }
 
-/// Goes through the keys that start with `prefix`, in order.
-priv struct Walk { set: view std.BTreeSet<str>, prefix: str, block: Block, i: u64, more: bool }
+/// How many keys of words there are.
+priv fn words_in(s: Keys) -> u64 { s.by_attr.len().saturating_sub(s.by_entity.len()) }
+
+/// Goes through the keys that start with `prefix`, in order, from `lo` on.
+priv struct Walk { set: view std.BTreeSet<str>, prefix: str, lo: str, block: Block, i: u64, more: bool }
 
 priv fn walk(set: std.BTreeSet<str>, prefix: str) -> Walk from { set } {
-    Walk { set, prefix: prefix.clone(), block: no_block(), i: 0, more: true }
+    Walk { set, prefix: prefix.clone(), lo: prefix.clone(), block: no_block(), i: 0, more: true }
 }
 
 @derive(Copy)
@@ -252,7 +295,7 @@ priv fn has_key(mut w: Walk) -> bool {
     if w.i < w.block.ends.len() { return true }
     if !w.more { return false }
     let n = w.block.ends.len()
-    let from: std.Bound<str> = if n == 0 { .Included { value: w.prefix.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
+    let from: std.Bound<str> = if n == 0 { .Included { value: w.lo.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
     let size: u64 = if n == 0 { 4 } else { std.num.min(4 * n, 256) }
     let b = no_block()
     w.more = try { w.set.for_each_range(from, .Unbounded, { k =>

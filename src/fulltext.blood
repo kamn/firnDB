@@ -1,0 +1,113 @@
+/// Finding texts by their words: the function `fulltext` of a query.
+///
+/// The index only tells which entities can have a text with all the words, and it is read in the order of those. What is in
+/// view, and what is in it, comes from the facts themselves.
+namespace clot
+
+/// The words of `s` in order: runs of letters and digits, in lower case. Folding also makes the two small sigmas one.
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (w, at): (str, u64) = ("", 0)
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if std.text.is_alphanumeric(d.c) { w.push_char(std.text.fold_char(std.text.lower_char(d.c))) }
+        else if !w.is_empty() { out.push(std.mem.take(mut w)) }
+    }
+    if !w.is_empty() { out.push(move w) }
+    out
+}
+
+/// In order, and none twice.
+priv fn each_once(move words: Vec<str>) -> Vec<str> {
+    words.sort()
+    let out: Vec<str> = []
+    for w in move words { if out.is_empty() || out[out.len() - 1] != w { out.push(move w) } }
+    out
+}
+
+/// How well `text` fits: for each of `words` the root of its share of the text, all added up. Nothing if one isn't in it.
+priv fn score_of(text: str, words: Vec<str>) -> Option<f64> {
+    let all = words_of(text)
+    let sum = 0.0
+    for w in words {
+        let n = all.count { x => x == w }
+        if n == 0 { return .None }
+        sum += std.f64.sqrt(n.to_f64() / all.len().to_f64())
+    }
+    .Some(sum)
+}
+
+/// Where the search is in the keys of one word: at entity `e`.
+priv struct Hunt { prefix: str, c: Scan, e: u64 }
+
+/// How many keys are passed one by one before it looks further ahead, which costs as much as some of them.
+const STRIDE: u64 = 32
+
+/// More words than this are not looked for in the index: each one takes a block of each run in memory.
+const HUNTS: u64 = 16
+
+/// Goes on to the first entity from `to` on. False if there is none.
+priv fn go_to_entity(mut h: Hunt, to: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    while h.e < to {
+        if n == STRIDE {
+            let k: Vec<u8> = []
+            push_number(mut k, to)
+            seek(mut h.c, "${h.prefix}${text_of(k)}")
+        }
+        n += 1
+        let .Some(x) = next_hit(mut h.c)? else { return false }
+        h.e = x.e
+    }
+    true
+}
+
+/// The first entity from `from` on that all of `hunts` have.
+priv fn meet_at(mut hunts: Vec<Hunt>, from: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let (to, same): (u64, u64) = (from, 0)
+    while same < hunts.len() {
+        same = 0
+        for h in mut hunts {
+            if !go_to_entity(mut h, to)? { return .None }
+            if h.e == to { same += 1 } else { to = h.e; same = 1 }
+        }
+    }
+    .Some(to)
+}
+
+priv fn asked_words(s: str, line: u64) -> Vec<str> fails { Error } {
+    let words = each_once(words_of(s))
+    if words.is_empty() { fail bad(line, "there is no word in ${std.text.fmt_quoted(s)} to look for") }
+    words
+}
+
+/// Gives `f` each way in which `row` fits a text in view that has all the words, by entity. It has to copy what it keeps.
+priv fn match_words(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Vec<Cell>) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    let .Fact { e, attr: .Some(a), v, t, ask: .Some(ask), .. } = step else { return }
+    let .Text { s: asked } = value_in(row, ask.words) else { return }
+    let words = asked_words(asked, line)?
+    let adds = clause_vars(step, false)
+    adds.retain { i => row[i] is .Nil }
+    let r = row.clone()
+    let hunts: Vec<Hunt> = []
+    let one: Option<u64> = if value_in(row, e) is .Ref { e: x } { .Some(x) } else { .None }
+    if one is .None { for w in words { if hunts.len() < HUNTS { let prefix = of_word(a, w); hunts.push(Hunt { prefix: prefix.clone(), c: scan(s, false, prefix), e: 0 }) } } }
+    let from: u64 = 1
+    loop {
+        let who: Option<u64> = if one is .None { meet_at(mut hunts, from)? } else if from == 1 { one } else { .None }
+        let .Some(x) = who else { return }
+        from = x + 1
+        let c = scan(s, true, of_entity(x, .Some(a), .None))
+        while next_hit(mut c)? is .Some(h) {
+            let .Text { s: text } = h.f.v else { continue }
+            let .Some(score) = score_of(text, words) else { continue }
+            if unify(mut r, e, .Ref { e: x }) && unify(mut r, v, Cell.of(h.f.v)) && unify(mut r, t, .Int { n: h.f.t.to_i64() }) && unify(mut r, ask.score, .Real { x: score }) {
+                f(r)?
+                // Another match would only give the same row again.
+                if adds.is_empty() { return }
+            }
+            for i in adds { r[i] = .Nil }
+        }
+    }
+}

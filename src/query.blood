@@ -90,8 +90,8 @@ priv enum Term { Any, Var { i: u64 }, Const { c: Cell } }
 priv enum Out { Test, One { to: Option<u64> }, Tuple { to: Vec<Option<u64>> }, Each { to: Option<u64> }, Rows { to: Vec<Option<u64>> } }
 
 priv enum Step {
-    /// `attr` is None if the attribute is a variable or `_`, and then it is `a`.
-    Fact { src: u64, e: Term, attr: Option<u64>, a: Term, v: Term, t: Term, op: Term },
+    /// `attr` is None if the attribute is a variable or `_`, and then it is `a`. With `ask` it is the function `fulltext`.
+    Fact { src: u64, e: Term, attr: Option<u64>, a: Term, v: Term, t: Term, op: Term, ask: Option<Ask> },
     Time { src: u64, t: Term, at: Term },
     /// `tys` is the kind of what the rows have in each place.
     Row { src: u64, at: Vec<Term>, tys: Vec<Ty> },
@@ -100,6 +100,9 @@ priv enum Step {
     /// was given.
     Fn { name: str, src: u64, attrs: Vec<u64>, sub: u64, args: Vec<Term>, gives: Ty, out: Out },
 }
+
+/// Which words the value must have, and where the score goes.
+priv struct Ask { words: Term, score: Term }
 
 /// `never`: it names an entity that isn't there. `fails`: it can end the query with an error.
 priv struct Clause { line: u64, step: Step, never: bool, fails: bool }
@@ -502,7 +505,7 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let t: Term = if items.len() > 3 { c.term(s, mut vars, items[3], .Is { k: .Int }, line)? } else { .Any }
     let op: Term = if items.len() > 4 { c.term(s, mut vars, items[4], .Is { k: .Bool }, line)? } else { .Any }
     let never = is_nobody(e) || is_nobody(v)
-    Clause { line, step: .Fact { src, e, attr, a, v, t, op }, never, fails: false }
+    Clause { line, step: .Fact { src, e, attr, a, v, t, op, ask: .None }, never, fails: false }
 }
 
 /// What the schema can be asked for. An attribute is its own name here, as where it is a variable in `[?e ?a ?v]`.
@@ -682,6 +685,7 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
     let full = if call.is_empty() { "" } else { symbol(call[0]) }
     let name = if full == "not=" { "!=" } else if full.starts_with("clojure.string/") { full["clojure.string/".len()..full.len()].clone() } else { full }
     if items.len() > 2 { fail bad(line, "($name) has more than one binding") }
+    if name == "fulltext" { return c.fulltext(dbs, mut vars, call, items, own, line)? }
     let args: Vec<Term> = []
     let attrs: Vec<u64> = []
     let src: u64 = 0
@@ -776,6 +780,27 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
     Clause { line, step: .Fn { name, src, attrs, sub, args, gives, out }, never, fails }
 }
 
+/// `[(fulltext $ :attr words) [[?e ?v ?tx ?score]]]`. A pattern for facts with one more condition.
+priv fn Compiler.fulltext(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, call: Vec<Form>, items: Vec<Form>, own: Option<u64>, line: u64) -> Clause needs { std.sys.Fs } fails { Error } {
+    if call.len() != 4 || !symbol(call[1]).starts_with("$") { fail bad(line, "(fulltext) takes a database, an attribute and the words to look for") }
+    let src = c.source(symbol(call[1]), own, line)?
+    let s: view State = dbs[src]
+    let a = attr_of(s, call[2], line)?
+    if !(s.of is .Facts { db } && has_words(db, a)) { fail bad(line, ":${s.attrs[a].name} can't be searched: declare it with fulltext") }
+    let words = c.term(s, mut vars, call[3], .Is { k: .Text }, line)?
+    if words is .Any { fail bad(line, "(fulltext) can't take _") }
+    if words is .Const { c: .Text { s: x } } { let _ = asked_words(x, line)? }
+    if items.len() < 2 { fail bad(line, "the result of (fulltext) goes nowhere: add [[?e ?v ?tx ?score]] after it") }
+    let out = binding(mut vars, items[1], line)?
+    let .Rows { to } = out else { fail bad(line, "(fulltext) gives rows: bind them as in [[?e ?v ?tx ?score]]") }
+    if to.len() > 4 { fail bad(line, "(fulltext) gives rows of 4 parts: entity, value, transaction, score") }
+    let ts: Vec<Term> = []
+    for i in 0..4u64 { ts.push(if i < to.len() && to[i] is .Some(v) { .Var { i: v } } else { .Any }) }
+    // Words that come later can be none.
+    let fails = words is .Var { .. }
+    Clause { line, step: .Fact { src, e: ts[0].clone(), attr: .Some(a), a: .Any, v: ts[1].clone(), t: ts[2].clone(), op: .Any, ask: .Some(Ask { words, score: ts[3].clone() }) }, never: false, fails }
+}
+
 /// The variables that a result goes to.
 priv fn out_vars(out: Out) -> Vec<u64> {
     let to: Vec<Option<u64>> = match out { .Test => [], .One { to: x } => [x], .Each { to: x } => [x], .Tuple { to: xs } => xs.clone(), .Rows { to: xs } => xs.clone() }
@@ -788,7 +813,8 @@ priv fn out_vars(out: Out) -> Vec<u64> {
 priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) -> Vec<(Term, Ty)> {
     let out: Vec<(Term, Ty)> = []
     match cl.step {
-        .Fact { src, e, attr, a, v, t, op } => {
+        .Fact { src, e, attr, a, v, t, op, ask } => {
+            if ask is .Some(x) { out.push((x.words.clone(), .Is { k: .Text })); out.push((x.score.clone(), .Other)) }
             out.push((e.clone(), .Is { k: .Ref }))
             out.push((a.clone(), .Is { k: .Text }))
             out.push((v.clone(), if attr is .Some(i) { .Is { k: dbs[src].attrs[i].kind } } else { .Any }))
@@ -1118,7 +1144,10 @@ priv fn call_shape(bound: Vec<bool>, rule: u64, args: Vec<Term>) -> Shape {
 priv fn clause_vars(step: Step, needs: bool) -> Vec<u64> {
     let ts: Vec<Term> = []
     match step {
-        .Fact { e, a, v, t, op, .. } => if !needs { ts = [e.clone(), a.clone(), v.clone(), t.clone(), op.clone()] },
+        .Fact { e, a, v, t, op, ask, .. } => {
+            if !needs { ts = [e.clone(), a.clone(), v.clone(), t.clone(), op.clone()] }
+            if ask is .Some(x) { ts.push(if needs { x.words.clone() } else { x.score.clone() }) }
+        },
         .Time { t, at, .. } => if !needs { ts = [t.clone(), at.clone()] },
         .Row { at, .. } => if !needs { ts = at.clone() },
         .Call { args, neg, .. } => if neg == needs { ts = args.clone() },
@@ -1223,8 +1252,9 @@ priv fn cost(rules: Vec<Pred>, dbs: Vec<view State>, bound: Vec<bool>, cl: Claus
             let n = args.count({ a => has_value(bound, a) })
             if n == args.len() { 2 } else if n > 0 { 4 } else { 7 }
         },
-        .Fact { src, e, attr, a, v, .. } => {
+        .Fact { src, e, attr, a, v, ask, .. } => {
             if has_value(bound, e) { return 1 }
+            if ask is .Some(_) { return 3 }
             let known = attr is .Some(_) || has_value(bound, a)
             if known && has_value(bound, v) { return if attr is .Some(i) && dbs[src].attrs[i].unique { 1 } else { 3 } }
             if known { 5 } else { 6 }
@@ -1564,8 +1594,9 @@ priv fn bind_row(row: Vec<Cell>, xs: Vec<Option<u64>>, c: Cell, line: u64, mut o
 }
 
 /// Gives `f` each way in which `row` fits the facts. It has to copy what it keeps.
-priv fn match_facts(s: State, step: Step, row: Vec<Cell>, f: (Vec<Cell>) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
-    let .Fact { e, attr, a, v, t, op, .. } = step else { return }
+priv fn match_facts(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Vec<Cell>) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    let .Fact { e, attr, a, v, t, op, ask, .. } = step else { return }
+    if ask is .Some(_) { match_words(s, step, line, row, f)?; return }
     let want_a = attr
     let name = value_in(row, a)
     if name is .Text { s: x } { want_a = s.attr_id(x); if want_a is .None { return } }
@@ -1868,7 +1899,7 @@ priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table:
     let step: view Step = b.clauses[order[at]].step
     let .Fact { src, .. } = step else { return false }
     let grew = false
-    match_facts(dbs[src], step, r) { x =>
+    match_facts(dbs[src], step, b.clauses[order[at]].line, r) { x =>
         spend(mut m, 1)?
         if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
         next.push(x.clone())
@@ -2028,7 +2059,7 @@ priv fn names_of_fns(fns: Vec<Func>) -> Vec<str> fails { Error } {
     let names: Vec<str> = []
     for g in fns {
         let name = g.name.clone()
-        if signature(name) is .Some(_) || ["q", "get-else", "get-some", "missing?", "tx-ids", "tx-data", "not="].any({ x => x == name }) { fail bad(0, "($name) is a function of clot already: give yours another name") }
+        if signature(name) is .Some(_) || ["q", "get-else", "get-some", "missing?", "tx-ids", "tx-data", "fulltext", "not="].any({ x => x == name }) { fail bad(0, "($name) is a function of clot already: give yours another name") }
         let f: Form = if (try read_edn(name)) is .Ok(x) { x } else { .Nil }
         if f != (Form.Symbol { s: name.clone() }) || is_var(name) || name.starts_with("$") { fail bad(0, "${std.text.fmt_quoted(name)} can't be the name of a function") }
         if names.contains(name) { fail bad(0, "($name) is given twice") }
