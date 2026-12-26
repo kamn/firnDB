@@ -504,6 +504,19 @@ test "reindex refuses what it can't repair, and changes nothing" {
         for i in 0..m.len() { b[i] = m.byte(i); b[SLOT + i] = m.byte(i) }
         std.sys.Fs.write("/x.clot", b)?
         assert reindex_said("/x.clot", tiny()).contains("transaction 8 does not follow") && std.sys.Fs.read("/x.clot")? == b
+        // The last transaction is a whole one of the same length, and not the one that the marks know.
+        cut_setup(tiny(), false)?
+        let was = std.sys.Fs.read("/db/c.clot")?
+        let best = read_mark(was.view_of(), best_at(was)) ?? genesis(false)
+        let f = frame(hash_at(was.view_of(), was.len() - 32), Tx { t: 4, at: 0, attrs: [], datoms: [Datom { e: 5, a: 1, v: text("aa"), add: true }] })
+        let g = frame(hash_at(was.view_of(), was.len() - 32), Tx { t: 4, at: 0, attrs: [], datoms: [Datom { e: 5, a: 1, v: text("bb"), add: true }] })
+        assert was.len() == best.end && f.len() == g.len()
+        let marks = bytes_of(Mark { t: 4, end: best.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..best })
+        for i in 0..marks.len() { was[i] = marks.byte(i); was[SLOT + i] = marks.byte(i) }
+        was.push_bytes(g.view_of())
+        std.sys.Fs.write("/z.clot", was)?
+        let opened = try { let db = start("/z.clot", false, tiny())?; Db.close(move db); "" } catch { e => "$e" }
+        assert opened.contains("not the one that was acknowledged") && reindex_said("/z.clot", tiny()) == opened && std.sys.Fs.read("/z.clot")? == was
         assert reindex_said("/none.clot", tiny()).starts_with("Error.Io") && !std.sys.Fs.exists("/none.clot")?
         // Format 1 has no indexes, and stays as it is.
         old_file("/o.clot")?
