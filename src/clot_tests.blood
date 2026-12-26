@@ -395,7 +395,7 @@ priv fn io(e: Error) -> std.sys.IoError { std.sys.io(.Invalid, "$e") }
 
 /// So low that each transaction finds enough in memory for a run, that a run has several levels, and that the cache
 /// has room for a few blocks of them.
-priv fn tiny() -> Limits { Limits { facts: 3, cache: 3000, block: 100 } }
+priv fn tiny() -> Limits { Limits { facts: 3, cache: 1200, block: 100 } }
 
 /// A file with three transactions, and the number of the last one that `transact` returned.
 priv fn cut_setup(l: Limits, old: bool) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {

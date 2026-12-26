@@ -1,0 +1,208 @@
+namespace clot
+
+/// What `look` has to say about a block, from all its keys.
+priv fn looked(n: Unpacked, lo: str, prefix: str) -> str {
+    let count = n.keys.ends.len()
+    if !n.links.is_empty() {
+        let j: u64 = 0
+        for i in 0..count { if !(lo < key_at(n.keys, i)) { j = i } }
+        let then: str = if j + 1 < count { std.text.fmt_quoted(key_at(n.keys, j + 1).to_owned()) } else { "" }
+        return "to ${n.links[j].at}, then $then"
+    }
+    let out: Vec<str> = []
+    let more = true
+    for i in 0..count {
+        let k = key_at(n.keys, i)
+        if k < lo { continue }
+        if k.starts_with(prefix) { out.push(k.to_owned()) } else { more = false }
+    }
+    "$out $more"
+}
+
+priv fn told_of(f: Found) -> str {
+    match f {
+        .Down { to, then } => "to ${to.at}, then ${if then is .Some(k) { std.text.fmt_quoted(k) } else { "" }}",
+        .Leaf { keys, more } => { let out: Vec<str> = []; for i in 0..keys.ends.len() { out.push(key_at(keys, i).to_owned()) }; "$out $more" },
+        .Miss => "miss",
+        .Bad => "bad",
+    }
+}
+
+/// All blocks below `l`, with it.
+priv fn blocks_of(fd: std.os.Fd, l: Link, mut out: Vec<Link>) needs { std.sys.Fs } fails { Error } {
+    out.push(l)
+    for x in load(fd, l)?.links { blocks_of(fd, x, mut out)? }
+}
+
+priv fn random_keys(mut t: std.Tape, most: u64) -> Vec<str> {
+    let set: Set<str> = Set.new()
+    for _i in 0..1 + t.pick(most) {
+        let v = if t.pick(12) == 0 { text("${"ab".repeat(t.pick(120))}${t.pick(9)}") } else { random_value(mut t) }
+        let (e, a) = both_keys(fact_of(1 + t.pick(40000), t.pick(3), v, 1 + t.pick(200), t.pick(3)), .None)
+        let _ = set.insert(if t.bool() { e } else { a })
+    }
+    let keys: Vec<str> = set.items()
+    keys.sort()
+    keys
+}
+
+priv fn write_with(fd: std.os.Fd, limit: u64, keys: Vec<str>) -> Link needs { std.sys.Fs } fails { Error } {
+    let w = write_run(fd, 0, limit)
+    for k in keys { put_key(mut w, k)? }
+    finish(mut w)? ?? no_foot()
+}
+
+test "to look in a block as it is in the file gives what its unpacked keys say" {
+    let (branches, leaves, hits, marks): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let proof = verify.check(name: "look", seed: 31, trials: 200) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            try {
+                let keys = random_keys(mut t, 300)
+                let fd = open_file()?
+                defer std.sys.Fs.close_quiet(move fd)
+                let blocks: Vec<Link> = []
+                blocks_of(fd, write_with(fd, [1u64, 100, 400, 4096][t.pick(4)], keys)?, mut blocks)?
+                for _i in 0..40u64 {
+                    let l = blocks[t.pick(blocks.len())]
+                    let (raw, n) = (read_block(fd, l)?, load(fd, l)?)
+                    if n.links.is_empty() { leaves += 1 } else { branches += 1 }
+                    // From this block, or from anywhere.
+                    let k = if t.bool() { key_at(n.keys, t.pick(n.keys.ends.len())).to_owned() } else { keys[t.pick(keys.len())].clone() }
+                    let (i, j) = (t.pick(k.len() + 1), t.pick(k.len() + 1))
+                    while !k.is_char_boundary(i) { i += 1 }
+                    while !k.is_char_boundary(j) { j += 1 }
+                    let prefix = k[0..std.num.min(i, j)].clone()
+                    for lo in [k.clone(), "$k\u{1}", k[0..std.num.max(i, j)].clone(), "${k[0..std.num.max(i, j)]}\u{0}", prefix.clone()] {
+                        let (got, want) = (told_of(look(raw.view_of(), lo, prefix)), looked(n, lo, prefix))
+                        if got != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} ${std.text.fmt_quoted(prefix)}: $got\n and not $want"); return false }
+                        if !got.starts_with("[]") { hits += 1 }
+                        // The second time a cache begins further on.
+                        let c = new_cache(100_000)
+                        keep(mut c, l, raw.clone())
+                        for _j in 0..2u64 { if told_of(look_up(mut c, l, lo, prefix)) != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} from a mark"); return false } }
+                        let _ = c.slots.modify(l.at) { s => if s.starts.len() > 0 { marks += 1 } }
+                    }
+                }
+                true
+            } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+        }
+    }
+    proof.assert_ok()
+    assert branches > 1000 && leaves > 1000 && hits > 5000 && marks > 2000
+}
+
+test "no bytes make who looks in a block crash" {
+    let proof = verify.check(name: "look at anything", seed: 32, trials: 6000) { mut t =>
+        let b: Vec<u8> = [t.pick(3).to_u8()]
+        for _i in 0..t.pick(150) { b.push(if t.pick(4) > 0 { t.pick(8).to_u8() } else { t.pick(256).to_u8() }) }
+        let k = ["", "\u{1}", "\u{2}\u{3}", "\u{2}\u{3}\u{1}", "\u{7}\u{7}"][t.pick(5)].clone()
+        let said = told_of(look(b.view_of(), k, if t.bool() { k } else { "" }))
+        !said.is_empty()
+    }
+    proof.assert_ok()
+    // Nothing, no key, another kind, a key that shares with none, one cut short, one that shares too much, no whole link, no text.
+    let bad: Vec<Vec<u8>> = [[], [0], [2, 0, 1, 97], [0, 1, 1, 97], [0, 0, 2, 97], [0, 0, 1, 97, 2, 1, 98], [1, 0, 1, 97, 0], [0, 0, 1, 255], [0, 0, 1, 97, 255, 255]]
+    for x in bad { assert told_of(look(x.view_of(), "", "")) == "bad" }
+}
+
+test "blocks are filled up to their limit, and say the same" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let keys: Vec<str> = []
+        for i in 0..40_000u64 { keys.push(both_keys(fact_of(i + 1, i % 3, int((i * 7919 % 1000).to_i64()), 1 + i / 1000, i % 1000), .None).0.clone()) }
+        let root = write_with(fd, 4096, keys)?
+        let blocks: Vec<Link> = []
+        blocks_of(fd, root, mut blocks)?
+        let full: u64 = 0
+        for l in blocks { assert l.len <= 4096; if l.len == 4096 { full += 1 } }
+        // All but the last one of each level.
+        assert blocks.len() > 100 && full + 3 >= blocks.len()
+        let cache = Mutex.new(new_cache(100_000))
+        defer { let _ = Mutex.into_inner(move cache) }
+        let w = walk_run(fd, cache, root, "")
+        assert read_run(mut w)? == keys && is_sound(cache)
+        // One by one, through branches of so many keys that a search begins at a mark.
+        for i in 0..keys.len() / 13 {
+            let one = walk_run(fd, cache, root, keys[13 * i])
+            assert read_run(mut one)? == [keys[13 * i].clone()]
+        }
+        assert is_sound(cache)
+    }
+}
+
+test "a cached block is only for who has its hash, also when the place got other bytes" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let cache = Mutex.new(new_cache(100_000))
+        defer { let _ = Mutex.into_inner(move cache) }
+        let (one, two): (Vec<str>, Vec<str>) = (["a", "b"], ["c", "d"])
+        let old = write_with(fd, 100, one)?
+        assert told(fd, cache, old, "") == "$one"
+        // It doesn't come from the disk again.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+        assert told(fd, cache, old, "") == "$one"
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let new = write_with(fd, 100, two)?
+        assert new.at == old.at && new.len == old.len
+        for _i in 0..2u64 { assert told(fd, cache, new, "") == "$two" && is_sound(cache) }
+        assert told(fd, cache, old, "").starts_with("Error.Corrupt") && told(fd, cache, new, "") == "$two"
+        cache.with({ mut c => forget(mut c, new.at); forget(mut c, 77) })
+        assert is_sound(cache) && cache.with({ mut c => c.slots.len() + c.lines[0].len() + c.sizes[0] }) == 0
+        assert told(fd, cache, new, "") == "$two"
+    }
+}
+
+test "a block that left the cache is checked again" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let keys = some_keys(60)
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let root = write_with(fd, 100, keys)?
+        let blocks: Vec<Link> = []
+        blocks_of(fd, root, mut blocks)?
+        for l in blocks {
+            let cache = Mutex.new(new_cache(SMALL))
+            defer { let _ = Mutex.into_inner(move cache) }
+            assert told(fd, cache, root, "") == "$keys"
+            let b = read_block(fd, l)?
+            // The last byte of a leaf is one of a text or a number, so only the hash can tell.
+            let last = b.len() - 1
+            let _ = std.sys.Fs.write_at(fd, l.at + last, [b.byte(last) ^ 1])?
+            let failed = false
+            for _i in 0..3u64 {
+                let said = told(fd, cache, root, "")
+                if said.starts_with("Error.Corrupt") { failed = true } else { assert said == "$keys" }
+                // Others take the place of it.
+                for k in keys { let _ = told(fd, cache, root, k) }
+            }
+            assert failed || cache.with({ mut c => c.slots.contains(l.at) })
+            let _ = std.sys.Fs.write_at(fd, l.at, b.view_of())?
+            assert told(fd, cache, root, "") == "$keys" && is_sound(cache)
+        }
+    }
+}
+
+test "a block that can't be read is an error, also with the right hash" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw: Vec<u8> = [0, 0, 1, 97, 2, 1, 98]
+        let _ = std.sys.Fs.write_at(fd, 0, raw.view_of())?
+        let cache = Mutex.new(new_cache(SMALL))
+        defer { let _ = Mutex.into_inner(move cache) }
+        for _i in 0..2u64 { assert told(fd, cache, Link { at: 0, len: raw.len(), hash: sum_of(raw.view_of()) }, "").starts_with("Error.Corrupt") }
+    }
+}
+
+test "leaves leave the cache before branches do" {
+    let c = new_cache(8 * weight(raw_of(1, 100)))
+    for at in 1..4u64 { keep_one(mut c, at, 1, 100) }
+    for at in 10..200u64 { keep_one(mut c, at, 0, 100) }
+    for at in 1..4u64 { assert c.slots.contains(at) }
+    assert c.slots.contains(199) && c.lines[0].len() > 4
+    // Too many branches leave a quarter to leaves, and take turns.
+    for at in 200..400u64 { keep_one(mut c, at, 1, 100); keep_one(mut c, at + 1000, 0, 100) }
+    assert !c.slots.contains(1) && c.slots.contains(399) && c.lines[1].len() > 4 && c.lines[0].len() > 1
+}

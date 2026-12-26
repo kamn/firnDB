@@ -25,10 +25,10 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 /// blocks of runs, and `block` is about how long one is in the file. Tests set them low.
 ///
 /// Measured with 2 and 10 million facts. Fewer facts make a load a third slower, and ten times as many take 80 MB more
-/// for a load that is a fifth faster. A cache of 64 MB makes random lookups two to six times as fast, one of 8 MB up to
-/// a half faster, and neither changes loads or scans.
+/// for a load that is a fifth faster. With 2 million, a cache of 64 MB makes random lookups four to six times as fast, one
+/// of 8 MB up to a fifth faster. A block of 4096 has its hash as fast as one of 1024: see `fill_up`.
 @derive(Copy)
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 2048 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 4096 }
 
 // ---- Data and its rules ----
 

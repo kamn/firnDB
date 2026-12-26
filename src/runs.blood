@@ -34,72 +34,135 @@ priv struct Unpacked { keys: Block, links: Vec<Link> }
 
 // ---- The cache ----
 
-priv struct Slot { node: Unpacked, used: bool }
+/// A block as it is in the file, and the hash that it was checked against. A search can begin at `starts[i]`, which comes
+/// right after key `i` of `marks`. These are made when somebody asks for the block again, since most are asked for once.
+priv struct Slot { raw: std.bytes.Bytes, hash: Sum, used: bool, marks: Block, starts: Vec<u64> }
 
-/// Blocks that were checked, by their place. `line` has the next one to drop in front. `size` is about how many
-/// bytes they take, unpacked, and never more than `max`.
-priv struct Cache { slots: Map<u64, Slot>, line: std.VecDeque<u64>, size: u64, max: u64 }
+/// Blocks that were checked, by their place. The lines have the next one to drop in front: `lines[0]` is of leaves, and
+/// `lines[1]` of branches. `sizes` is about how many bytes each takes, and together never more than `max`.
+priv struct Cache { slots: Map<u64, Slot>, lines: Vec<std.VecDeque<u64>>, sizes: [u64; 2], max: u64 }
 
-priv fn new_cache(max: u64) -> Cache { Cache { slots: Map.new(), line: std.VecDeque.new(), size: 0, max } }
+priv fn new_cache(max: u64) -> Cache { Cache { slots: Map.new(), lines: [std.VecDeque.new(), std.VecDeque.new()], sizes: [0u64; 2], max } }
 
-/// What a block takes in the cache, with its place in the map and the line. Blood asks for memory in powers of two.
-// ponytail: macOS adds a third to larger pieces, so 64 MB of blocks were measured as 91 MB. Lower `max` if it matters.
-priv fn weight(n: Unpacked) -> u64 { room(n.keys.text.len()) + room(8 * n.keys.ends.len()) + room(48 * n.links.len()) + 200 }
+/// What a block takes in the cache, with its marks and its place in the map and the line. macOS adds up to a quarter to it:
+/// measured.
+priv fn weight(raw: std.bytes.Bytes) -> u64 { let n = raw.cap(); n + n / 2 + 200 }
 
-priv fn room(bytes: u64) -> u64 { let x: u64 = 32; while x < bytes + 8 { x *= 2 }; if bytes == 0 { 0 } else { x } }
+/// Every 16th key of a block and where the next one begins, as long as they take less than an eighth of it.
+priv fn marks_of(b: [u8]) -> (Block, Vec<u64>) {
+    let (text, last) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (ends, starts, at, n): (Vec<u64>, Vec<u64>, u64, u64) = ([], [], 1, 0)
+    while at < b.len {
+        let .Some(x) = entry_at(b, at) else { break }
+        if x.shared > last.len() { break }
+        last.truncate(x.shared)
+        last.push_bytes(b[x.rest..x.end])
+        at = x.end + (if b[0] == 1 { 48 } else { 0 })
+        n += 1
+        if n % 16 > 0 { continue }
+        if text.len() + last.len() + 16 * (ends.len() + 1) > b.len / 8 { break }
+        text.push_bytes(last.view_of())
+        ends.push(text.len())
+        starts.push(at)
+    }
+    let all = try { text.into_str()? } catch { std.Malformed { .. } => return (no_block(), []) }
+    (Block { text: move all, ends: move ends }, starts)
+}
 
-/// Keeps a block. Those in front of the line make room for it, and who was asked for since goes to its end instead.
-priv fn keep(mut c: Cache, at: u64, move n: Unpacked) {
-    let w = weight(n)
-    if w > c.max || c.slots.contains(at) { return }
-    while c.size + w > c.max {
-        let .Some(old) = c.line.pop_front() else { return }
+priv fn kind_at(raw: std.bytes.Bytes) -> u64 { if raw.is_empty() || raw.byte(0) == 0 { 0 } else { 1 } }
+
+/// Keeps a block. Those in front of the line make room for it, and who was asked for since goes to its end instead. Leaves
+/// go first, down to a quarter of the cache: a branch saves a read for many more keys.
+priv fn keep(mut c: Cache, l: Link, move raw: std.bytes.Bytes) {
+    let (w, kind) = (weight(raw), kind_at(raw))
+    if w > c.max || (c.slots.get_view(l.at) is .Some(s) && s.hash == l.hash) { return }
+    forget(mut c, l.at)
+    while c.sizes[0] + c.sizes[1] + w > c.max {
+        let x: u64 = if c.lines[1].is_empty() || (c.sizes[0] > c.max / 4 && !c.lines[0].is_empty()) { 0 } else { 1 }
+        let .Some(old) = c.lines[x].pop_front() else { return }
         let used = false
         let _ = c.slots.modify(old) { s => used = s.used; s.used = false }
-        if used { c.line.push_back(old); continue }
-        if c.slots.remove(old) is .Some(s) { c.size -= weight(s.node) }
+        if used { c.lines[x].push_back(old); continue }
+        if c.slots.remove(old) is .Some(s) { c.sizes[x] -= weight(s.raw) }
     }
-    c.size += w
-    c.line.push_back(at)
-    c.slots.insert(at, Slot { node: move n, used: false })
+    c.sizes[kind] += w
+    c.lines[kind].push_back(l.at)
+    c.slots.insert(l.at, Slot { raw: move raw, hash: l.hash, used: false, marks: no_block(), starts: [] })
+}
+
+/// Drops the block at a place in the file. It needn't be called when a place gets other bytes: who comes with another hash
+/// doesn't get the old block, and `keep` puts the new one in its stead.
+priv fn forget(mut c: Cache, at: u64) {
+    let .Some(s) = c.slots.remove(at) else { return }
+    let kind = kind_at(s.raw)
+    c.sizes[kind] -= weight(s.raw)
+    for _i in 0..c.lines[kind].len() { if c.lines[kind].pop_front() is .Some(x) && x != at { c.lines[kind].push_back(x) } }
 }
 
 // ---- Reading ----
 
-priv fn load(fd: std.os.Fd, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
+/// Reads the block of `l`, and checks it.
+priv fn read_block(fd: std.os.Fd, l: Link) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let raw = std.bytes.Bytes.new()
     try { let _ = std.sys.Fs.read_at(fd, l.at, l.len, mut raw)? } catch { e => fail Error.Io { what: "$e" } }
-    if raw.len() == l.len && sum_of(raw.view_of()) == l.hash {
-        let block = unpack(raw.view_of())
-        if move block is .Some(n) { return n }
+    if raw.len() != l.len || sum_of(raw.view_of()) != l.hash { fail bad_block(l) }
+    raw
+}
+
+priv fn bad_block(l: Link) -> Error { Error.Corrupt { at: l.at, why: "a block of an index is damaged" } }
+
+priv fn load(fd: std.os.Fd, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
+    let raw = read_block(fd, l)?
+    let block = unpack(raw.view_of())
+    if move block is .Some(n) { n } else { fail bad_block(l) }
+}
+
+/// A number, or the highest one if there is none at `at`, which no length can be.
+priv fn read_varint(b: [u8], mut at: u64) -> u64 {
+    let (n, shift): (u64, u64) = (0, 0)
+    while at < b.len && shift < 63 {
+        let x = b[at].to_u64()
+        at += 1
+        n = n | ((x & 127) << shift)
+        if x < 128 { return n }
+        shift += 7
     }
-    fail Error.Corrupt { at: l.at, why: "a block of an index is damaged" }
+    std.u64.MAX
+}
+
+priv fn link_at(b: [u8], at: u64) -> Link { Link { at: u64_at(b, at), len: u64_at(b, at + 8), hash: Sum { b: hash_at(b, at + 16) } } }
+
+/// Goes through the keys of a block. `rest` is where the bytes of the key begin that aren't as in the one before, and
+/// `end` where they end. `shared` is how many there are of the others.
+@derive(Copy)
+priv struct Entry { shared: u64, rest: u64, end: u64 }
+
+/// The entry at `at`, or nothing if there is no whole one. Whether `shared` can be is for the caller to see.
+priv fn entry_at(b: [u8], at: u64) -> Option<Entry> {
+    let i = at
+    let (shared, n): (u64, u64) = (0, 0)
+    if b.len - at > 1 && (b[at] | b[at + 1]) < 128 { shared = b[at].to_u64(); n = b[at + 1].to_u64(); i += 2 } else { shared = read_varint(b, mut i); n = read_varint(b, mut i) }
+    if n > b.len - i || (b[0] == 1 && b.len - i - n < 48) { return .None }
+    .Some(Entry { shared, rest: i, end: i + n })
 }
 
 priv fn unpack(b: [u8]) -> Option<Unpacked> {
     if b.is_empty() || b[0] > 1 { return .None }
-    let text = std.bytes.Bytes.with_capacity(2 * b.len)
-    let last = std.bytes.Bytes.new()
+    let (text, last) = (std.bytes.Bytes.with_capacity(2 * b.len), std.bytes.Bytes.new())
     let (ends, links): (Vec<u64>, Vec<Link>) = ([], [])
     let at: u64 = 1
     while at < b.len {
-        let .Ok { value: shared, next } = bind.read_uleb128(b, at) else { return .None }
-        let .Ok { value: rest, next: from } = bind.read_uleb128(b, next) else { return .None }
-        if shared > last.len() || rest > b.len - from { return .None }
-        last.truncate(shared)
-        last.push_bytes(b[from..from + rest])
+        let .Some(x) = entry_at(b, at) else { return .None }
+        if x.shared > last.len() { return .None }
+        last.truncate(x.shared)
+        last.push_bytes(b[x.rest..x.end])
         text.push_bytes(last.view_of())
         ends.push(text.len())
-        at = from + rest
-        if b[0] == 1 {
-            if b.len - at < 48 { return .None }
-            links.push(Link { at: u64_at(b, at), len: u64_at(b, at + 8), hash: Sum { b: hash_at(b, at + 16) } })
-            at += 48
-        }
+        at = x.end
+        if b[0] == 1 { links.push(link_at(b, at)); at += 48 }
     }
     if ends.is_empty() { return .None }
-    // Without the space that `text` grew into, so that its weight in the cache is true.
-    let all = try { std.bytes.to_str(text.view_of())? } catch { std.Malformed { .. } => return .None }
+    let all = try { text.into_str()? } catch { std.Malformed { .. } => return .None }
     .Some(Unpacked { keys: Block { text: move all, ends: move ends }, links: move links })
 }
 
@@ -113,35 +176,91 @@ priv fn lower(b: Block, k: str) -> u64 {
 /// What a block says to who looks for the keys from `lo` on that start with `prefix`.
 priv enum Found {
     Miss,
+    /// This is no block.
+    Bad,
     /// Look in this block. `then` is the first key of the one after it.
     Down { to: Link, then: Option<str> },
     /// These are in this leaf, and whether the next leaf can have more.
     Leaf { keys: Block, more: bool },
 }
 
-priv fn look(n: Unpacked, lo: str, prefix: str) -> Found {
-    let i = lower(n.keys, lo)
-    let count = n.keys.ends.len()
-    if !n.links.is_empty() {
-        // The last block that starts at `lo` or before it.
-        let j = if i < count && key_at(n.keys, i) == lo { i } else if i == 0 { 0 } else { i - 1 }
-        return .Down { to: n.links[j], then: if j + 1 < count { .Some(key_at(n.keys, j + 1).to_owned()) } else { .None } }
+/// Looks in a block without unpacking the keys before `lo`. `same` is how many bytes the last one has in common with `lo`.
+/// One that shares more than that with the last one is on the same side of `lo`.
+priv fn look(b: [u8], lo: str, prefix: str) -> Found { look_after(b, 1, "", lo, prefix) }
+
+/// The same from `start` on, where the key after `before` begins. That one must be below `lo`.
+priv fn look_after(b: [u8], start: u64, before: str, lo: str, prefix: str) -> Found {
+    if b.len < 2 || b[0] > 1 { return .Bad }
+    let want: [u8] = lo
+    // `to` is where the link of the key before is, if there was one.
+    let link: u64 = if b[0] == 1 { 48 } else { 0 }
+    let (at, same, to): (u64, u64, u64) = (start, std.bytes.common_prefix_len(before, lo), if start > 1 { start - link } else { 0 })
+    while at < b.len {
+        // Most keys are passed here: those on the same side as the last one, and those that are lower in their first byte.
+        while b.len - at > 2 && (b[at] | b[at + 1]) < 128 {
+            let (shared, n) = (b[at].to_u64(), b[at + 1].to_u64())
+            // Keys go up, so one that is lower than `lo` can't share less with the last one than that shares with `lo`.
+            if shared <= same && (shared == want.len || b[at + 2] >= want[shared]) { break }
+            let next = at + 2 + n + link
+            if (at == 1 && shared > 0) || next > b.len { return .Bad }
+            to = next - link
+            at = next
+        }
+        if at == b.len { break }
+        let .Some(x) = entry_at(b, at) else { return .Bad }
+        if x.shared <= same {
+            let n = x.shared + std.bytes.common_prefix_len(b[x.rest..x.end], want[x.shared..want.len])
+            let size = x.shared + x.end - x.rest
+            let below = n < want.len && (n == size || b[x.rest + n - x.shared] < want[n])
+            // The last block that starts at `lo` or before it is the one to go to.
+            if !below && !(b[0] == 1 && n == want.len && n == size) { return look_from(b, at, x, want, prefix, to) }
+            same = n
+        } else if at == 1 { return .Bad }
+        to = x.end
+        at = to + link
     }
-    let j = i
-    if prefix.is_empty() { j = count } else { while j < count && key_at(n.keys, j).starts_with(prefix) { j += 1 } }
-    let out = no_block()
-    if j > i {
-        let from: u64 = if i == 0 { 0 } else { n.keys.ends[i - 1] }
-        let part: view str = n.keys.text[from..n.keys.ends[j - 1]]
-        out.text.push(part)
-        for k in i..j { out.ends.push(n.keys.ends[k] - from) }
-    }
-    .Leaf { keys: out, more: j == count }
+    if link > 0 { .Down { to: link_at(b, to), then: .None } } else { .Leaf { keys: no_block(), more: true } }
 }
 
-priv fn look_up(mut c: Cache, at: u64, lo: str, prefix: str) -> Found {
+/// The same from the first key on that is after `want`. It shares nothing with the one before that `want` doesn't too.
+priv fn look_from(b: [u8], at: u64, x: Entry, want: [u8], prefix: str, to: u64) -> Found {
+    let last = std.bytes.Bytes.new()
+    last.push_bytes(want[0..x.shared])
+    last.push_bytes(b[x.rest..x.end])
+    if b[0] == 1 {
+        // Before all blocks: the keys that are looked for begin in the first one.
+        if to == 0 {
+            let first = last.to_str() ?? ""
+            return if first.is_empty() { .Bad } else { look(b, first, prefix) }
+        }
+        return try { .Down { to: link_at(b, to), then: .Some(last.into_str()?) } } catch { std.Malformed { .. } => .Bad }
+    }
+    let head: [u8] = prefix
+    let (text, ends, more, i): (std.bytes.Bytes, Vec<u64>, bool, u64) = (std.bytes.Bytes.new(), [], true, x.end)
+    loop {
+        if !last.view_of().starts_with(head) { more = false; break }
+        text.push_bytes(last.view_of())
+        ends.push(text.len())
+        if i == b.len { break }
+        let .Some(y) = entry_at(b, i) else { return .Bad }
+        if y.shared > last.len() { return .Bad }
+        last.truncate(y.shared)
+        last.push_bytes(b[y.rest..y.end])
+        i = y.end
+    }
+    let keys = try { text.into_str()? } catch { std.Malformed { .. } => return .Bad }
+    .Leaf { keys: Block { text: move keys, ends: move ends }, more }
+}
+
+priv fn look_up(mut c: Cache, l: Link, lo: str, prefix: str) -> Found {
     let out: Found = .Miss
-    let _ = c.slots.modify(at) { s => s.used = true; out = look(s.node, lo, prefix) }
+    let _ = c.slots.modify(l.at) { s =>
+        if s.hash != l.hash { return }
+        if !s.used && s.starts.is_empty() { let (marks, starts) = marks_of(s.raw.view_of()); s.marks = move marks; s.starts = move starts }
+        s.used = true
+        let i = lower(s.marks, lo)
+        out = if i == 0 { look(s.raw.view_of(), lo, prefix) } else { look_after(s.raw.view_of(), s.starts[i - 1], key_at(s.marks, i - 1), lo, prefix) }
+    }
     out
 }
 
@@ -160,20 +279,23 @@ priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error }
         let l = w.root
         let then: Option<str> = .None
         loop {
-            let s: Found = w.cache.with({ mut c => look_up(mut c, l.at, lo, w.prefix) })
+            let s: Found = w.cache.with({ mut c => look_up(mut c, l, lo, w.prefix) })
             if s is .Miss {
                 // Without the lock, so that nobody waits for the disk of another one.
-                let n = load(w.fd, l)?
-                s = look(n, lo, w.prefix)
-                let rest: Option<Unpacked> = .Some(move n)
-                w.cache.with({ mut c => let .Some(x) = std.mem.replace(mut rest, .None) else { return }; keep(mut c, l.at, move x) })
+                let raw = read_block(w.fd, l)?
+                s = look(raw.view_of(), lo, w.prefix)
+                let rest: Option<std.bytes.Bytes> = .Some(move raw)
+                w.cache.with({ mut c => let .Some(x) = std.mem.replace(mut rest, .None) else { return }; keep(mut c, l, move x) })
             }
-            if s is .Down { to, then: next } { l = to; if next is .Some(_) { then = next.clone() } }
-            if s is .Leaf { keys, more } {
-                w.block = keys.clone()
-                w.i = 0
-                w.lo = if more && then is .Some(x) && x.starts_with(w.prefix) { then.clone() } else { .None }
-                break
+            match move s {
+                .Down { to, then: next } => { l = to; if next is .Some(_) { then = move next } },
+                .Leaf { keys, more } => {
+                    w.block = move keys
+                    w.i = 0
+                    w.lo = if more && then is .Some(x) && x.starts_with(w.prefix) { then.clone() } else { .None }
+                    break
+                },
+                _ => fail bad_block(l),
             }
         }
     }
@@ -196,7 +318,7 @@ priv fn head(m: Merged, i: u64) -> view str {
 
 priv fn has_head(mut m: Merged, i: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let n = m.runs.len()
-    if i < n { has_run_key(mut m.runs[i])? } else { has_key(mut m.sets[i - n]) }
+    if i < n { m.runs[i].i < m.runs[i].block.ends.len() || has_run_key(mut m.runs[i])? } else { has_key(mut m.sets[i - n]) }
 }
 
 priv fn step(mut m: Merged, i: u64) { let n = m.runs.len(); if i < n { m.runs[i].i += 1 } else { m.sets[i - n].i += 1 } }
@@ -272,13 +394,18 @@ priv fn put_in(mut w: Writer, level: u64, k: str, n: u64, to: Option<Link>) need
     if level == w.levels.len() { w.levels.push(Open { raw: std.bytes.Bytes.new(), n: 0, from: "", last: "" }) }
     // A branch with one block would be as long as what it stands for, and the tree would never end.
     let least: u64 = if level == 0 { 1 } else { 2 }
-    if w.levels[level].n >= least && w.levels[level].raw.len() + k.len() + 60 > w.limit { shut(mut w, level)? }
+    let shared = std.bytes.common_prefix_len(w.levels[level].last, k)
+    let size = k.len() - shared + (if k.len() > 127 { 4 } else { 2 }) + (if level == 0 { 0 } else { 48 })
+    if w.levels[level].n >= least && w.levels[level].raw.len() + size > w.limit {
+        w.levels[level].raw = fill_up(w.levels[level].raw, w.limit)
+        shut(mut w, level)?
+    }
     if w.levels[level].n == 0 {
         w.levels[level].raw.push_byte(if level == 0 { 0 } else { 1 })
         w.levels[level].from = k[0..n].clone()
         w.levels[level].last = ""
+        shared = 0
     }
-    let shared = std.bytes.common_prefix_len(w.levels[level].last, k)
     push_varint(mut w.levels[level].raw, shared)
     push_varint(mut w.levels[level].raw, k.len() - shared)
     w.levels[level].raw.push_str_range(k, shared, k.len() - shared)
@@ -289,6 +416,31 @@ priv fn put_in(mut w: Writer, level: u64, k: str, n: u64, to: Option<Link>) need
     }
     w.levels[level].last = k.clone()
     w.levels[level].n += 1
+}
+
+/// Makes a block as long as it may be, if little is missing: some keys share less with the one before than they could.
+/// 4096 bytes have a hash in half the time that 2048 take, but 4095 don't. Who reads it sees the same keys.
+priv fn fill_up(raw: std.bytes.Bytes, limit: u64) -> std.bytes.Bytes {
+    let b: [u8] = raw.view_of()
+    let (out, last) = (std.bytes.Bytes.with_capacity(limit), std.bytes.Bytes.new())
+    let (at, left): (u64, u64) = (1, limit.saturating_sub(b.len))
+    out.push_byte(b[0])
+    while at < b.len && left > 0 {
+        let .Some(x) = entry_at(b, at) else { break }
+        let n = x.end - x.rest
+        // The lengths must go on taking a byte each.
+        let more = if x.shared > 127 || n > 127 { 0 } else { std.num.min(std.num.min(left, x.shared), 127 - n) }
+        push_varint(mut out, x.shared - more)
+        push_varint(mut out, n + more)
+        out.push_bytes(last.view_range(x.shared - more, x.shared))
+        last.truncate(x.shared)
+        last.push_bytes(b[x.rest..x.end])
+        at = x.end + (if b[0] == 1 { 48 } else { 0 })
+        out.push_bytes(b[x.rest..at])
+        left -= more
+    }
+    out.push_bytes(b[at..b.len])
+    out
 }
 
 priv fn push_varint(mut b: std.bytes.Bytes, n: u64) {
