@@ -302,3 +302,26 @@ test "the end of a fact that never began is not written" {
         assert (try { make_ready(mut db)?; "" } catch { e => "$e" }).contains("never began") && std.sys.Fs.size(db.fd)? == size && db.runs.is_empty() && !db.poisoned
     }
 }
+
+/// A commit or, by turns, a run with nothing but its own mark. Says if the best mark from before is still there.
+priv fn keeps_best(mut db: Db, i: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let last = bytes_of(db.mark).view_of().to_vec()
+    if i % 2 == 1 { db.limits = Limits { facts: 1 }; make_ready(mut db)?; db.limits = Limits {} } else { let _ = db.declare(schema())? }
+    let next = bytes_of(db.mark).view_of().to_vec()
+    let b = std.sys.Fs.read("/m.clot")?
+    let (x, y) = (b.slice(0, last.len()), b.slice(SLOT, SLOT + last.len()))
+    next != last && ((x == last && y == next) || (x == next && y == last))
+}
+
+test "a new mark never goes over the best one" {
+    // The simulated disk writes a mark whole or not at all, so no cut shows this.
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        for i in 0..12u64 {
+            let db = start("/m.clot", i == 0, Limits {})?
+            defer Db.close(move db)
+            // Once just after it was opened, and then in the same handle.
+            for j in 0..5u64 { if !keeps_best(mut db, i + j)? { std.test.fail_msg("$i $j") } }
+            assert !db.runs.is_empty()
+        }
+    }
+}
