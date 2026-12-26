@@ -74,8 +74,8 @@ fn questions(db: clot.Db) fails { clot.Error } {
 | Part | What there is |
 |---|---|
 | Clauses | `[e a v tx op]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?ms]` |
-| Tests | `= != < <= > >=`, `missing?`, `starts-with?`, `ends-with?`, `includes?` |
-| Functions | `+ - * / quot rem mod inc dec str lower-case upper-case ground identity tuple untuple get-else get-some`, and `q` for a query in a query |
+| Tests | `= != < <= > >=`, `even? odd? zero? pos? neg?`, `string? int? number? boolean?`, `starts-with? ends-with? includes? blank?`, `re-find re-matches`, `missing?` |
+| Functions | `+ - * / quot rem mod inc dec abs min max str count subs trim join replace lower-case upper-case re-find re-matches re-seq re-pattern ground identity tuple untuple get-else get-some`, and `q` for a query in a query |
 | `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)` |
 | Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows` |
 | Pull | `*`, `:db/id`, `:a/_b` (backwards), nesting, `...` or a number for recursion, `:as`, `:default`, `:limit` |
@@ -101,6 +101,16 @@ Inputs never become query text, so an input can't change the query. In a Blood s
 - An entity comes in as `.Ref`, not `.Int`. A keyword such as `:open` is the text `open`.
 - Whole numbers only: `/` is `quot`. `avg`, `median`, `variance` and `stddev` give real numbers, the last two of the
   whole population.
+- `+ - * /`, `min`, `max` and the comparisons take several arguments, as in Clojure: `(< 1 ?x 10)`, and
+  `(!= ?a ?b ?c)` is true if they are not all equal. `(/ 5)` is an error.
+- A pattern is `#"..."` or any text, also from an input. Patterns mean what they mean in Java: classes, `\d \w \s \b`,
+  `^ $`, groups, `|`, repeats (greedy and lazy) and `(?i)`. What is left out, such as `\1` and `(?=...)`, is an error. The
+  time grows with pattern times text and never explodes, and counts for `:max-rows`. A pattern has at most 10,000 steps, and
+  `a{500}` has 500.
+- `re-find` and `re-matches` alone are tests. With a variable after them they give the match, or a list with the groups,
+  as `re-seq` does for each match. No match is nil, which drops the row. So does a variable for a group that took no part.
+- `count` and `subs` count characters, which are Unicode code points: `(count "😀")` is 1, and 2 in Clojure. `subs` out of
+  range is an error. `replace` takes a text to look for and no pattern.
 - An aggregate over no rows gives no row, so `(count ?x) .` is nil and not 0. Without an aggregate, `:with` keeps
   rows that look the same.
 - Aggregates see each different row once: use `:with ?e` to add up the ages of people of the same age.
@@ -111,7 +121,7 @@ Inputs never become query text, so an input can't change the query. In a Blood s
   matches nothing.
 - A name can stand only once in `:keys` and in a pull: use `:as` for the second one.
 - `...` in a pull stops at an entity that is already on the path to it, and gives only its `:db/id`.
-- A value that `str` or `tuple` makes has at most 1,000,000 bytes and parts.
+- A value that `str`, `tuple`, `join`, `replace` or a pattern makes has at most 1,000,000 bytes and parts.
 - A pull stops with an error at a path of more than 1,000 entities.
 
 ## A file that survives
