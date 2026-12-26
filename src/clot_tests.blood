@@ -114,6 +114,43 @@ test "rules can change later, but not against the facts of today" {
     }
 }
 
+/// The rows and indexes of `s`, in an order that does not depend on how they came about.
+priv fn insides(s: State) -> str {
+    let lines: Vec<str> = []
+    for k in s.index.keys() { let es = s.index.get_cloned(k) ?? []; es.sort(); lines.push("$k: $es") }
+    for a in s.having.keys() { let es = (s.having.get_cloned(a) ?? Set.new()).items(); es.sort(); if !es.is_empty() { lines.push("$a has $es") } }
+    lines.sort()
+    "${dump(s)}\n${s.times}\n$lines"
+}
+
+test "a fact knows its transaction, also after a refusal, and the past can be read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = Db.create("/a.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(schema())?
+        assert refusal(mut db, user(1, "ana")) == ""
+        assert refusal(mut db, [add(1, "user/name", text("Ana")), add(1, "flag", .Bool { b: true })]) == ""
+        // Added again without a change, it is still from 2.
+        assert refusal(mut db, [add(1, "user/email", text("ana@x")), add(1, "flag", .Bool { b: false })]) == ""
+        let was = insides(db.now())
+        assert refusal(mut db, [add(1, "user/name", text("")), add(1, "flag", .Bool { b: true })]).contains("Length")
+        assert refusal(mut db, [del(1, "user/name", text("Ana"))]).contains("Needs")
+        assert insides(db.now()) == was
+        let ts: Vec<str> = []
+        for f in db.now().facts(1) { ts.push("${f.v} ${f.t}") }
+        ts.sort()
+        assert ts == ["Value.Bool { b: false } 4", "Value.Text { s: Ana } 3", "Value.Text { s: ana@x } 2"]
+        assert db.since(3).s.facts(1) == [Fact { a: 8, v: .Bool { b: false }, t: 4, add: true }]
+        assert dump(db.since(0).s) == dump(db.now())
+        let names: Vec<str> = []
+        for f in db.history().s.facts(1) { if f.a == 1 { names.push("${f.v} ${f.t} ${f.add}") } }
+        assert names == ["Value.Text { s: ana } 2 true", "Value.Text { s: ana } 3 false", "Value.Text { s: Ana } 3 true"]
+        let at = db.log()[0].at
+        assert db.t_at(at - 1) == 0 && db.t_at(at) == 4
+        assert insides(db.as_of(4)) == was
+    }
+}
+
 test "what was written is read back, and one handle has the file" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let was = ""
@@ -166,7 +203,7 @@ test "random transactions: the quick check misses nothing, a refusal changes not
                 let db = Db.create("/r.clot")?
                 defer Db.close(move db)
                 let _ = db.declare(schema())?
-                let dumps: Vec<str> = [dump(db.now())]
+                let dumps: Vec<str> = [insides(db.now())]
                 let ok = true
                 for _i in 0..12u64 {
                     let ops: Vec<Op> = if t.pick(3) == 0 { user(1 + t.pick(5), ["ana", "bo", "cy"][t.pick(3)]) } else { [] }
@@ -174,9 +211,9 @@ test "random transactions: the quick check misses nothing, a refusal changes not
                     let before = db.t()
                     let said = refusal(mut db, ops)
                     if !(said.is_empty() || said.contains("Rejected")) { ok = false }
-                    if db.t() > before { dumps.push(dump(db.now())) }
+                    if db.t() > before { dumps.push(insides(db.now())) }
                 }
-                for i in 0..dumps.len() { if dump(db.as_of(i + 1)) != dumps[i] { ok = false } }
+                for i in 0..dumps.len() { if insides(db.as_of(i + 1)) != dumps[i] { ok = false } }
                 ok
             } catch { e => { let _: Error = e; false } }
         }

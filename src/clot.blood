@@ -1,4 +1,5 @@
 /// An immutable fact database in one file. README.md says why it is built this way.
+/// Queries are in query.blood and pull.blood.
 ///
 /// File: two 4 KiB slots, then frames. A frame is `len:u64 | hash of the frame before | JSON of a Tx |
 /// BLAKE3 of all that`. A slot says "every frame up to here was acknowledged". A commit writes the
@@ -83,21 +84,36 @@ pub enum Error {
     CommitUnknown { what: str },
     /// An earlier commit ended in `CommitUnknown`.
     Poisoned,
+    /// A query that can't be answered as asked. `line` is in the text of the query, or 0.
+    Query { line: u64, why: str },
 }
 
 // ---- The database as a value ----
 
+/// `t` is the transaction it comes from. `add` is false only in a history, for the end of a fact.
 @derive(Eq, Show)
-pub struct Fact { pub a: u64, pub v: Value }
+pub struct Fact { pub a: u64, pub v: Value, pub t: u64, pub add: bool }
 
 pub struct State {
     pub attrs: Vec<Attr>,
     priv rows: Map<u64, Vec<Fact>>,
     /// Attribute and value to entities: for lookups, uniqueness, and who refers to an entity.
     priv index: Map<str, Vec<u64>>,
+    /// Attribute to entities.
+    priv having: Map<u64, Set<u64>>,
+    /// When each transaction was made, from transaction 1. Those up to `after` are out of view.
+    priv times: Vec<i64>,
+    priv after: u64,
+    priv history: bool,
 }
 
-priv fn State.empty() -> State { State { attrs: [], rows: Map.new(), index: Map.new() } }
+/// `since` or `history`: only for queries. "The value" of an attribute isn't in it or isn't one, so it
+/// has none of the lookups of `State`.
+pub struct Past { priv s: State }
+
+priv fn State.empty() -> State {
+    State { attrs: [], rows: Map.new(), index: Map.new(), having: Map.new(), times: [], after: 0, history: false }
+}
 
 priv fn key(a: u64, v: Value) -> str {
     match v {
@@ -142,33 +158,45 @@ pub fn State.find(s: State, attr: str, v: Value) -> Vec<u64> {
 }
 
 priv fn State.has(s: State, e: u64, a: u64, v: Value) -> bool {
-    if s.index.get_view(key(a, v)) is .Some(es) { es.contains(e) } else { false }
+    // The shorter of the two lists: one value can have many entities, and one entity many values.
+    let .Some(es) = s.index.get_view(key(a, v)) else { return false }
+    let .Some(row) = s.rows.get_view(e) else { return false }
+    if es.len() < row.len() { es.contains(e) } else { row.any { f => f.a == a && f.v == v } }
 }
 
-/// Puts one datom in effect. False, with nothing changed, if it does not fit the state.
-priv fn State.apply(mut s: State, d: Datom) -> bool {
+/// Puts a fact in the rows and in both indexes.
+priv fn State.put(mut s: State, e: u64, move f: Fact) {
+    s.index.push_entry(key(f.a, f.v), e)
+    let i = s.having.ensure_default(f.a)
+    s.having.with_value_mut(i) { es => let _ = es.insert(e) }
+    s.rows.push_entry(e, move f)
+}
+
+/// Puts one datom of transaction `t` in effect. False, with nothing changed, if it does not fit the state.
+priv fn State.apply(mut s: State, d: Datom, t: u64) -> bool {
     if d.a >= s.attrs.len() || d.e == 0 || s.has(d.e, d.a, d.v) == d.add { return false }
-    let k = key(d.a, d.v)
-    let row: Vec<Fact> = s.rows.lookup(d.e) ?? []
-    let es: Vec<u64> = s.index.lookup(k) ?? []
     if d.add {
-        row.push(Fact { a: d.a, v: d.v.clone() })
-        es.push(d.e)
-    } else {
-        row = row.filter { f => !(f.a == d.a && f.v == d.v) }
-        es = es.filter { e => e != d.e }
+        s.put(d.e, Fact { a: d.a, v: d.v.clone(), t, add: true })
+        return true
     }
-    if row.is_empty() { let _ = s.rows.remove(d.e) } else { s.rows.insert(d.e, move row) }
-    if es.is_empty() { let _ = s.index.remove(k) } else { s.index.insert(move k, move es) }
+    let k = key(d.a, d.v)
+    let _ = s.rows.modify(d.e) { row => row.retain { f => !(f.a == d.a && f.v == d.v) } }
+    let _ = s.index.modify(k) { es => if (es.find_index { e => e == d.e }) is .Some(i) { let _ = es.swap_remove(i) ?? 0 } }
+    if s.index.get_view(k) is .Some(es) && es.is_empty() { let _ = s.index.remove(k) }
+    let row = s.facts(d.e)
+    if !(row.any { f => f.a == d.a }) { let _ = s.having.modify(d.a) { es => let _ = es.remove(d.e) } }
+    if row.is_empty() { let _ = s.rows.remove(d.e) }
     true
 }
 
-priv fn State.undo(mut s: State, datoms: Vec<Datom>) {
+/// Takes `datoms` out again. `was` is the rows they touched: a fact that comes back is as old as it was.
+priv fn State.undo(mut s: State, datoms: Vec<Datom>, was: Map<u64, Vec<Fact>>) {
     for i in 0..datoms.len() {
         let d = datoms[datoms.len() - 1 - i].clone()
         d.add = !d.add
-        let _ = s.apply(d)
+        let _ = s.apply(d, 0)
     }
+    for e in was.keys() { s.rows.insert(e, was.get_cloned(e) ?? []) }
 }
 
 /// What is wrong with a schema by itself.
@@ -460,7 +488,7 @@ priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.
             break
         }
         if next.t > best.t + 1 { fail Error.Corrupt { at, why: "the marks are older than the data" } }
-        let fits = replay(mut state, tx)
+        let fits = state.replay(tx)
         if !fits { fail Error.Corrupt { at, why: "transaction ${next.t} does not follow from the ones before" } }
         log.push(move tx)
         m = next
@@ -486,9 +514,10 @@ priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.
     Opened { state: move state, log: move log, mark: m }
 }
 
-priv fn replay(mut s: State, tx: Tx) -> bool {
+priv fn State.replay(mut s: State, tx: Tx) -> bool {
     set_attrs(mut s, tx.attrs)
-    for d in tx.datoms { if !s.apply(d) { return false } }
+    s.times.push(tx.at)
+    for d in tx.datoms { if !s.apply(d, tx.t) { return false } }
     true
 }
 
@@ -517,9 +546,32 @@ pub fn Db.log(db: Db) -> [Tx] { db.log.view_of() }
 pub fn Db.as_of(db: Db, t: u64) -> State {
     // ponytail: replays from the start; keep a State every N transactions when that is slow.
     let s = State.empty()
-    for tx in db.log { if tx.t <= t { let _ = replay(mut s, tx) } }
+    for tx in db.log { if tx.t <= t { let _ = s.replay(tx) } }
     s
 }
+
+/// The facts of now that began after transaction `t`.
+pub fn Db.since(db: Db, t: u64) -> Past {
+    let s = State.empty()
+    s.attrs = db.state.attrs.clone()
+    s.times = db.state.times.clone()
+    s.after = t
+    for e in db.state.entities() { for f in db.state.facts(e) { if f.t > t { s.put(e, f.clone()) } } }
+    Past { s: move s }
+}
+
+/// Every beginning and every end of a fact.
+pub fn Db.history(db: Db) -> Past {
+    let s = State.empty()
+    s.attrs = db.state.attrs.clone()
+    s.times = db.state.times.clone()
+    s.history = true
+    for tx in db.log { for d in tx.datoms { s.put(d.e, Fact { a: d.a, v: d.v.clone(), t: tx.t, add: d.add }) } }
+    Past { s: move s }
+}
+
+/// The last transaction made at `at` (milliseconds since 1970) or before, for `as_of` and `since`.
+pub fn Db.t_at(db: Db, at: i64) -> u64 { db.state.times.count { x => x <= at } }
 
 /// An entity id that no fact in the history uses.
 pub fn Db.fresh(db: Db) -> u64 {
@@ -556,13 +608,15 @@ pub fn Db.transact(mut db: Db, ops: Vec<Op>) -> u64 needs { std.sys.Clock, std.s
     if db.poisoned { fail .Poisoned }
     let datoms = db.state.plan(ops)?
     if datoms.is_empty() { return db.mark.t }
-    for d in datoms { let _ = db.state.apply(d) }
+    let was: Map<u64, Vec<Fact>> = Map.new()
+    for d in datoms { if db.state.rows.contains(d.e) { was.insert(d.e, db.state.facts(d.e)) } }
+    for d in datoms { let _ = db.state.apply(d, db.mark.t + 1) }
     let broken = db.state.check_changed(datoms)
     if !broken.is_empty() {
-        db.state.undo(datoms)
+        db.state.undo(datoms, was)
         fail .Rejected { broken }
     }
-    try { db.commit([], datoms.clone())? } catch { e => { db.state.undo(datoms); fail e } }
+    try { db.commit([], datoms.clone())? } catch { e => { db.state.undo(datoms, was); fail e } }
 }
 
 priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>) -> u64
@@ -582,6 +636,7 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>) ->
         std.sys.Fs.sync(db.fd, .Stable)?
     } catch { e => fail Error.CommitUnknown { what: "$e" } }
     db.poisoned = false
+    db.state.times.push(tx.at)
     db.log.push(move tx)
     db.mark = next
     t
