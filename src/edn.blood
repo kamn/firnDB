@@ -73,8 +73,7 @@ priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
     }
     let digit_at: u64 = if (c == '-' || c == '+') && word.len() > 1 { 1 } else { 0 }
     if std.text.is_ascii_digit(word.byte(digit_at)) {
-        let from: u64 = if c == '+' { 1 } else { 0 }
-        return try { .Int { n: std.text.parse_i64(word[from..word.len()])? } } catch { _ => fail bad(line, "$word is not a whole number of 64 bits") }
+        return try { .Int { n: std.text.parse_i64(word)? } } catch { _ => fail bad(line, "$word is not a whole number of 64 bits") }
     }
     if word == "nil" { .Nil } else if word == "true" { .Bool { b: true } } else if word == "false" { .Bool { b: false } } else { .Symbol { s: word } }
 }

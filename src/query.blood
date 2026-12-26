@@ -91,7 +91,7 @@ priv enum Ty { Open, Any, Is { k: Kind } }
 priv struct Body { line: u64, vars: Vec<str>, head: Vec<u64>, clauses: Vec<Clause>, tys: Vec<Ty> }
 
 /// The first `required` arguments must have a value before a call.
-priv struct Pred { name: str, arity: u64, required: u64, bodies: Vec<Body>, tys: Vec<Ty>, fails: bool }
+priv struct Pred { arity: u64, required: u64, bodies: Vec<Body>, tys: Vec<Ty>, fails: bool }
 
 /// A rule for one pattern of arguments with and without a value.
 @derive(Eq, Hash)
@@ -103,7 +103,7 @@ priv struct Plan { rule: u64, orders: Vec<Vec<u64>> }
 priv enum Elem { Var { col: u64 }, Agg { name: str, n: Option<u64>, col: u64 }, Pull { src: u64, pat: Pattern, col: u64 } }
 
 @derive(Eq, Copy)
-priv enum Form4 { Relation, Collection, Tuple, Scalar }
+priv enum FindShape { Relation, Collection, Tuple, Scalar }
 
 /// Rule 0 is the query itself. Its head is the variables of `:find`, then those of `:with`.
 priv struct Program {
@@ -113,7 +113,7 @@ priv struct Program {
     subs: Vec<Program>,
     inputs: Vec<Out>,
     elems: Vec<Elem>,
-    form: Form4,
+    form: FindShape,
     keys: Vec<str>,
     order: Vec<(u64, bool)>,
     offset: u64,
@@ -124,7 +124,7 @@ priv struct Program {
 // ---- Compiling: names and kinds ----
 
 /// A rule as written.
-priv struct Def { line: u64, name: str, required: Vec<str>, vars: Vec<str>, body: Vec<Form> }
+priv struct Def { line: u64, name: str, required: u64, vars: Vec<str>, body: Vec<Form> }
 
 /// What stands behind one name of `:in`.
 priv enum Given { Source { i: u64 }, Rules { defs: Vec<Def> }, Pattern { f: Form }, Value }
@@ -412,7 +412,7 @@ priv fn Compiler.call(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>,
         else { for f in bodies { made.push(c.body(dbs, params, branch(f), src, line_of(f, line))?) } }
         let args: Vec<Term> = []
         for p in params { args.push(.Var { i: slot(mut vars, p) }) }
-        c.rules.push(Pred { name: name.clone(), arity: params.len(), required, bodies: move made, tys: [], fails: false })
+        c.rules.push(Pred { arity: params.len(), required, bodies: move made, tys: [], fails: false })
         return Clause { line, step: .Call { rule: c.rules.len() - 1, args, neg }, never: false, fails: false }
     }
     let rule = c.rule(dbs, name, src, line)?
@@ -438,10 +438,10 @@ priv fn Compiler.rule(mut c: Compiler, dbs: Vec<view State>, name: str, src: Opt
     let first = defs[0].clone()
     let at = c.rules.len()
     c.made.insert(move id, at)
-    c.rules.push(Pred { name: name.clone(), arity: first.vars.len(), required: first.required.len(), bodies: [], tys: [], fails: false })
+    c.rules.push(Pred { arity: first.vars.len(), required: first.required, bodies: [], tys: [], fails: false })
     let bodies: Vec<Body> = []
     for d in defs {
-        if d.vars.len() != first.vars.len() || d.required.len() != first.required.len() { fail bad(d.line, "the definitions of ($name) take different arguments") }
+        if d.vars.len() != first.vars.len() || d.required != first.required { fail bad(d.line, "the definitions of ($name) take different arguments") }
         let made = try { c.body(dbs, d.vars, d.body, src, d.line)? } catch {
             Error.Query { line: l, why } => fail bad(l, if why.starts_with("in rule") { why } else { "in rule ($name), $why" }),
             e => fail e,
@@ -462,10 +462,10 @@ priv fn read_defs(f: Form) -> Vec<Def> fails { Error } {
         let name = if head.is_empty() { "" } else { symbol(head[0]) }
         if ["", "not", "or", "and", "not-join", "or-join"].any({ x => x == name }) || is_var(name) || name.starts_with("$") { fail bad(at, "a rule needs a name of its own") }
         if parts.len() < 2 { fail bad(at, "rule ($name) has no clause") }
-        let required: Vec<str> = []
+        let required: u64 = 0
         let vars: Vec<str> = []
         for i in 1..head.len() {
-            if i == 1 && head[1] is .Vector { items: must, .. } { for x in must { required.push(symbol(x)); vars.push(symbol(x)) } }
+            if i == 1 && head[1] is .Vector { items: must, .. } { for x in must { required += 1; vars.push(symbol(x)) } }
             else { vars.push(symbol(head[i])) }
         }
         for i in 0..vars.len() {
@@ -541,6 +541,14 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
     Clause { line, step: .Fn { name, src, attrs, sub, args, out }, never, fails }
 }
 
+/// The variables that a result goes to.
+priv fn out_vars(out: Out) -> Vec<u64> {
+    let to: Vec<Option<u64>> = match out { .Test => [], .One { to: x } => [x], .Each { to: x } => [x], .Tuple { to: xs } => xs.clone(), .Rows { to: xs } => xs.clone() }
+    let vs: Vec<u64> = []
+    for x in to { if x is .Some(i) { vs.push(i) } }
+    vs
+}
+
 /// What each place of a clause says about the kind of what stands there.
 priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<(Term, Ty)> {
     let out: Vec<(Term, Ty)> = []
@@ -561,13 +569,9 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<(Term,
                 let k = dbs[src].attrs[attrs[0]].kind
                 res = if args[1] is .Const { c } && c.kind() == .Some(k) { .Is { k } } else { .Any }
             }
-            match to {
-                .Test => (),
-                .One { to: x } => if x is .Some(i) { out.push((.Var { i }, res)) },
-                .Each { to: x } => if x is .Some(i) { out.push((.Var { i }, .Any)) },
-                .Tuple { to: xs } => for x in xs { if x is .Some(i) { out.push((.Var { i }, .Any)) } },
-                .Rows { to: xs } => for x in xs { if x is .Some(i) { out.push((.Var { i }, .Any)) } },
-            }
+            // Only a result that is taken whole has the kind of the function.
+            let whole = to is .One { .. }
+            for i in out_vars(to) { out.push((.Var { i }, if whole { res } else { .Any })) }
         },
     }
     out
@@ -697,9 +701,7 @@ priv fn check_not(rules: Vec<Pred>) fails { Error } {
 priv fn has_value(bound: Vec<bool>, t: Term) -> bool { match t { .Any => false, .Var { i } => bound[i], .Const { .. } => true } }
 
 priv fn call_shape(bound: Vec<bool>, rule: u64, args: Vec<Term>) -> Shape {
-    let b: Vec<bool> = []
-    for a in args { b.push(has_value(bound, a)) }
-    Shape { rule, bound: b }
+    Shape { rule, bound: args.map { a => has_value(bound, a) } }
 }
 
 /// The variables that a clause gives a value, or that it needs if `needs`.
@@ -709,28 +711,20 @@ priv fn clause_vars(step: Step, needs: bool) -> Vec<u64> {
         .Fact { e, a, v, t, op, .. } => if !needs { ts = [e.clone(), a.clone(), v.clone(), t.clone(), op.clone()] },
         .Time { t, at, .. } => if !needs { ts = [t.clone(), at.clone()] },
         .Call { args, neg, .. } => if neg == needs { ts = args.clone() },
-        .Fn { args, out, .. } => if needs { ts = args.clone() } else {
-            match out {
-                .Test => (),
-                .One { to } => if to is .Some(i) { ts.push(.Var { i }) },
-                .Each { to } => if to is .Some(i) { ts.push(.Var { i }) },
-                .Tuple { to } => for x in to { if x is .Some(i) { ts.push(.Var { i }) } },
-                .Rows { to } => for x in to { if x is .Some(i) { ts.push(.Var { i }) } },
-            }
-        },
+        .Fn { args, out, .. } => if needs { ts = args.clone() } else { return out_vars(out) },
     }
     let out: Vec<u64> = []
     for t in ts { if t is .Var { i } { out.push(i) } }
     out
 }
 
-priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, bad: Map<Shape, (u64, str)> }
+priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)> }
 
 /// The variables that still keep `cl` from running. A call may have none and be stuck: see `ready`.
 priv fn Planner.lacks(p: Planner, rules: Vec<Pred>, bound: Vec<bool>, cl: Clause) -> Vec<u64> {
     let need = clause_vars(cl.step, true)
     if cl.step is .Call { rule, args, neg: false } {
-        let blocked = p.bad.contains(call_shape(bound, rule, args))
+        let blocked = p.stuck.contains(call_shape(bound, rule, args))
         for i in 0..args.len() { if (blocked || i < rules[rule].required) && args[i] is .Var { i: v } { need.push(v) } }
     }
     need.retain { v => !bound[v] }
@@ -738,7 +732,7 @@ priv fn Planner.lacks(p: Planner, rules: Vec<Pred>, bound: Vec<bool>, cl: Clause
 }
 
 priv fn Planner.ready(p: Planner, rules: Vec<Pred>, bound: Vec<bool>, cl: Clause) -> bool {
-    if cl.step is .Call { rule, args, .. } && p.bad.contains(call_shape(bound, rule, args)) { return false }
+    if cl.step is .Call { rule, args, .. } && p.stuck.contains(call_shape(bound, rule, args)) { return false }
     p.lacks(rules, bound, cl).is_empty()
 }
 
@@ -789,13 +783,16 @@ priv fn Planner.order(p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Bod
             // One that can fail goes only when nothing written before it is left.
             if (can_fail(rules, b.clauses[c]) && c != left[0]) || !p.ready(rules, bound, b.clauses[c]) { continue }
             let n = cost(rules, dbs, bound, b.clauses[c])
+            // What shares nothing with the rows so far multiplies them.
+            let vs = clause_vars(b.clauses[c].step, false)
+            if n > 0 && !vs.is_empty() && !(vs.any { v => bound[v] }) && (bound.any { x => x }) { n += 10 }
             if n < least { least = n; best = .Some(c) }
         }
         for c in left { if best is .None { let stack: Vec<u64> = []; best = p.unblock(rules, b, bound, left, c, mut stack) } }
         let .Some(next) = best else {
             let cl = b.clauses[left[0]].clone()
             let lacks = p.lacks(rules, bound, cl)
-            if cl.step is .Call { rule, args, .. } && p.bad.lookup(call_shape(bound, rule, args)) is .Some((line, why)) { fail bad(line, why) }
+            if cl.step is .Call { rule, args, .. } && p.stuck.lookup(call_shape(bound, rule, args)) is .Some((line, why)) { fail bad(line, why) }
             fail bad(cl.line, "${b.vars[lacks[0]]} never gets a value")
         }
         out.push(next)
@@ -808,15 +805,15 @@ priv fn Planner.order(p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Bod
 
 /// Plans the query, and each rule for each shape of call that it can come to.
 priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>) -> Planner fails { Error } {
-    let p = Planner { plans: [], shapes: Map.new(), bad: Map.new() }
+    let p = Planner { plans: [], shapes: Map.new(), stuck: Map.new() }
     let main = Shape { rule: 0, bound: given.clone() }
     loop {
         p.plans = []
         p.shapes = Map.new()
-        let before = p.bad.len()
+        let before = p.stuck.len()
         let todo: Vec<Shape> = [main.clone()]
         while todo.try_pop() is .Some(at) {
-            if p.shapes.contains(at) || p.bad.contains(at) { continue }
+            if p.shapes.contains(at) || p.stuck.contains(at) { continue }
             let orders: Vec<Vec<u64>> = []
             for b in rules[at.rule].bodies {
                 let bound: Vec<bool> = Vec.filled(b.vars.len(), false)
@@ -824,7 +821,7 @@ priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>) -> Pl
                 else { for i in 0..b.head.len() { bound[b.head[i]] = at.bound[i] } }
                 let start = bound.clone()
                 let order = try { p.order(rules, dbs, b, bound)? } catch {
-                    Error.Query { line, why } => { let _ = p.bad.put(at.clone(), (line, why)); break },
+                    Error.Query { line, why } => { let _ = p.stuck.put(at.clone(), (line, why)); break },
                     e => fail e,
                 }
                 for c in order {
@@ -833,18 +830,21 @@ priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>) -> Pl
                 }
                 orders.push(order)
             }
-            if !p.bad.contains(at) {
+            if !p.stuck.contains(at) {
                 p.shapes.insert(at.clone(), p.plans.len())
                 p.plans.push(Plan { rule: at.rule, orders })
             }
         }
-        if p.bad.lookup(main) is .Some((line, why)) { fail bad(line, why) }
+        if p.stuck.lookup(main) is .Some((line, why)) { fail bad(line, why) }
         // A call that turned out to be impossible may have been planned for. Plan again without it.
-        if p.bad.len() == before { return p }
+        if p.stuck.len() == before { return p }
     }
 }
 
 // ---- Compiling the query itself ----
+
+/// The budget of a query or a pull that names none.
+priv const MAX_ROWS: u64 = 5_000_000
 
 priv const PARTS: [str; 11] = ["find", "in", "with", "where", "keys", "strs", "syms", "order-by", "offset", "limit", "max-rows"]
 
@@ -868,6 +868,9 @@ priv fn query_parts(f: Form, line: u64) -> Map<str, Vec<Form>> fails { Error } {
     out
 }
 
+/// What `:in` names. Without it, that is the one database.
+priv fn names_in(parts: Map<str, Vec<Form>>) -> Vec<Form> { parts.lookup("in") ?? [.Symbol { s: "$$" }] }
+
 priv fn number(parts: Map<str, Vec<Form>>, name: str, or: u64, line: u64) -> u64 fails { Error } {
     let .Some(fs) = parts.lookup(name) else { return or }
     if fs.len() == 1 && fs[0] is .Int { n } && n >= 0 { return n.to_u64() }
@@ -879,7 +882,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64) 
     let line = line_of(f, or_line)
     let parts = query_parts(f, line)?
     let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [] }
-    let ins: Vec<Form> = parts.lookup("in") ?? [.Symbol { s: "$$" }]
+    let ins: Vec<Form> = names_in(parts)
     if ins.len() != given.len() { fail bad(line, ":in names ${ins.len()} things, and ${given.len()} are given") }
     let vars: Vec<str> = []
     let inputs: Vec<Out> = []
@@ -901,7 +904,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64) 
     let n_in = vars.len()
 
     let finds = parts.lookup("find") ?? []
-    let form: Form4 = .Relation
+    let form: FindShape = .Relation
     if finds.len() == 1 && finds.get_cloned(0) is .Some(.Vector { items, .. }) {
         form = .Tuple
         finds = items.clone()
@@ -920,7 +923,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64) 
     // The query is a rule. What comes in and what goes out is known outside a `not`.
     let head = vars.clone()
     for x in cols { note(mut head, x) }
-    c.rules.push(Pred { name: "", arity: 0, required: 0, bodies: [], tys: [], fails: false })
+    c.rules.push(Pred { arity: 0, required: 0, bodies: [], tys: [], fails: false })
     let main = c.body(dbs, head, where, own, line)?
     let slots: Vec<u64> = []
     for x in cols { slots.push(slot(mut main.vars, x)) }
@@ -943,6 +946,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64) 
         for x in ks { keys.push(if x is .Text { s } { s.clone() } else { symbol(x) }) }
         if maps > 1 || keys.len() != elems.len() || form == .Collection || form == .Scalar { fail bad(line, ":$k needs one name for each part of a :find with rows") }
     }
+    for i in 0..keys.len() { if keys.slice(0, i).contains(keys[i]) { fail bad(line, "two parts have the name ${keys[i]}") } }
     let order: Vec<(u64, bool)> = []
     let by = parts.lookup("order-by") ?? []
     if by.len() == 1 && by[0] is .Vector { items, .. } { by = items.clone() }
@@ -956,7 +960,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64) 
     Program {
         rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, inputs, elems, form, keys, order,
         offset: number(parts, "offset", 0, line)?, limit: number(parts, "limit", std.u64.MAX, line)?,
-        max_rows: number(parts, "max-rows", 5_000_000, line)?,
+        max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
 }
 
@@ -1067,7 +1071,11 @@ priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>
     else if want_a is .Some(i) {
         if want_v.value() is .Some(x) { ents = s.index.get_cloned(key(i, x)) ?? [] }
         else if s.having.get_view(i) is .Some(es) { ents = es.items() }
+    } else if want_v.value() is .Some(x) {
+        for i in 0..s.attrs.len() { if s.index.get_view(key(i, x)) is .Some(es) { ents.append_cloned(es) } }
     } else { ents = s.rows.keys() }
+    // A history has an entity once for each fact, and it can have a value under several attributes.
+    if s.history || want_a is .None { ents.sort(); ents.dedup() }
     let adds = clause_vars(step, false).any { i => row[i] == .Nil }
     for x in ents {
         let .Some(facts) = s.rows.get_view(x) else { continue }
@@ -1144,6 +1152,7 @@ priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Met
                 let c = p.plans[e.tables[table].plan].orders[body][at]
                 let answers = e.tables[w.on].rows.items_view()
                 let n = answers.len
+                if n == w.read { continue }
                 let rows: Vec<Vec<Cell>> = []
                 if rule.bodies[body].clauses[c].step is .Call { args, .. } {
                     for r in w.rows { for i in w.read..n {
@@ -1180,7 +1189,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                     let n = next.len()
                     if name == "q" {
                         if !known.contains(xs) { let got = run_program(p.subs[sub], dbs, xs, mut m)?; known.insert(xs.clone(), got) }
-                        bind(r, out, known.lookup(xs) ?? .Nil, cl.line, mut next)?
+                        if known.get_view(xs) is .Some(got) { bind(r, out, got, cl.line, mut next)? }
                     } else { bind(r, out, apply_fn(dbs, name, src, attrs, xs, cl.line)?, cl.line, mut next)? }
                     spend(mut m, next.len() - n)?
                 }
@@ -1264,7 +1273,7 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
                 "*" => a.checked_mul(b)?,
                 "/" | "quot" => a.checked_div(b)?,
                 "rem" => a.checked_rem(b)?,
-                "mod" => { let r = a.checked_rem(b)?; if r != 0 && (r < 0) != (b < 0) { r + b } else { r } },
+                "mod" => { let _ = a.checked_rem(b)?; std.i64.rem_floor(a, b) },
                 _ => fail bad(line, "($name) can't take ${xs[0]}"),
             } } catch {
                 std.Overflow { .. } => fail bad(line, "($name $a $b) does not fit in 64 bits"),
@@ -1367,8 +1376,8 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
             o
         }
     }
-    out.drop_front(std.num.min(p.offset, out.len()))
-    out.truncate(std.num.min(p.limit, out.len()))
+    out.drop_front(p.offset)
+    out.truncate(p.limit)
     if (p.form == .Scalar || p.form == .Tuple) && out.len() > 1 { fail bad(0, "the :find is for one answer, and there are ${out.len()}") }
     let cells: Vec<Cell> = []
     for r in out {
@@ -1391,7 +1400,7 @@ pub fn q(query: str, dbs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error 
     let states: Vec<view State> = []
     for i in 0..dbs.len() { states.push(state_of(dbs[i])) }
     let f = read_edn(query)?
-    let ins: Vec<Form> = query_parts(f, line_of(f, 1))?.lookup("in") ?? [.Symbol { s: "$$" }]
+    let ins: Vec<Form> = names_in(query_parts(f, line_of(f, 1))?)
     let given: Vec<Given> = []
     let values: Vec<Cell> = []
     let (n_db, n_in): (u64, u64) = (0, 0)

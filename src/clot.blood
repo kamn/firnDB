@@ -183,9 +183,9 @@ priv fn State.apply(mut s: State, d: Datom, t: u64) -> bool {
     let _ = s.rows.modify(d.e) { row => row.retain { f => !(f.a == d.a && f.v == d.v) } }
     let _ = s.index.modify(k) { es => if (es.find_index { e => e == d.e }) is .Some(i) { let _ = es.swap_remove(i) ?? 0 } }
     if s.index.get_view(k) is .Some(es) && es.is_empty() { let _ = s.index.remove(k) }
-    let row = s.facts(d.e)
-    if !(row.any { f => f.a == d.a }) { let _ = s.having.modify(d.a) { es => let _ = es.remove(d.e) } }
-    if row.is_empty() { let _ = s.rows.remove(d.e) }
+    let (lost_attr, empty): (bool, bool) = if s.rows.get_view(d.e) is .Some(row) { (!row.any({ f => f.a == d.a }), row.is_empty()) } else { (true, true) }
+    if lost_attr { let _ = s.having.modify(d.a) { es => let _ = es.remove(d.e) } }
+    if empty { let _ = s.rows.remove(d.e) }
     true
 }
 
@@ -550,11 +550,17 @@ pub fn Db.as_of(db: Db, t: u64) -> State {
     s
 }
 
-/// The facts of now that began after transaction `t`.
-pub fn Db.since(db: Db, t: u64) -> Past {
+/// The attributes and the transaction times alone.
+priv fn Db.no_facts(db: Db) -> State {
     let s = State.empty()
     s.attrs = db.state.attrs.clone()
     s.times = db.state.times.clone()
+    s
+}
+
+/// The facts of now that began after transaction `t`.
+pub fn Db.since(db: Db, t: u64) -> Past {
+    let s = db.no_facts()
     s.after = t
     for e in db.state.entities() { for f in db.state.facts(e) { if f.t > t { s.put(e, f.clone()) } } }
     Past { s: move s }
@@ -562,9 +568,7 @@ pub fn Db.since(db: Db, t: u64) -> Past {
 
 /// Every beginning and every end of a fact.
 pub fn Db.history(db: Db) -> Past {
-    let s = State.empty()
-    s.attrs = db.state.attrs.clone()
-    s.times = db.state.times.clone()
+    let s = db.no_facts()
     s.history = true
     for tx in db.log { for d in tx.datoms { s.put(d.e, Fact { a: d.a, v: d.v.clone(), t: tx.t, add: d.add }) } }
     Past { s: move s }
@@ -609,7 +613,7 @@ pub fn Db.transact(mut db: Db, ops: Vec<Op>) -> u64 needs { std.sys.Clock, std.s
     let datoms = db.state.plan(ops)?
     if datoms.is_empty() { return db.mark.t }
     let was: Map<u64, Vec<Fact>> = Map.new()
-    for d in datoms { if db.state.rows.contains(d.e) { was.insert(d.e, db.state.facts(d.e)) } }
+    for d in datoms { if db.state.rows.contains(d.e) && !was.contains(d.e) { was.insert(d.e, db.state.facts(d.e)) } }
     for d in datoms { let _ = db.state.apply(d, db.mark.t + 1) }
     let broken = db.state.check_changed(datoms)
     if !broken.is_empty() {

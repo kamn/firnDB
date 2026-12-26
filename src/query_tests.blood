@@ -254,6 +254,21 @@ test "not and or" {
     }
 }
 
+test "a plan follows what clauses share, and a history gives each fact once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let ops: Vec<Op> = []
+        for i in 10..210u64 { ops.push(add(i, "p/age", int(7))); ops.push(add(i, "p/ok", .Bool { b: false })); ops.push(add(i, "p/friend", .Ref { e: i })) }
+        let _ = db.transact(ops)?
+        // The first two share nothing. One after the other they would make 40,000 rows.
+        assert ask(db.now(), "[:find (count ?a) . :where [?b :p/age 7] [?a :p/ok false] [?a :p/friend ?b] :max-rows 2000]", []) == "200"
+        for i in 0..40u64 { let _ = db.transact([if i % 2 == 0 { add(3, "p/tag", text("x")) } else { del(3, "p/tag", text("x")) }])? }
+        assert past(db.history(), "[:find (count ?t) . :where [?e :p/tag \"x\" ?t] :max-rows 200]") == "40"
+        assert ask(db.now(), "[:find ?a ?x :where [?b :p/name \"Bo\"] [?x ?a ?b]]", []) == "[[\"p/boss\" 4] [\"p/friend\" 1]]"
+    }
+}
+
 test "a caller reads each answer once, so a chain takes rows in proportion to its length" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let db = people_db()?
@@ -297,6 +312,7 @@ test "aggregates, shapes, order and queries in queries" {
             ("[:find ?n ?a :keys name age :where [?e :p/name ?n] [?e :p/age ?a]]", "[{:name \"Ana\", :age 30} {:name \"Bo\", :age 30} {:name \"Cy\", :age 41}]"),
             ("[:find [?n ?a] :strs \"name\" \"age\" :where [?e :p/name ?n] [?e :p/age ?a] [(> ?a 40)]]", "{:name \"Cy\", :age 41}"),
             ("[:find ?n ?a :keys name :where [?e :p/name ?n] [?e :p/age ?a]]", "error one name for each"),
+            ("[:find ?n ?a :keys x x :where [?e :p/name ?n] [?e :p/age ?a]]", "error the name x"),
             ("[:find ?a ?n :where [?e :p/name ?n] [?e :p/age ?a] :order-by [?a :desc ?n :asc]]", "[[41 \"Cy\"] [30 \"Ana\"] [30 \"Bo\"]]"),
             ("[:find ?a ?n :where [?e :p/name ?n] [?e :p/age ?a] :order-by [?a :desc ?n :desc] :offset 1 :limit 1]", "[[30 \"Bo\"]]"),
             ("[:find ?a (count ?e) :where [?e :p/age ?a] :order-by [1 :desc] :limit 1]", "[[30 2]]"),
@@ -340,6 +356,8 @@ test "pull" {
             (1, "[{:p/name [:p/age]}]", "error does not point to entities"),
             (1, "[:p/_name]", "error can't be followed back"),
             (1, "[]", "error is empty"),
+            (1, "[:p/friend {:p/friend 2}]", "error :p/friend twice"),
+            (1, "[* [:p/age :as \"p/name\"]]", "error :p/name twice"),
             (99, "[:p/name]", "{}"),
         ]
         let wrong = ""
