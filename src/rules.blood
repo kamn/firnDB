@@ -186,6 +186,8 @@ priv fn in_words(v: Value) -> str {
         .Ref { e } => "entity $e",
         .Decimal { d } => d.text(),
         .Instant { ms } => instant_text(ms),
+        .Uuid { u } => "$u",
+        .Bytes { b } => "$b",
     }
 }
 
@@ -196,7 +198,7 @@ priv fn breaks(v: Value, r: Rule) -> str {
         .Between { min: .Some(x), max: .Some(y) } => "it must be from ${in_words(x)} to ${in_words(y)}",
         .Between { min: .Some(x), .. } => "it must be ${in_words(x)} or more",
         .Between { max: .Some(y), .. } => "it must be ${in_words(y)} or less",
-        .Length { min, max } => "it must have $min to $max bytes${if v is .Text { s } { ", and has ${s.len()}" } else { "" }}",
+        .Length { min, max } => "it must have $min to $max bytes${match v { .Text { s } => ", and has ${s.len()}", .Bytes { b } => ", and has ${b.len()}", _ => "" }}",
         .OneOf { texts } => "it must be one of ${std.text.join(texts.map { s => "\"$s\"" }, ", ")}",
         .Needs { attr } => "the entity must have $attr too",
         .Target { attr } => "that must have $attr",

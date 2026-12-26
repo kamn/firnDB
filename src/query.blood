@@ -21,6 +21,8 @@ pub enum Cell {
     Ref { e: u64 },
     /// Milliseconds since 1970 in UTC.
     Instant { ms: i64 },
+    Uuid { u: Uuid },
+    Bytes { b: Bytes },
     List { items: Vec<Cell> },
     Dict { entries: Vec<(str, Cell)> },
 }
@@ -33,6 +35,8 @@ pub fn Cell.of(v: Value) -> Cell {
         .Ref { e } => .Ref { e },
         .Decimal { d } => .Decimal { d },
         .Instant { ms } => .Instant { ms },
+        .Uuid { u } => .Uuid { u },
+        .Bytes { b } => .Bytes { b: b.clone() },
     }
 }
 
@@ -57,6 +61,8 @@ priv fn write_cell(c: Cell, mut out: str) {
         .Ref { e } => out.push("$e"),
         .Decimal { d } => out.push("$d"),
         .Instant { ms } => out.push("#inst \"${instant_text(ms)}\""),
+        .Uuid { u } => out.push("#uuid \"$u\""),
+        .Bytes { b } => out.push("#bytes \"$b\""),
         .List { items } => {
             for i in 0..items.len() { out.push(if i == 0 { "[" } else { " " }); write_cell(items[i], mut out) }
             out.push(if items.is_empty() { "[]" } else { "]" })
@@ -74,6 +80,10 @@ priv fn write_cell(c: Cell, mut out: str) {
 @derive(Copy)
 pub enum Source { Now { s: view State }, Past { p: view Past }, Rows { c: view Cell } }
 
+/// A function of yours, for tests and bindings in a query and for `:xform` in a pull. It gets the arguments and gives a value,
+/// nil for none, or says why it can't. The same arguments must always give the same.
+pub struct Func { pub name: str, pub run: fn([Cell]) -> std.Result<Cell, str> }
+
 priv enum Term { Any, Var { i: u64 }, Const { c: Cell } }
 
 /// Where a function puts its result. `None` is `_`.
@@ -86,7 +96,8 @@ priv enum Step {
     /// `tys` is the kind of what the rows have in each place.
     Row { src: u64, at: Vec<Term>, tys: Vec<Ty> },
     Call { rule: u64, args: Vec<Term>, neg: bool },
-    /// `gives` is what is known of the kind of the result.
+    /// `gives` is what is known of the kind of the result. `sub` is the query of `q`, or 1 more than the place of a function that
+    /// was given.
     Fn { name: str, src: u64, attrs: Vec<u64>, sub: u64, args: Vec<Term>, gives: Ty, out: Out },
 }
 
@@ -134,6 +145,8 @@ priv struct Program {
     subs: Vec<Program>,
     /// The patterns that are written in the query.
     regexes: Map<str, Regex>,
+    /// For `rand` and `sample`.
+    seed: u64,
     inputs: Vec<Out>,
     elems: Vec<Elem>,
     form: FindShape,
@@ -163,6 +176,8 @@ priv struct Compiler {
     rules: Vec<Pred>,
     subs: Vec<Program>,
     regexes: Map<str, Regex>,
+    /// The names of the functions that are given.
+    fns: Vec<str>,
     /// The rules being compiled, and those around the query that this one is in.
     doing: Vec<str>,
     around: Vec<str>,
@@ -243,10 +258,10 @@ priv fn attr_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
     fail bad(line, ":$name is not in the schema")
 }
 
-priv fn kind_word(k: Kind) -> str { match k { .Int => "a whole number", .Text => "a text", .Bool => "true or false", .Ref => "an entity", .Decimal => "a decimal", .Instant => "an instant" } }
+priv fn kind_word(k: Kind) -> str { match k { .Int => "a whole number", .Text => "a text", .Bool => "true or false", .Ref => "an entity", .Decimal => "a decimal", .Instant => "an instant", .Uuid => "a uuid", .Bytes => "bytes" } }
 
 priv fn Cell.kind(c: Cell) -> Option<Kind> {
-    match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), .Decimal { .. } => .Some(.Decimal), .Instant { .. } => .Some(.Instant), _ => .None }
+    match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), .Decimal { .. } => .Some(.Decimal), .Instant { .. } => .Some(.Instant), .Uuid { .. } => .Some(.Uuid), .Bytes { .. } => .Some(.Bytes), _ => .None }
 }
 
 priv fn ty_of(c: Cell) -> Ty { if c.kind() is .Some(k) { .Is { k } } else { .Other } }
@@ -277,6 +292,8 @@ priv fn Cell.value(c: Cell) -> Option<Value> {
         .Ref { e } => .Some(.Ref { e }),
         .Decimal { d } => .Some(.Decimal { d }),
         .Instant { ms } => .Some(.Instant { ms }),
+        .Uuid { u } => .Some(.Uuid { u }),
+        .Bytes { b } => .Some(.Bytes { b: b.clone() }),
         _ => .None,
     }
 }
@@ -303,6 +320,8 @@ priv fn plain(f: Form, line: u64) -> Cell fails { Error } {
         .Int { n } => .Int { n },
         .Decimal { d } => .Decimal { d },
         .Instant { ms } => .Instant { ms },
+        .Uuid { u } => .Uuid { u },
+        .Bytes { b } => .Bytes { b: b.clone() },
         .Text { s } => .Text { s: s.clone() },
         .Keyword { s } => .Text { s: s.clone() },
         .Vector { items, .. } => {
@@ -362,10 +381,17 @@ priv fn signature(name: str) -> Option<(u64, u64, Ty, Ty, bool)> {
         "blank?" => .Some((1, 1, text, truth, true)),
         "even?" | "odd?" => .Some((1, 1, int, truth, true)),
         "zero?" | "pos?" | "neg?" => .Some((1, 1, .Number, truth, true)),
-        "string?" | "int?" | "number?" | "boolean?" => .Some((1, 1, .Any, truth, true)),
+        "string?" | "int?" | "number?" | "boolean?" | "inst?" | "uuid?" | "bytes?" => .Some((1, 1, .Any, truth, true)),
         // As a test they are true or false, and else they give the match.
         "re-find" | "re-matches" => .Some((2, 2, text, .Any, true)),
         "re-seq" => .Some((2, 2, text, .Any, false)),
+        "split" | "split by a pattern" => .Some((2, 3, text, .Any, false)),
+        "first" | "last" => .Some((1, 1, .Any, .Any, false)),
+        "nth" => .Some((2, 2, .Any, .Any, false)),
+        "index-of" => .Some((2, 2, text, int, false)),
+        "parse-long" => .Some((1, 1, text, int, false)),
+        "parse-uuid" => .Some((1, 1, text, .Is { k: .Uuid }, false)),
+        "name" | "namespace" => .Some((1, 1, text, text, false)),
         "+" | "-" | "*" | "min" | "max" => .Some((1, many, .Number, .Number, false)),
         "/" => .Some((2, many, .Number, .Number, false)),
         "quot" | "rem" | "mod" => .Some((2, 2, .Number, .Number, false)),
@@ -420,7 +446,7 @@ priv fn makes_of(name: str, args: Vec<Ty>) -> Ty {
 
 /// The kind of argument `i`, if they are not all of the kind in the signature.
 priv fn arg_kind(name: str, i: u64, all: Ty) -> Ty {
-    if i == 0 { all } else if name == "subs" { .Is { k: .Int } } else if name == "join" { .Any } else { all }
+    if i == 0 { all } else if name == "subs" || name == "nth" || (name.starts_with("split") && i == 2) { .Is { k: .Int } } else if name == "join" { .Any } else { all }
 }
 
 /// Whether the first argument is a pattern.
@@ -463,6 +489,8 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
         let when: Term = if items.len() == 3 { c.term(s, mut vars, items[2], .Is { k: .Instant }, line)? } else { .Any }
         return Clause { line, step: .Time { src, t, at: when }, never: false, fails: false }
     }
+    let what: str = if items.len() > 1 && items[1] is .Keyword { s: k } { k.clone() } else { "" }
+    if SCHEMA.any({ x => x == what }) && s.attr_id(what) is .None { return schema_pattern(s, src, mut vars, items, what, line)? }
     let e = c.term(s, mut vars, items[0], .Is { k: .Ref }, line)?
     let attr: Option<u64> = .None
     let a: Term = .Any
@@ -475,6 +503,41 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let op: Term = if items.len() > 4 { c.term(s, mut vars, items[4], .Is { k: .Bool }, line)? } else { .Any }
     let never = is_nobody(e) || is_nobody(v)
     Clause { line, step: .Fact { src, e, attr, a, v, t, op }, never, fails: false }
+}
+
+/// What the schema can be asked for. An attribute is its own name here, as where it is a variable in `[?e ?a ?v]`.
+priv const SCHEMA: [str; 4] = ["db/ident", "db/valueType", "db/cardinality", "db/unique"]
+
+priv const KINDS: [Kind; 8] = [.Int, .Text, .Bool, .Ref, .Decimal, .Instant, .Uuid, .Bytes]
+
+priv fn type_word(k: Kind) -> str { "db.type/${match k { .Int => "long", .Text => "string", .Bool => "boolean", .Ref => "ref", .Decimal => "bigdec", .Instant => "instant", .Uuid => "uuid", .Bytes => "bytes" }}" }
+
+/// `[?a :db/valueType ?v]` and the like. The schema is known, so what fits is a list that is written in the query.
+priv fn schema_pattern(s: State, src: u64, mut vars: Vec<str>, items: Vec<Form>, what: str, line: u64) -> Clause fails { Error } {
+    if items.len() > 3 { fail bad(line, ":$what has only an attribute and a value: ask as_of(t) for the schema of another time") }
+    let to: Vec<Option<u64>> = []
+    let want: Vec<Option<str>> = []
+    for i in [0u64, 2] {
+        let f: Form = if i < items.len() { items[i].clone() } else { .Symbol { s: "_" } }
+        if open_term(mut vars, f) is .Some(t) { want.push(.None); to.push(if t is .Var { i: v } { .Some(v) } else { .None }); continue }
+        let word: str = if i == 0 || what == "db/ident" { s.attrs[attr_of(s, f, line)?].name.clone() } else { match f { .Keyword { s: x } | .Text { s: x } => x.clone(), _ => fail bad(line, ":$what has keywords for values, such as :db.type/string") } }
+        let known: Vec<str> = match what {
+            "db/valueType" => KINDS.to_vec().map { k => type_word(k) },
+            "db/cardinality" => ["db.cardinality/one", "db.cardinality/many"],
+            "db/unique" => ["db.unique/value"],
+            _ => [word.clone()],
+        }
+        if i == 2 && !known.contains(word) { fail bad(line, ":$word is no value of :$what: there is ${std.text.join(known.map({ k => ":$k" }), " ")}") }
+        want.push(.Some(word))
+        to.push(.None)
+    }
+    let rows: Vec<Cell> = []
+    for a in s.attrs {
+        let v: str = match what { "db/ident" => a.name.clone(), "db/valueType" => type_word(a.kind), "db/cardinality" => if a.many { "db.cardinality/many" } else { "db.cardinality/one" }, _ => if a.unique { "db.unique/value" } else { continue } }
+        if (want[0] is .Some(x) && x != a.name) || (want[1] is .Some(y) && y != v) { continue }
+        rows.push(.List { items: [.Text { s: a.name.clone() }, .Text { s: v }] })
+    }
+    Clause { line, step: .Fn { name: "schema", src, attrs: [], sub: 0, args: [.Const { c: .List { items: rows } }, .Const { c: .Text { s: what.clone() } }], gives: .Any, out: .Rows { to } }, never: false, fails: false }
 }
 
 priv fn Compiler.row_pattern(c: Compiler, s: State, list: Rows, mut vars: Vec<str>, items: Vec<Form>, src: u64, line: u64) -> Clause needs { std.sys.Fs } fails { Error } {
@@ -643,7 +706,7 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
         }
         let around = c.around.clone()
         around.append_cloned(c.doing)
-        c.subs.push(compile(rest[0], dbs, given, line, .Some(around))?)
+        c.subs.push(compile(rest[0], dbs, given, c.fns, line, .Some(around))?)
         sub = c.subs.len() - 1
     } else if name == "get-else" || name == "get-some" || name == "missing?" {
         let want: u64 = if name == "get-else" { 4 } else { 3 }
@@ -667,10 +730,30 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
         }
         tests = name == "missing?"
         fails = false
+    } else if name == "tx-ids" || name == "tx-data" {
+        let want: u64 = if name == "tx-ids" { 3 } else { 2 }
+        if rest.len() != want || !symbol(rest[0]).starts_with("$") { fail bad(line, "($name) takes a database and ${if want == 3 { "the first transaction and the one after the last, each a number, an instant or nil" } else { "the number of a transaction" }}") }
+        src = c.source(symbol(rest[0]), own, line)?
+        if dbs[src].of is .Rows { .. } { fail bad(line, "rows have no transactions: ($name) needs a database") }
+        for i in 1..want {
+            let a = arg_term(mut vars, rest[i], line)?
+            if a is .Const { c: x } && !(x is .Int { .. }) && !(want == 3 && (x is .Nil || x is .Instant { .. })) { fail bad(line, "$x is not ${if want == 3 { "a number of a transaction, an instant or nil" } else { "a number of a transaction" }}") }
+            args.push(a)
+        }
+    } else if (c.fns.find_index({ g => g == full })) is .Some(i) {
+        name = full
+        sub = i + 1
+        for f in rest { args.push(arg_term(mut vars, f, line)?) }
+        tests = true
     } else {
         let .Some((least, most, _, result, is_test)) = signature(name) else { fail bad(line, "there is no function ($full)") }
         if rest.len() < least || rest.len() > most { fail bad(line, "($name) takes ${if least == most { "$least" } else if most == std.u64.MAX { "at least $least" } else { "$least to $most" }} arguments, and has ${rest.len()}") }
         gives = result
+        if name == "split" && rest[1] is .Regex { s } {
+            name = "split by a pattern"
+            c.regexes.insert(s.clone(), compile_regex(s, line)?)
+            rest[1] = .Text { s: s.clone() }
+        }
         for i in 0..rest.len() {
             args.push(if i == 0 && is_regex_fn(name) && rest[0] is .Regex { s } { .Const { c: .Text { s: s.clone() } } } else { arg_term(mut vars, rest[i], line)? })
         }
@@ -682,11 +765,12 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
         if name == "ground" && !(args[0] is .Const { .. }) { fail bad(line, "(ground) takes a constant") }
         tests = is_test
         // The others can't fail either, if the kinds of their arguments are known. See `settle`.
-        fails = !["=", "!=", "str", "tuple", "identity", "ground", "string?", "int?", "number?", "boolean?"].any({ x => x == name })
+        fails = !["=", "!=", "str", "tuple", "identity", "ground", "string?", "int?", "number?", "boolean?", "inst?", "uuid?", "bytes?"].any({ x => x == name })
     }
     for a in args { if a is .Any { fail bad(line, "($name) can't take _") } }
     let out: Out = if items.len() == 2 { binding(mut vars, items[1], line)? } else { .Test }
     if out is .Test && !tests { fail bad(line, "the result of ($name) goes nowhere: add a variable after it") }
+    if name == "tx-data" && out is .Rows { to } && to.len() != 5 { fail bad(line, "(tx-data) gives rows of 5 parts: entity, attribute, value, transaction, operation") }
     // Taking a result apart can fail: it may have another shape.
     if !(out is .Test) && !(out is .One { .. }) { fails = true }
     Clause { line, step: .Fn { name, src, attrs, sub, args, gives, out }, never, fails }
@@ -717,7 +801,7 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) 
         .Fn { name, src, attrs, args, gives, out: to, .. } => {
             let arg: Ty = if signature(name) is .Some(s) { s.2 } else { .Any }
             let res = if gives == .Number { makes_of(name, args.map { a => term_ty(ks, a) }) } else { gives }
-            for i in 0..args.len() { out.push((args[i].clone(), if !attrs.is_empty() && i == 0 { .Is { k: .Ref } } else { arg_kind(name, i, arg) })) }
+            for i in 0..args.len() { out.push((args[i].clone(), if !attrs.is_empty() && i == 0 { .Is { k: .Ref } } else if name == "tx-ids" { .Number } else if name == "tx-data" { .Is { k: .Int } } else { arg_kind(name, i, arg) })) }
             if name == "get-else" {
                 let k = dbs[src].attrs[attrs[0]].kind
                 res = if args[1] is .Const { c } && c.kind() == .Some(k) { .Is { k } } else { .Any }
@@ -725,7 +809,13 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) 
             if name == "ground" && args[0] is .Const { c } {
                 if c.kind() is .Some(k) { res = .Is { k } }
                 if (to is .Each { .. }) && c is .List { items } && !items.is_empty() && items[0].kind() is .Some(k) && (items.all { x => x.kind() == .Some(k) }) { res = .Is { k } }
-            } else if !(to is .One { .. }) { res = .Any }
+            } else if name == "tx-ids" && to is .Each { .. } { res = .Is { k: .Int } }
+            else if !(to is .One { .. }) { res = .Any }
+            let row: Vec<Ty> = match name { "schema" => [.Is { k: .Text }, .Is { k: .Text }], "tx-data" => [.Is { k: .Ref }, .Is { k: .Text }, .Any, .Is { k: .Int }, .Is { k: .Bool }], _ => [] }
+            if to is .Rows { to: xs } && row.len() == xs.len() {
+                for i in 0..xs.len() { if xs[i] is .Some(v) { out.push((.Var { i: v }, row[i])) } }
+                return out
+            }
             // Of a result that is taken apart the kinds show only when it is there.
             for i in out_vars(to) { out.push((.Var { i }, if (to is .One { .. }) || (to is .Each { .. }) { res } else { .Any })) }
         },
@@ -807,6 +897,7 @@ priv fn is_one(t: Ty) -> bool { rank(t) == 3 }
 priv fn names_of(rules: Vec<Pred>, b: Body, v: u64, mut seen: Set<(u64, u64)>, mut out: Vec<u64>) {
     for cl in b.clauses {
         if cl.step is .Fact { src, a, .. } && a is .Var { i } && i == v { out.push(src) }
+        if cl.step is .Fn { name, src, args, out: .Rows { to }, .. } && name == "schema" && (to[0] == .Some(v) || to[1] == .Some(v) && args[1] is .Const { c } && c == (Cell.Text { s: "db/ident" })) { out.push(src) }
         if cl.step is .Call { rule, args, .. } {
             for j in 0..args.len() {
                 if args[j] is .Var { i } && i == v && seen.insert((rule, j)) { for x in rules[rule].bodies { names_of(rules, x, x.head[j], mut seen, mut out) } }
@@ -818,7 +909,7 @@ priv fn names_of(rules: Vec<Pred>, b: Body, v: u64, mut seen: Set<(u64, u64)>, m
 /// The variables that `cl` gives a value that `admit` has to see.
 priv fn computed_vars(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause, ks: Vec<Ty>) -> Vec<u64> {
     let out: Vec<u64> = []
-    if cl.step is .Fn { out: to, .. } { let vs = out_vars(to); for p in places(rules, dbs, cl, ks) { if p.0 is .Var { i } && vs.contains(i) && (p.1 == .Any || p.1 == .Number || p.1 == (.Is { k: .Text })) { out.push(i) } } }
+    if cl.step is .Fn { name, out: to, .. } && name != "schema" && name != "tx-data" { let vs = out_vars(to); for p in places(rules, dbs, cl, ks) { if p.0 is .Var { i } && vs.contains(i) && (p.1 == .Any || p.1 == .Number || p.1 == (.Is { k: .Text })) { out.push(i) } } }
     if cl.step is .Call { rule, args, .. } { for j in 0..args.len() { if args[j] is .Var { i } && rules[rule].computed[j] { out.push(i) } } }
     out
 }
@@ -904,7 +995,8 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                     for n in 0..args.len() {
                         let a = args[n].clone()
                         let have = term_ty(ks, a)
-                        if have is .Is { k } && (name == "count" && k != .Text || name == "join" && n == 1) { fail bad(cl.line, "($name) takes ${if name == "count" { "a text or a list" } else { "a list" }}, and gets ${kind_word(k)}") }
+                        let of_list = n == 0 && (name == "first" || name == "last" || name == "nth")
+                        if have is .Is { k } && (name == "count" && k != .Text || name == "join" && n == 1 || of_list) { fail bad(cl.line, "($name) takes ${if name == "count" { "a text or a list" } else { "a list" }}, and gets ${kind_word(k)}") }
                         let want: Ty = if compares { first } else if name == "count" { have } else { arg_kind(name, n, sig.2) }
                         // A whole number can be compared with a decimal or a mean, and a decimal stays what it is.
                         let mixed = compares && has_size(want) && has_size(have)
@@ -917,7 +1009,7 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                     if sig.2 == .Number && makes_of(name, fixed.map { a => term_ty(ks, a) }) == .Open {
                         fail bad(cl.line, "($name) can't take ${std.text.join(fixed.map({ a => word_of(term_ty(ks, a)) }), " and ")}")
                     }
-                    let safe = if is_regex_fn(name) { args[0] is .Const { .. } } else { sig.4 || ["lower-case", "upper-case", "trim", "count"].any({ x => x == name }) }
+                    let safe = if is_regex_fn(name) { args[0] is .Const { .. } } else { sig.4 || ["lower-case", "upper-case", "trim", "count", "index-of", "parse-long", "parse-uuid", "name", "namespace"].any({ x => x == name }) }
                     if typed && safe && (out is .Test || out is .One { .. }) { cl.fails = false }
                     cl.step = .Fn { name: name.clone(), src, attrs: attrs.clone(), sub, args: fixed, gives, out: out.clone() }
                 }
@@ -1222,7 +1314,7 @@ priv const MAX_ROWS: u64 = 5_000_000
 priv const MAX_PLANS: u64 = 1000
 priv const MAX_SIZE: u64 = 1_000_000
 
-priv const PARTS: [str; 11] = ["find", "in", "with", "where", "keys", "strs", "syms", "order-by", "offset", "limit", "max-rows"]
+priv const PARTS: [str; 12] = ["seed", "find", "in", "with", "where", "keys", "strs", "syms", "order-by", "offset", "limit", "max-rows"]
 
 /// The parts of a query by name, from its list form or its map form.
 priv fn query_parts(f: Form, line: u64) -> Map<str, Vec<Form>> fails { Error } {
@@ -1254,10 +1346,10 @@ priv fn number(parts: Map<str, Vec<Form>>, name: str, or: u64, line: u64) -> u64
 }
 
 /// `given` is what stands behind the names of `:in`, in turn. `around` is for a query in a query.
-priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, around: Option<Vec<str>>) -> Program needs { std.sys.Fs } fails { Error } {
+priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>, or_line: u64, around: Option<Vec<str>>) -> Program needs { std.sys.Fs } fails { Error } {
     let line = line_of(f, or_line)
     let parts = query_parts(f, line)?
-    let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], regexes: Map.new(), doing: [], around: around.clone() ?? [] }
+    let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], regexes: Map.new(), fns: fns.clone(), doing: [], around: around.clone() ?? [] }
     if (around is .Some(_)) && parts.contains("max-rows") { fail bad(line, "only the outer query has :max-rows") }
     let ins: Vec<Form> = names_in(parts)
     if ins.len() != given.len() { fail bad(line, ":in names ${ins.len()} things, and ${given.len()} are given") }
@@ -1343,7 +1435,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, or_line: u64, 
     }
     let once = comes_once(dbs, c.rules[0].bodies[0], p.plans[0].orders[0], n_in)
     Program {
-        once, rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, inputs, elems, form, keys, order,
+        once, rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
         offset: number(parts, "offset", 0, line)?, limit: number(parts, "limit", std.u64.MAX, line)?,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
@@ -1361,14 +1453,14 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
         let src = c.source(if named { symbol(items[1]) } else { "" }, own, at)?
         let form = items[items.len() - 1].clone()
         if (c.patterns.find({ p => p.0 == last })) is .Some(p) { form = p.1.clone() }
-        return .Pull { src, pat: compile_pull(dbs[src], form, at)?, col: slot(mut cols, symbol(items[items.len() - 2])) }
+        return .Pull { src, pat: compile_pull(dbs[src], form, c.fns, at)?, col: slot(mut cols, symbol(items[items.len() - 2])) }
     }
-    if !["count", "count-distinct", "sum", "min", "max", "avg", "median", "variance", "stddev", "distinct"].any({ x => x == name }) { fail bad(at, "there is no aggregate ($name)") }
+    if !["count", "count-distinct", "sum", "min", "max", "avg", "median", "variance", "stddev", "distinct", "rand", "sample"].any({ x => x == name }) { fail bad(at, "there is no aggregate ($name)") }
     if !is_var(last) || items.len() > 3 { fail bad(at, "($name) takes one variable") }
     let n: Option<u64> = .None
     if items.len() == 3 {
-        if (name == "min" || name == "max") && items[1] is .Int { n: x } && x > 0 { n = .Some(x.to_u64()) } else { fail bad(at, "($name) can't take ${items.len() - 1} arguments of this kind") }
-    }
+        if (name == "min" || name == "max" || name == "rand" || name == "sample") && items[1] is .Int { n: x } && x > 0 { n = .Some(x.to_u64()) } else { fail bad(at, "($name) can't take ${items.len() - 1} arguments of this kind") }
+    } else if name == "sample" { fail bad(at, "(sample) needs a number of values and a variable") }
     .Agg { name, n, col: slot(mut cols, last) }
 }
 
@@ -1377,9 +1469,11 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// How many rows were made so far, in all, and the indexes of the lists that are asked: for a source and
 /// some of its places, the rows by what they have there. `batch` is how many rows go through the steps at a time.
 /// `back` is what was given back: see `Engine.share`.
+/// `fns` are the functions that were given. Blood 0.0.23 refuses a function that has a closure in a loop and gives a `Meter` on
+/// after it, since a `Func` could be that closure. So `Engine.run` and `match_rows` have none.
 /// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
 /// table went on to more goals.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1515,6 +1609,13 @@ priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Ve
     }
 }
 
+/// The places in `rows` of the rows that have the same in all places `by`.
+priv fn index_by(rows: Vec<Vec<Cell>>, by: Vec<u64>) -> Map<Vec<Cell>, Vec<u64>> {
+    let index: Map<Vec<Cell>, Vec<u64>> = Map.new()
+    for i in 0..rows.len() { index.push_entry(by.map { k => rows[i][k].clone() }, i) }
+    index
+}
+
 /// The same for a list of rows.
 priv fn match_rows(s: State, step: Step, row: Vec<Cell>, mut m: Meter, mut out: Vec<Vec<Cell>>) fails { Error } {
     let .Row { src, at, .. } = step else { return }
@@ -1525,9 +1626,7 @@ priv fn match_rows(s: State, step: Step, row: Vec<Cell>, mut m: Meter, mut out: 
     let id = (src, known)
     if !m.indexes.contains(id) {
         spend(mut m, list.rows.len())?
-        let index: Map<Vec<Cell>, Vec<u64>> = Map.new()
-        for i in 0..list.rows.len() { index.push_entry(id.1.map { k => list.rows[i][k].clone() }, i) }
-        m.indexes.insert(id.clone(), move index)
+        m.indexes.insert(id.clone(), index_by(list.rows, id.1))
     }
     let adds = clause_vars(step, false).any { i => row[i] == .Nil }
     let looked: u64 = 0
@@ -1675,25 +1774,19 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         let next: Vec<Vec<Cell>> = []
         // Some rows can go through all that is left before the others are read, so that few are in memory. Not if one
         // of them can end the query with an error: which one it is must not depend on this. A call keeps its rows.
-        let flows = !(order.view_of()[at + 1..order.len()].any { c => can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } })
+        let flows = true
+        for c in order.view_of()[at + 1..order.len()] { if can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } { flows = false } }
         if !cl.never { match cl.step {
-            .Fact { src, .. } => for r in rows {
-                match_facts(dbs[src], cl.step, r) { x =>
-                    spend(mut m, 1)?
-                    if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
-                    next.push(x.clone())
-                    if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
-                }?
-            },
+            .Fact { .. } => for r in rows { if e.run_facts(p, dbs, table, body, at, r, flows, mut next, mut m)? { grew = true } },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next)?; spend(mut m, next.len() - n + 1)? },
             .Row { src, .. } => for r in rows {
                 match_rows(dbs[src], cl.step, r, mut m, mut next)?
                 if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
             },
-            .Fn { name, src, attrs, sub, args, out, .. } => {
+            .Fn { name, sub, args, out, .. } => {
                 let known: Map<Vec<Cell>, Cell> = Map.new()
                 for r in rows {
-                    let xs: Vec<Cell> = args.map { t => value_in(r, t) }
+                    let xs: Vec<Cell> = [value_in(r, t) for t in args]
                     let n = next.len()
                     // The result is looked at before it meets a value that is there already.
                     let vs = out_vars(out)
@@ -1723,17 +1816,17 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                         }
                         bind(clean, out, c, cl.line, mut got)?
                     } else {
-                        let c = apply_fn(dbs, name, src, attrs, xs, cl.line)?
-                        if ["str", "tuple", "join", "replace", "subs"].any({ x => x == name }) {
-                            let size = weigh(c, 0)
-                            if size > MAX_SIZE { fail bad(cl.line, "($name) makes a value that is too large") }
-                            spend(mut m, size / 64)?
-                        }
+                        let c = make(p, dbs, cl.step, xs, cl.line, mut m)?
                         bind(clean, out, c, cl.line, mut got)?
                     }
                     for g in got {
-                        for v in vs { admit(dbs, b, v, want_of(b, asked, v), g[v], cl.line)? }
-                        if (vs.all { v => r[v] == .Nil || r[v] == g[v] }) { next.push(g.clone()) }
+                        let fits = true
+                        for v in vs {
+                            // A fact with a value of another kind just doesn't match, as in a pattern.
+                            if name == "tx-data" { if !takes(want_of(b, asked, v), g[v]) { fits = false } } else { admit(dbs, b, v, want_of(b, asked, v), g[v], cl.line)? }
+                            if r[v] != .Nil && r[v] != g[v] { fits = false }
+                        }
+                        if fits { next.push(g.clone()) }
                     }
                     spend(mut m, next.len() - n)?
                 }
@@ -1743,7 +1836,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                 // What the caller needs of a value that the rule computes, so that the rule can refuse it.
                 let wants: Vec<Ty> = []
                 for j in 0..args.len() { wants.push(if args[j] is .Var { i } && p.rules[rule].computed[j] { want_of(b, asked, i) } else { .Open }) }
-                for r in rows { groups.push_entry(Goal { rule, args: args.map { t => value_in(r, t) }, wants: wants.clone() }, r.clone()) }
+                for r in rows { groups.push_entry(Goal { rule, args: [value_in(r, t) for t in args], wants: wants.clone() }, r.clone()) }
                 for g in groups.keys() {
                     let mine = groups.lookup(g) ?? []
                     if neg {
@@ -1765,6 +1858,23 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
     }
     for r in rows { if e.land(p, b, table, r, mut m)? { grew = true } }
     if grew { for w in e.tables[table].waiting.clone() { e.jobs.push(.Feed { waiter: w }) } }
+}
+
+/// Takes the row `r` through a step that reads facts. True if there is a new answer.
+priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, at: u64, r: Vec<Cell>, flows: bool, mut next: Vec<Vec<Cell>>, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
+    let plan: view Plan = p.plans[e.tables[table].plan]
+    let b: view Body = p.rules[plan.rule].bodies[body]
+    let order: view Vec<u64> = plan.orders[body]
+    let step: view Step = b.clauses[order[at]].step
+    let .Fact { src, .. } = step else { return false }
+    let grew = false
+    match_facts(dbs[src], step, r) { x =>
+        spend(mut m, 1)?
+        if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
+        next.push(x.clone())
+        if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+    }?
+    grew
 }
 
 priv fn col_of(x: Elem) -> u64 { match x { .Var { col } => col, .Agg { col, .. } => col, .Pull { col, .. } => col } }
@@ -1824,7 +1934,9 @@ priv fn weigh(c: Cell, depth: u64) -> u64 {
     if depth > MAX_DEPTH { return MAX_SIZE + 1 }
     let sum: u64 = 1
     if c is .Text { s } { sum += s.len() }
+    if c is .Bytes { b } { sum += b.hex.len() }
     if c is .List { items } { for x in items { sum += weigh(x, depth + 1); if sum > MAX_SIZE { return sum } } }
+    if c is .Dict { entries } { for x in entries { sum += x.0.len() + weigh(x.1, depth + 1); if sum > MAX_SIZE { return sum } } }
     sum
 }
 
@@ -1875,6 +1987,88 @@ priv fn trimmed(s: str) -> str {
     if to == 0 { "" } else { s[from..to].clone() }
 }
 
+/// What the function of `step` makes of `xs`, for all but `q` and patterns.
+priv fn make(p: Program, dbs: Vec<view State>, step: Step, xs: Vec<Cell>, line: u64, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
+    let .Fn { name, src, attrs, sub, out, .. } = step else { return .Nil }
+    if sub > 0 { return call_own(sub - 1, xs, out is .Test, line, mut m)? }
+    if name == "tx-ids" || name == "tx-data" { return from_log(dbs[src], name, xs, line, mut m)? }
+    let c = if name.starts_with("split") { apply_split(p, name, xs, line, mut m)? } else { apply_fn(dbs, name, src, attrs, xs, line)? }
+    if ["str", "tuple", "join", "replace", "subs", "split", "split by a pattern"].any({ x => x == name }) {
+        let size = weigh(c, 0)
+        if size > MAX_SIZE { fail bad(line, "($name) makes a value that is too large") }
+        spend(mut m, size / 64)?
+    }
+    c
+}
+
+priv fn apply_split(p: Program, name: str, xs: Vec<Cell>, line: u64, mut m: Meter) -> Cell fails { Error } {
+    let .Text { s } = xs[0] else { fail bad(line, "(split) takes texts, and got ${xs[0]}") }
+    let .Text { s: sep } = xs[1] else { fail bad(line, "(split) takes texts, and got ${xs[1]}") }
+    let limit: i64 = if xs.len() == 2 { 0 } else if xs[2] is .Int { n } { n } else { fail bad(line, "(split) takes a whole number for its limit, and got ${xs[2]}") }
+    split(s, sep, if name == "split" { .None } else { p.regexes.get_view(sep) }, limit, line, mut m)?
+}
+
+/// Calls function `i` of those that were given. What it costs isn't known, so the call counts as a row, and what it makes too.
+priv fn call_own(i: u64, xs: Vec<Cell>, is_test: bool, line: u64, mut m: Meter) -> Cell fails { Error } {
+    spend(mut m, 1)?
+    let name = m.fns[i].name.clone()
+    let run = m.fns[i].run
+    let c: Cell = match run(xs.view_of()) { .Ok { value } => value.clone(), .Err { error: why } => fail bad(line, "($name) $why") }
+    if is_test && !(c is .Bool { .. }) { fail bad(line, "($name) stands here as a test, so it must give true or false, and gave $c") }
+    let size = weigh(c, 0)
+    if size > MAX_SIZE { fail bad(line, "($name) makes a value that is too large") }
+    // It isn't equal to itself, so it would be a new answer each time.
+    if c != c.clone() { fail bad(line, "($name) gives a number that is none: $c") }
+    spend(mut m, size / 64)?
+    c
+}
+
+/// The names of `fns`. Refuses those that would never be called.
+priv fn names_of_fns(fns: Vec<Func>) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    for g in fns {
+        let name = g.name.clone()
+        if signature(name) is .Some(_) || ["q", "get-else", "get-some", "missing?", "tx-ids", "tx-data", "not="].any({ x => x == name }) { fail bad(0, "($name) is a function of clot already: give yours another name") }
+        let f: Form = if (try read_edn(name)) is .Ok(x) { x } else { .Nil }
+        if f != (Form.Symbol { s: name.clone() }) || is_var(name) || name.starts_with("$") { fail bad(0, "${std.text.fmt_quoted(name)} can't be the name of a function") }
+        if names.contains(name) { fail bad(0, "($name) is given twice") }
+        names.push(name)
+    }
+    names
+}
+
+/// `tx-ids` and `tx-data`. The numbers of the transactions have no gaps, so only an instant has to be looked up.
+priv fn from_log(s: State, name: str, xs: Vec<Cell>, line: u64, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return .Nil }
+    let out: Vec<Cell> = []
+    if name == "tx-ids" {
+        let ends: [u64; 2] = [1, std.u64.MAX]
+        for i in 0..2u64 {
+            ends[i] = match xs[i] {
+                .Nil => ends[i],
+                .Int { n } => if n < 1 { 1 } else { n.to_u64() },
+                // The first one made then or later.
+                .Instant { ms } => if ms == std.i64.MIN { 1 } else { db.t_at(ms - 1)? + 1 },
+                _ => fail bad(line, "(tx-ids) takes numbers of transactions, instants or nil, and got ${xs[i]}"),
+            }
+        }
+        for t in std.num.max(ends[0], s.after + 1)..std.num.min(ends[1], s.t + 1) { spend(mut m, 1)?; out.push(.Int { n: t.to_i64() }) }
+        return .List { items: out }
+    }
+    let .Int { n } = xs[0] else { fail bad(line, "(tx-data) takes the number of a transaction, and got ${xs[0]}") }
+    if n < 1 || n.to_u64() <= s.after || n.to_u64() > s.t { return .List { items: [] } }
+    if db.tx(n.to_u64())? is .Some(tx) {
+        spend(mut m, tx.datoms.len())?
+        for d in tx.datoms { out.push(.List { items: [.Ref { e: d.e }, .Text { s: s.attrs[d.a].name.clone() }, Cell.of(d.v), .Int { n }, .Bool { b: d.add }] }) }
+    }
+    .List { items: out }
+}
+
+/// What `str` makes of `c`. As in Clojure, nil is no text.
+priv fn text_in(c: Cell) -> str {
+    match c { .Nil => "", .Text { s } => s.clone(), .Decimal { d } => d.text(), .Instant { ms } => instant_text(ms), .Uuid { u } => "$u", .Bytes { b } => "$b", _ => "$c" }
+}
+
 priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs: Vec<Cell>, line: u64) -> Cell needs { std.sys.Fs } fails { Error } {
     let numbers = xs.all { x => has_number(x) }
     let times = xs.all { x => x is .Instant { .. } }
@@ -1907,6 +2101,9 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
         },
         "string?" => return .Bool { b: xs[0] is .Text { .. } },
         "boolean?" => return .Bool { b: xs[0] is .Bool { .. } },
+        "inst?" => return .Bool { b: xs[0] is .Instant { .. } },
+        "uuid?" => return .Bool { b: xs[0] is .Uuid { .. } },
+        "bytes?" => return .Bool { b: xs[0] is .Bytes { .. } },
         "int?" => return .Bool { b: xs[0] is .Int { .. } },
         "number?" => return .Bool { b: has_number(xs[0]) },
         "count" => match xs[0] {
@@ -1914,10 +2111,18 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
             .List { items } => return .Int { n: items.len().to_i64() },
             _ => fail bad(line, "(count) takes a text or a list, and got ${xs[0]}"),
         },
-        "ground" | "identity" => return xs[0].clone(),
+        "ground" | "identity" | "schema" => return xs[0].clone(),
+        "first" | "last" | "nth" => {
+            let .List { items } = xs[0] else { fail bad(line, "($name) takes a list, and got ${xs[0]}") }
+            let n = items.len().to_i64()
+            let i: i64 = if name == "last" { n - 1 } else if name == "first" { 0 } else if xs[1] is .Int { n: k } { k } else { fail bad(line, "(nth) takes a whole number, and got ${xs[1]}") }
+            if i >= 0 && i < n { return items[i.to_u64()].clone() }
+            if name == "nth" { fail bad(line, "(nth) asks for part $i of a list of $n, counted from 0") }
+            return .Nil
+        },
         "tuple" => return .List { items: xs.clone() },
         "untuple" => { if xs[0] is .List { .. } { return xs[0].clone() }; fail bad(line, "(untuple) takes a tuple, and got ${xs[0]}") },
-        "str" => { let s = ""; for x in xs { match x { .Text { s: y } => s.push(y), .Decimal { d } => s.push(d.text()), .Instant { ms } => s.push(instant_text(ms)), _ => s.push("$x") } }; return .Text { s } },
+        "str" => { let s = ""; for x in xs { s.push(text_in(x)) }; return .Text { s } },
         "get-else" | "get-some" | "missing?" => {
             let .Ref { e } = xs[0] else { fail bad(line, "($name) takes an entity, and got ${xs[0]}") }
             let facts = dbs[src].facts(e)?
@@ -1935,6 +2140,13 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
         if name == "lower-case" { return .Text { s: std.text.lower(a) } }
         if name == "upper-case" { return .Text { s: std.text.upper(a) } }
         if name == "trim" { return .Text { s: trimmed(a) } }
+        if name == "parse-long" { let n: Option<i64> = try std.text.parse_i64(a); return if n is .Some(x) { .Int { n: x } } else { .Nil } }
+        if name == "parse-uuid" { return if (try Uuid.parse(a)) is .Ok(u) { .Uuid { u } } else { .Nil } }
+        if name == "name" || name == "namespace" {
+            let at = a.find("/") ?? 0
+            if at == 0 || at + 1 == a.len() { return if name == "name" { xs[0].clone() } else { .Nil } }
+            return .Text { s: if name == "name" { a[at + 1..a.len()].clone() } else { a[0..at].clone() } }
+        }
         if name == "blank?" { return .Bool { b: trimmed(a).is_empty() } }
         if name == "subs" && xs[1] is .Int { n } {
             let to: Option<u64> = if xs.len() == 2 { .Some(a.len()) } else if xs[2] is .Int { n: k } { byte_of(a, k) } else { fail bad(line, "(subs) can't take $xs") }
@@ -1945,7 +2157,7 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
             let .List { items } = xs[1] else { fail bad(line, "(join) takes a list, and got ${xs[1]}") }
             if a.len() * items.len() > MAX_SIZE { fail bad(line, "(join) makes a value that is too large") }
             // As in Clojure, nil is no text.
-            let parts: Vec<str> = items.map { x => match x { .Text { s } => s.clone(), .Nil => "", _ => "$x" } }
+            let parts: Vec<str> = items.map { x => text_in(x) }
             return .Text { s: std.text.join(parts, a) }
         }
         if name == "replace" && xs[1] is .Text { s: old } && xs[2] is .Text { s: new } {
@@ -1954,6 +2166,7 @@ priv fn apply_fn(dbs: Vec<view State>, name: str, src: u64, attrs: Vec<u64>, xs:
             return .Text { s: a.replace(old, new) }
         }
         if xs.len() == 2 && xs[1] is .Text { s: b } {
+            if name == "index-of" { return if (try a.find(b)) is .Ok(i) { .Int { n: std.text.char_count(a[0..i]).to_i64() } } else { .Nil } }
             if name == "starts-with?" { return .Bool { b: a.starts_with(b) } }
             if name == "ends-with?" { return .Bool { b: a.ends_with(b) } }
             if name == "includes?" { return .Bool { b: a.contains(b) } }
@@ -2033,28 +2246,37 @@ priv fn tally_for(name: str, n: Option<u64>, ty: Ty, once: bool) -> Option<Tally
         "count" => if once { .Some(.Count { n: 0 }) } else { .None },
         "sum" | "avg" => if once && (ty == (.Is { k: .Int }) || ty == (.Is { k: .Decimal })) { .Some(.Sum { i: 0 }) } else { .None },
         "min" | "max" => if ty is .Is { .. } { if n is .None { .Some(.Best { c: .Nil }) } else { .Some(.Seen { i: 0 }) } } else { .None },
-        "count-distinct" | "distinct" => .Some(.Seen { i: 0 }),
+        "count-distinct" | "distinct" | "sample" => .Some(.Seen { i: 0 }),
         _ => .None,
     }
 }
 
-priv fn Engine.tally_up(e: Engine, at: u64, name: str, n: Option<u64>) -> Cell fails { Error } {
+priv fn Engine.tally_up(e: Engine, at: u64, name: str, n: Option<u64>, seed: u64) -> Cell fails { Error } {
     match e.tallies[at] {
         .Count { n: k } => .Int { n: k.to_i64() },
         .Sum { i } => { let c = sum_up(e.sums[i], name)?; if name == "avg" { .Real { x: real(c) / e.sums[i].n.to_f64() } } else { c } },
         .Best { c } => c.clone(),
-        .Seen { i } => aggregate(name, n, e.sets[i].items())?,
+        .Seen { i } => aggregate(name, n, e.sets[i].items(), seed)?,
     }
 }
 
-/// `xs` has at least one value.
-priv fn aggregate(name: str, n: Option<u64>, move xs: Vec<Cell>) -> Cell fails { Error } {
+/// `xs` has at least one value. The values that `rand` and `sample` take follow from `seed` alone.
+priv fn aggregate(name: str, n: Option<u64>, move xs: Vec<Cell>, seed: u64) -> Cell fails { Error } {
     if name == "count" { return .Int { n: xs.len().to_i64() } }
     if name == "sum" { return total(name, xs)? }
     // Whole numbers and decimals are put in order as one kind. They stay different values for the others.
-    if !name.contains("distinct") && xs.any({ x => x is .Decimal { .. } }) { xs = xs.map { x => as_decimal(x) } }
+    let drawn = name == "rand" || name == "sample"
+    if !name.contains("distinct") && !drawn && xs.any({ x => x is .Decimal { .. } }) { xs = xs.map { x => as_decimal(x) } }
     xs.sort()
+    let r = std.rand.seeded(seed)
     match name {
+        "rand" => {
+            let .Some(k) = n else { return xs[r.below(xs.len())].clone() }
+            let out: Vec<Cell> = []
+            for _i in 0..k { out.push(xs[r.below(xs.len())].clone()) }
+            return .List { items: out }
+        },
+        "sample" => { xs.dedup(); r.shuffle(mut xs); xs.truncate(n ?? 0); return .List { items: xs } },
         "count-distinct" => { xs.dedup(); return .Int { n: xs.len().to_i64() } },
         "distinct" => { xs.dedup(); return .List { items: xs } },
         "min" | "max" => {
@@ -2112,7 +2334,14 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         let k: u64 = 0
         for x in p.elems {
             if x is .Agg { name, n, col } {
-                row.push(if counts { e.tally_up(a, name, n)? } else { aggregate(name, n, [found[i][col].clone() for i in groups.values_view()[g]])? })
+                let seed: u64 = 0
+                if name == "rand" || name == "sample" {
+                    // Each group and each part of :find has its own.
+                    let key: view Vec<Cell> = if counts { e.groups.keys_view()[g] } else { groups.keys_view()[g] }
+                    seed = u64_at(std.hash.blake3("${p.seed} ${row.len()} $key"), 0)
+                    if name == "rand" { spend(mut m, n ?? 1)? }
+                }
+                row.push(if counts { e.tally_up(a, name, n, seed)? } else { aggregate(name, n, [found[i][col].clone() for i in groups.values_view()[g]], seed)? })
                 a += 1
                 continue
             }
@@ -2171,9 +2400,10 @@ priv fn read_rows(c: Cell, name: str) -> Rows fails { Error } {
 
 /// Answers `query`. `srcs` are what the `$` names in `:in` stand for, in turn. If there are more of those
 /// names, the others are rows, and come from `inputs`. `inputs` is the rest of `:in` in turn: values, lists
-/// for `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and rows, and texts in EDN for `%` and for the pattern of a pull.
-pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } {
-    let m = Meter {}
+/// for `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and rows, and texts in EDN for `%` and for the pattern of a pull. `fns` are functions
+/// that the query can name.
+pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } {
+    let m = Meter { fns: fns.clone() }
     answer(query, srcs, inputs, mut m)?
 }
 
@@ -2213,7 +2443,7 @@ priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -
         let list: view State = states[i]
         dbs.push(if i < srcs.len() { state_of(srcs[i], list) } else { list })
     }
-    let p = compile(f, dbs, given, 1, .None)?
+    let p = compile(f, dbs, given, names_of_fns(m.fns)?, 1, .None)?
     m.max = p.max_rows
     run_program(p, dbs, values, mut m)?
 }
@@ -2221,6 +2451,6 @@ priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -
 priv fn state_of(d: Source, list: State) -> view State from { d, list } { match d { .Now { s } => s, .Past { p } => p.s, .Rows { .. } => list } }
 
 /// Answers a query about this database, which is the first `$` name in `:in`. Others stand for rows in `inputs`.
-pub fn State.q(s: State, query: str, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Now { s }], inputs)? }
+pub fn State.q(s: State, query: str, inputs: Vec<Cell>, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Now { s }], inputs, fns)? }
 
-pub fn Past.q(p: Past, query: str, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Past { p }], inputs)? }
+pub fn Past.q(p: Past, query: str, inputs: Vec<Cell>, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Past { p }], inputs, fns)? }

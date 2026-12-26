@@ -70,6 +70,9 @@ fn priced(mut db: clot.Db, e: u64) needs { std.sys.Clock, std.sys.Fs } fails { c
 - An **instant** is a number of milliseconds since 1970 in UTC.
 - `Between` is the `Range` for both, and `AtMost` works for both. A version of clot from before them refuses a file
   that has them. Files from before open as they are.
+- A **uuid** (`.Uuid`, from `clot.Uuid.parse("...")?`) can be unique, and is in the order of its text. **Bytes** (`.Bytes`,
+  from `clot.Bytes.new(b)`) are for small things such as hashes: each byte takes two characters in the log and in each index.
+  `Length` counts bytes. The other rules with an order are for neither, and older versions refuse a file that has them.
 
 ### Rules over several facts
 
@@ -166,11 +169,13 @@ fn questions(db: clot.Db) needs { std.sys.Fs } fails { clot.Error } {
 | Part | What there is |
 |---|---|
 | Clauses | `[e a v tx op]`, `[$rows ?x ?y ...]`, `not`, `not-join`, `or`, `or-join`, `and`, rules with recursion and required variables `[?x]`, `[?tx :db/txInstant ?when]` |
-| Tests | `= != < <= > >=`, `even? odd? zero? pos? neg?`, `string? int? number? boolean?`, `starts-with? ends-with? includes? blank?`, `re-find re-matches`, `missing?` |
-| Functions | `+ - * / quot rem mod inc dec abs min max str count subs trim join replace lower-case upper-case re-find re-matches re-seq re-pattern ground identity tuple untuple get-else get-some`, and `q` for a query in a query |
-| `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)` |
-| Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows` |
-| Pull | `*`, `:db/id`, `:a/_b` (backwards), nesting, `...` or a number for recursion, `:as`, `:default`, `:limit` |
+| Tests | `= != < <= > >=`, `even? odd? zero? pos? neg?`, `string? int? number? boolean? inst? uuid? bytes?`, `starts-with? ends-with? includes? blank?`, `re-find re-matches`, `missing?` |
+| Functions | `+ - * / quot rem mod inc dec abs min max str count subs trim join split replace index-of lower-case upper-case name namespace parse-long parse-uuid first last nth re-find re-matches re-seq re-pattern ground identity tuple untuple get-else get-some`, `q` for a query in a query, and [functions of your own](#functions-of-your-own) |
+| The schema | `[?a :db/ident ?name]`, `:db/valueType`, `:db/cardinality`, `:db/unique`, with the words of Datomic: `:db.type/long`, `:db.cardinality/many`, `:db.unique/value` |
+| Transactions | `[(tx-ids $ from to) [?tx ...]]`, `[(tx-data $ ?tx) [[?e ?a ?v ?tx ?began]]]`, from the database and not from a log |
+| `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)`, `(rand ?x)`, `(rand n ?x)`, `(sample n ?x)` |
+| Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows`, `:seed` |
+| Pull | `*`, `:db/id`, `:a/_b` (backwards), nesting, `...` or a number for recursion, `:as`, `:default`, `:limit`, `:xform` |
 | Time | `now()`, `as_of(t)`, `since(t)`, `history()`. `clot.q` asks several at once, and rows without a database |
 
 Inputs never become query text, so an input can't change the query. In a Blood string, write `$$name` for `$name`.
@@ -188,6 +193,28 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
     db.as_of(t).get(e, "task/percent")? == db.now().get(e, "task/percent")?   // false, if it was not 95 before
 }
 ```
+
+### Functions of your own
+
+```rust
+fn fifth(xs: [clot.Cell]) -> std.Result<clot.Cell, str> {
+    if xs.len != 1 { return .Err { error: "takes one number" } }
+    let .Int { n } = xs[0] else { return .Err { error: "takes a whole number, and got ${xs[0]}" } }
+    .Ok { value: .Int { n: n / 5 } }
+}
+
+fn fifths(s: clot.State) -> clot.Cell needs { std.sys.Fs } fails { clot.Error } {
+    let mine: Vec<clot.Func> = [clot.Func { name: "fifth", run: fifth }]
+    let _one = s.pull("[[:task/percent :xform fifth]]", 1, mine)?
+    s.q("[:find ?t ?v :where [?t :task/percent ?p] [(fifth ?p) ?v]]", [], mine)?
+}
+```
+
+It gives a value, or `.Nil`, which drops the row, or says why it can't, which is an error with the line of the call. As a test,
+`[(big? ?p)]`, it must give true or false. The same arguments must always give the same: how often it is called isn't fixed.
+Each call counts for `:max-rows`, but one call that never ends isn't stopped. The names of clot's own functions are taken.
+Blood 0.0.23 has no functions with captures in a struct, so what it needs has to be an argument: `(tax ?price ?rate)`.
+`:xform` gets the whole value: a list for an attribute with many, a map for a nested pull, and isn't called without a value.
 
 **What is stricter than in Datomic**
 
@@ -224,6 +251,17 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
   as `re-seq` does for each match. No match is nil, which drops the row. So does a variable for a group that took no part.
 - `count` and `subs` count characters, which are Unicode code points: `(count "😀")` is 1, and 2 in Clojure. `subs` out of
   range is an error. `replace` takes a text to look for and no pattern.
+- `split` is that of Java, for a text or a pattern: `(split "a,b,," ",")` is `["a" "b"]`, and a limit of -1 as the third argument
+  keeps the empty ones. A pattern is only what is written as `#"..."`. A variable is a text.
+- `parse-long`, `parse-uuid`, `index-of` and `namespace` give nil for none, which drops the row. `name` and `namespace` split the text of a
+  keyword, such as an attribute `?a`, at its `/`.
+- `rand` and `sample` take the same for the same query and facts, since the same query gives the same answer. For another choice, change
+  `:seed 7`, a number in the query. `(rand n ?x)` can take one twice, and `(sample n ?x)` takes different ones.
+- `#uuid "..."` is a uuid. `#bytes "00ff"` is bytes, which is not in Datomic's notation.
+- An attribute is its name, as in `[?e ?a ?v]`, and not an entity. All that is unique is `:db.unique/value`. An attribute that you
+  declare as `db/ident` comes before the one of the schema.
+- `from` and `to` of `tx-ids` are numbers, instants or nil, and `to` isn't part of it. `tx-data` reads one transaction from its place in
+  the file. It doesn't have its time, which is `:db/txInstant`, nor the attributes that it declared.
 - An aggregate over no rows gives no row, so `(count ?x) .` is nil and not 0. Without an aggregate, `:with` keeps
   rows that look the same.
 - Aggregates see each different row once: use `:with ?e` to add up the ages of people of the same age.
@@ -315,7 +353,6 @@ that tries every value for every variable.
 - A damaged run also stops the commits that would merge it, until `reindex`.
 - `declare` checks all facts of the attributes that change, 0.3 s for a million. A `Total` takes longer, some 9 s if a million
   entities point to those that have one, in 8 MB of memory: declare it before the data. It takes at most 1,000 reasons to refuse.
-- Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
-  doesn't know how many facts there are, so a query can be slower than it must be.
+- Queries have no fulltext search. The plan doesn't know how many facts there are, so a query can be slower than it must be.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.

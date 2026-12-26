@@ -393,6 +393,29 @@ priv fn find(re: Regex, s: str, from: u64, whole: bool, slots: u64, mut m: Meter
     best
 }
 
+/// The parts of `s` between the matches of `re`, or without it of the text `sep`, as Java's `split` gives them. With a `limit`
+/// above 0 there are no more parts than that. Without one, or with 0, empty parts at the end are left out.
+priv fn split(s: str, sep: str, re: Option<view Regex>, limit: i64, line: u64, mut m: Meter) -> Cell fails { Error } {
+    let out: Vec<Cell> = []
+    let (from, last): (u64, u64) = (0, 0)
+    spend(mut m, s.len() / 64)?
+    while from <= s.len() && (limit <= 0 || out.len() + 1 < limit.to_u64()) {
+        let (a, b): (u64, u64) = if re is .Some(r) {
+            let .Some(ats) = find(r, s, from, false, 2, mut m)? else { break }
+            (ats[0], ats[1])
+        } else { let .Ok(i) = (try s[from..s.len()].find(sep)) else { break }; (from + i, from + i + sep.len()) }
+        from = if b > a { b } else if b < s.len() { b + std.text.scalar_len(s.byte(b)) } else { b + 1 }
+        // An empty match at the start gives no empty part there.
+        if b == 0 { continue }
+        out.push(.Text { s: s[last..a].clone() })
+        last = b
+        if out.len() > MAX_SIZE { fail bad(line, "(split) makes a value that is too large") }
+    }
+    out.push(.Text { s: s[last..s.len()].clone() })
+    if limit == 0 && last > 0 { while !out.is_empty() && out[out.len() - 1] == (Cell.Text { s: "" }) { out.truncate(out.len() - 1) } }
+    .List { items: out }
+}
+
 /// What `re-find`, `re-matches` and `re-seq` give: a text, or a list with the groups if there are any, and nil
 /// without a match. As a `test`, whether there is one.
 priv fn apply_regex(re: Regex, name: str, s: str, test_only: bool, line: u64, mut m: Meter) -> Cell fails { Error } {

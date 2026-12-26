@@ -238,3 +238,19 @@ test "a commit reads a few blocks, however many point to what it changes" {
         assert Mutex.with(db.cache) { c => c.slots.len() } > 1000
     }
 }
+
+test "a refusal shows uuids and bytes as a person writes them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = Db.create("a.clot")?
+        defer Db.close(move db)
+        let _ = db.declare([
+            Attr { name: "file/hash", kind: .Bytes, rules: [.Length { min: 2, max: 4 }] },
+            Attr { name: "file/id", kind: .Uuid, unique: true },
+        ])?
+        assert refusal(mut db, [.Add { e: 1, attr: "file/hash", v: .Bytes { b: Bytes.parse("0f")? } }])?.contains("0f breaks Length: it must have 2 to 4 bytes, and has 1")
+        let id = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+        let v: Value = .Uuid { u: Uuid.parse(id)? }
+        let said = refusal(mut db, [.Add { e: 1, attr: "file/id", v: v.clone() }, .Add { e: 2, attr: "file/id", v: v.clone() }])?
+        assert said.contains("$id is taken")
+    }
+}

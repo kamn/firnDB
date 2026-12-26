@@ -46,6 +46,9 @@ priv fn push_value(mut k: Vec<u8>, v: Value) {
         .Bool { b } => { k.push(3); k.push(if b { 1 } else { 0 }) },
         // A zero in it is 00 7F, and it ends with 00 00. So no text is the start of another one's key.
         .Text { s } => { k.push(4); k.push_str(s.replace("\u{0}", "\u{0}\u{7f}")); k.push(0); k.push(0) },
+        .Uuid { u } => { k.push(6); push_digits(mut k, u.id.hi, 10, 0); push_digits(mut k, u.id.lo, 10, 0) },
+        // The order of the hex digits is that of the bytes.
+        .Bytes { b } => { k.push(7); k.push_str(b.hex); k.push(0); k.push(0) },
         .Decimal { d } => { k.push(5); push_signed(mut k, d.digits); k.push(d.scale) },
     }
 }
@@ -70,18 +73,20 @@ priv fn next_signed(mut r: Reading) -> i64 {
 }
 
 priv fn next_value(mut r: Reading) -> Value {
-    match next_byte(mut r) {
+    let head = next_byte(mut r)
+    match head {
         0 => .Int { n: next_signed(mut r) },
         1 => .Instant { ms: next_signed(mut r) },
         2 => .Ref { e: next_number(mut r) },
         3 => .Bool { b: next_byte(mut r) == 1 },
-        4 => {
+        6 => { let hi = next_digits(mut r, 10, 0); .Uuid { u: Uuid { id: std.Uuid { hi, lo: next_digits(mut r, 10, 0) } } } },
+        4 | 7 => {
             let from = r.at
             let escaped = false
             while r.k.byte(r.at) != 0 || r.k.byte(r.at + 1) != 0 { if r.k.byte(r.at) == 0 { escaped = true }; r.at += 1 }
             r.at += 2
             let s = r.k[from..r.at - 2].clone()
-            .Text { s: if escaped { s.replace("\u{0}\u{7f}", "\u{0}") } else { s } }
+            if head == 7 { .Bytes { b: Bytes { hex: s } } } else { .Text { s: if escaped { s.replace("\u{0}\u{7f}", "\u{0}") } else { s } } }
         },
         _ => { let digits = next_signed(mut r); .Decimal { d: Decimal { digits, scale: next_byte(mut r).to_u8() } } },
     }
@@ -176,8 +181,9 @@ priv fn passes(k: view str, mut at: u64, part: u8) -> bool {
             0 | 1 => return passes(k, mut at, 's'),
             2 => return passes(k, mut at, 'n'),
             3 => at += 1,
-            4 => { while at + 1 < k.len() && (k.byte(at) != 0 || k.byte(at + 1) != 0) { at += 1 }; at += 2 },
+            4 | 7 => { while at + 1 < k.len() && (k.byte(at) != 0 || k.byte(at + 1) != 0) { at += 1 }; at += 2 },
             5 => { if !passes(k, mut at, 's') { return false }; at += 1 },
+            6 => { if k.len() - at < 20 { return false }; for i in at..at + 20 { if k.byte(i) > 127 { return false } }; at += 20 },
             _ => return false,
         }
         return at <= k.len()

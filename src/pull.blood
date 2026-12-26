@@ -6,11 +6,11 @@ priv const MAX_PATH: u64 = 1000
 priv enum Inner { None, Pattern { p: Vec<Pattern> }, Again { times: u64 } }
 
 /// `attr` is None for `:db/id`. `back`: from the value to the entities that have it.
-priv struct Pick { attr: Option<u64>, back: bool, name: str, limit: u64, default: Option<Cell>, inner: Inner }
+priv struct Pick { attr: Option<u64>, back: bool, name: str, limit: u64, default: Option<Cell>, xform: Option<u64>, line: u64, inner: Inner }
 
 priv struct Pattern { all: bool, picks: Vec<Pick> }
 
-priv fn compile_pull(s: State, f: Form, line: u64) -> Pattern fails { Error } {
+priv fn compile_pull(s: State, f: Form, fns: Vec<str>, line: u64) -> Pattern fails { Error } {
     if s.of is .Rows { .. } { fail bad(line, "(pull) needs a database, and gets rows") }
     if s.history { fail bad(line, "(pull) has no meaning on a history: use a pattern") }
     let .Vector { items, line: at } = f else { fail bad(line, "a pull pattern must be a [...]") }
@@ -18,14 +18,14 @@ priv fn compile_pull(s: State, f: Form, line: u64) -> Pattern fails { Error } {
     let p = Pattern { all: false, picks: [] }
     for x in items {
         if symbol(x) == "*" || x == (Form.Text { s: "*" }) || x == (Form.Keyword { s: "*" }) { p.all = true; continue }
-        let .Dict { items: kv, .. } = x else { p.picks.push(compile_pick(s, x, at)?); continue }
+        let .Dict { items: kv, .. } = x else { p.picks.push(compile_pick(s, x, fns, at)?); continue }
         for i in 0..kv.len() / 2 {
-            let k = compile_pick(s, kv[2 * i], at)?
+            let k = compile_pick(s, kv[2 * i], fns, at)?
             if !(k.attr is .Some(a) && s.attrs[a].kind == .Ref) { fail bad(at, ":${k.name} does not point to entities, so nothing can be nested in it") }
             k.inner = match kv[2 * i + 1] {
                 .Int { n } => if n > 0 { .Again { times: n.to_u64() } } else { fail bad(at, "a recursion needs a number above 0") },
                 .Symbol { s: x } => if x == "..." { .Again { times: std.u64.MAX } } else { fail bad(at, "$x means nothing here") },
-                other => .Pattern { p: [compile_pull(s, other, at)?] },
+                other => .Pattern { p: [compile_pull(s, other, fns, at)?] },
             }
             p.picks.push(move k)
         }
@@ -38,11 +38,11 @@ priv fn compile_pull(s: State, f: Form, line: u64) -> Pattern fails { Error } {
     p
 }
 
-priv fn plain_pick(attr: Option<u64>, name: str) -> Pick { Pick { attr, back: false, name: name.clone(), limit: std.u64.MAX, default: .None, inner: .None } }
+priv fn plain_pick(attr: Option<u64>, name: str) -> Pick { Pick { attr, back: false, name: name.clone(), limit: std.u64.MAX, default: .None, xform: .None, line: 0, inner: .None } }
 
-/// `:attr`, `:attr` with `_` before its name, `[:attr :as "x" :limit 5 :default 0]`, `(limit :attr 5)` or
+/// `:attr`, `:attr` with `_` before its name, `[:attr :as "x" :limit 5 :default 0 :xform f]`, `(limit :attr 5)` or
 /// `(default :attr 0)`.
-priv fn compile_pick(s: State, f: Form, line: u64) -> Pick fails { Error } {
+priv fn compile_pick(s: State, f: Form, fns: Vec<str>, line: u64) -> Pick fails { Error } {
     let items: Vec<Form> = match f {
         .Vector { items: xs, .. } => xs.clone(),
         .List { items: xs, .. } => if xs.len() == 3 && (symbol(xs[0]) == "limit" || symbol(xs[0]) == "default") { [xs[1].clone(), .Keyword { s: symbol(xs[0]) }, xs[2].clone()] } else { [] },
@@ -51,6 +51,7 @@ priv fn compile_pick(s: State, f: Form, line: u64) -> Pick fails { Error } {
     if items.len() % 2 == 0 { fail bad(line, "a pull pattern has a part that is not an attribute with options") }
     let .Keyword { s: full } = items[0] else { fail bad(line, "a pull pattern needs attributes, such as :user/name") }
     let k = plain_pick(.None, full)
+    k.line = line
     if full != "db/id" {
         let attr = full.clone()
         if s.attr_id(full) is .None {
@@ -69,6 +70,11 @@ priv fn compile_pick(s: State, f: Form, line: u64) -> Pick fails { Error } {
             "as" => k.name = match v { .Text { s: x } => x.clone(), .Keyword { s: x } => x.clone(), _ => fail bad(line, ":as needs a text or a keyword") },
             "default" => k.default = .Some(if k.attr is .Some(a) { fitted(plain(v, line)?, s.attrs[a].kind) } else { plain(v, line)? }),
             "limit" => k.limit = match v { .Nil => std.u64.MAX, .Int { n } => if n > 0 { n.to_u64() } else { fail bad(line, ":limit needs a number above 0, or nil") }, _ => fail bad(line, ":limit needs a number above 0, or nil") },
+            "xform" => {
+                let .Some(i) = fns.find_index({ g => g == symbol(v) }) else { fail bad(line, ":xform needs the name of a function that is given with the query") }
+                if full == "db/id" { fail bad(line, ":db/id takes no :xform") }
+                k.xform = .Some(i)
+            },
             _ => fail bad(line, "a pull pattern has no option :$option"),
         }
     }
@@ -126,12 +132,14 @@ priv fn pull_pick(s: State, p: Pattern, k: Pick, e: u64, facts: Vec<Fact>, here:
         if got != (.Dict { entries: [] }) { out.push(got) }
     }
     if out.is_empty() { return .None }
-    .Some(if k.back || s.attrs[a].many { .List { items: out } } else { out[0].clone() })
+    let c: Cell = if k.back || s.attrs[a].many { .List { items: out } } else { out[0].clone() }
+    if k.xform is .Some(i) { c = call_own(i, [c], false, k.line, mut m)?; if c is .Nil { return .None } }
+    .Some(c)
 }
 
-/// The entity `e` as a map: `s.pull("[:user/name {:task/_owner [*]}]", 1)`.
-pub fn State.pull(s: State, pattern: str, e: u64) -> Cell needs { std.sys.Fs } fails { Error } {
-    let p = compile_pull(s, read_edn(pattern)?, 1)?
-    let m = Meter { used: 0, max: MAX_ROWS }
+/// The entity `e` as a map: `s.pull("[:user/name {:task/_owner [*]}]", 1)`. `fns` are for `:xform`.
+pub fn State.pull(s: State, pattern: str, e: u64, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } {
+    let p = compile_pull(s, read_edn(pattern)?, names_of_fns(fns)?, 1)?
+    let m = Meter { fns: fns.clone() }
     pull_entity(s, p, e, [], mut m)?
 }

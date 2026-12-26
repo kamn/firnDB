@@ -8,6 +8,8 @@ priv enum Form {
     Int { n: i64 },
     Decimal { d: Decimal },
     Instant { ms: i64 },
+    Uuid { u: Uuid },
+    Bytes { b: Bytes },
     Text { s: str },
     /// `#"..."`, with its backslashes.
     Regex { s: str },
@@ -69,10 +71,12 @@ priv fn Reader.form(mut r: Reader, depth: u64) -> Form fails { Error } {
     let from = r.at
     while r.at < r.text.len() && !is_end(r.peek()) { r.at += 1 }
     let word = r.text[from..r.at].clone()
-    if word == "#inst" {
+    if word == "#inst" || word == "#uuid" || word == "#bytes" {
         r.skip()
-        if r.peek() != '"' { fail bad(r.line, "#inst needs a text") }
+        if r.peek() != '"' { fail bad(r.line, "$word needs a text") }
         let s = r.string(false)?
+        if word == "#uuid" { return try { .Uuid { u: Uuid.parse(s)? } } catch { _ => fail bad(line, "#uuid \"$s\" is not five groups of 8, 4, 4, 4 and 12 hex digits") } }
+        if word == "#bytes" { return try { .Bytes { b: Bytes.parse(s)? } } catch { _ => fail bad(line, "#bytes \"$s\" is not two hex digits for each byte") } }
         return try { .Instant { ms: parse_instant(s)? } } catch { _ => fail bad(line, "#inst \"$s\" is not a date, or a date and a time with Z or an offset, to the millisecond") }
     }
     if c == '#' || c == '\\' || c == '\'' || c == '`' || c == '@' || c == '^' || c == '~' {
