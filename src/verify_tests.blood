@@ -258,6 +258,15 @@ test "a key that can't be read, or where nobody finds it, is reported and not re
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let fd = open_file()?
         defer std.sys.Fs.close_quiet(move fd)
+        for k in keys { for order in [BY_ENTITY, BY_ATTR, BY_TX] {
+            let w = write_run(fd, 0, 1000)
+            put_key(mut w, k)?
+            let .Some(root) = finish(mut w)? else { fail Error.Exists }
+            let x = Tree { sound: true, n: 0, first: "", last: "" }
+            let out: Vec<Damage> = []
+            verify_tree(fd, root, order, "", .None, mut x, mut out)?
+            assert !x.sound && out.len() == 1
+        } }
         let names: Vec<str> = []
         for i in 1..9u64 { names.push(both_keys(fact_of(i, 1, text("x"), 1, 0), .None).0.clone()) }
         // Two leaves, and the key above the second one: as it is, and a little too low or too high for it.
