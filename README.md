@@ -353,9 +353,9 @@ that tries every value for every variable.
   does a twentieth in each of these commits, which takes longer.
 - A lookup takes 5 to 25 microseconds with 2 million facts. In memory, as in format 1, it was 1 to 8.
 - With 2 million facts `verify` takes 2 s and `reindex` 11 s, in some 15 MB of memory.
-- 2 million small and regular facts take 68 MB, half as much as in format 1. The log is 3 MB of that, and more if the facts
+- 2 million small and regular facts take 68 MB, and took 118 MB in format 1. The log is 3 MB of that, and more if the facts
   are less alike. The rest stays below two and a half times what is in runs. A file never gets shorter.
-- A commit of one fact has little to compress: it takes some 160 bytes in the log.
+- A commit of one fact has little to compress: it takes some 170 bytes in the log.
 - A damaged run also stops the commits that would merge it, until `reindex`.
 - `declare` checks all facts of the attributes that change, 0.3 s for a million. A `Total` takes longer, some 9 s if a million
   entities point to those that have one, in 8 MB of memory: declare it before the data. It takes at most 1,000 reasons to refuse.
