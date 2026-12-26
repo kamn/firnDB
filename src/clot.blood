@@ -250,6 +250,10 @@ priv fn State.facts_of(s: State, e: u64, a: Option<u64>) -> Vec<Fact> needs { st
     let hits: Vec<Hit> = []
     let c = scan(s, true, of_entity(e, a, .None))
     while next_hit(mut c)? is .Some(h) { hits.push(move h) }
+    as_they_came(move hits)
+}
+
+priv fn as_they_came(move hits: Vec<Hit>) -> Vec<Fact> {
     hits.sort_by { x, y => std.Ord.cmp((x.f.t, x.i), (y.f.t, y.i)) }
     let out: Vec<Fact> = []
     for h in move hits { out.push(move h.f) }
@@ -359,11 +363,12 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
     out
 }
 
-/// Every rule that entity `e` breaks. It reads the entity, whom it points to, and the index.
-priv fn State.check(s: State, e: u64, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
-    let facts = s.facts(e)?
+/// Every rule that entity `e`, which has `facts`, breaks in an attribute of `only`. It reads whom it points to, and the
+/// index.
+priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
     for f in facts {
-        let attr = s.attrs[f.a].clone()
+        if !only[f.a] { continue }
+        let attr: view Attr = s.attrs[f.a]
         let say: Vec<str> = []
         if kind_of(f.v) != attr.kind { say.push("${f.v} is not ${attr.kind}") }
         if !attr.many {
@@ -381,11 +386,11 @@ priv fn State.check(s: State, e: u64, mut out: Vec<Broken>) needs { std.sys.Fs }
                 .Between { min, max } => !(min is .Some(x) && above(x, f.v)) && !(max is .Some(y) && above(f.v, y)),
                 .Length { min, max } => if f.v is .Text { s: x } { min <= x.len() && x.len() <= max } else { false },
                 .OneOf { texts } => if f.v is .Text { s: x } { texts.contains(x) } else { false },
-                .Needs { attr: other } => s.get(e, other)? is .Some(_),
+                .Needs { attr: other } => facts.any { g => s.attrs[g.a].name == other },
                 .Target { attr: other } => if f.v is .Ref { e: to } { s.get(to, other)? is .Some(_) } else { false },
                 .AtMost { attr: other } => {
                     let fits = true
-                    for w in s.all(e, other)? { if above(f.v, w) { fits = false } }
+                    for g in facts { if s.attrs[g.a].name == other && above(f.v, g.v) { fits = false } }
                     fits
                 },
             }
@@ -403,12 +408,31 @@ priv fn State.taken(s: State, e: u64, f: Fact) -> bool needs { std.sys.Fs } fail
 }
 
 /// Checks every entity, and stops after 1,000 reasons. After any commit this finds nothing.
-pub fn State.check_all(s: State) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
+pub fn State.check_all(s: State) -> Vec<Broken> needs { std.sys.Fs } fails { Error } { s.check_new([])? }
+
+/// Checks every fact of the attributes that are not as in `was`. Nothing else can have a reason that is new.
+priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
     let out: Vec<Broken> = check_schema(s.attrs)
+    let only: Vec<bool> = []
+    let any = false
+    for i in 0..s.attrs.len() {
+        only.push(i >= was.len() || was[i] != s.attrs[i])
+        if only[i] && !any { any = s.any(false, of_attr(i, .None))? }
+    }
+    if !any { return out }
+    // One walk over all entities, since to look for each of them takes much longer.
     let c = scan(s, true, "")
-    let last: u64 = 0
-    while out.len() < 1000 && next_hit(mut c)? is .Some(h) { if h.e != last { last = h.e; s.check(last, mut out)? } }
-    out
+    let hits: Vec<Hit> = []
+    loop {
+        let next = next_hit(mut c)?
+        if !hits.is_empty() && !(next is .Some(h) && h.e == hits[0].e) {
+            let e = hits[0].e
+            s.check(e, as_they_came(std.mem.take(mut hits)), only, mut out)?
+        }
+        let .Some(h) = move next else { return out }
+        if out.len() >= 1000 { return out }
+        hits.push(move h)
+    }
 }
 
 /// Checks what `datoms` can have broken: the entities they touch, and those that point to one that lost
@@ -428,7 +452,8 @@ priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs {
         }
     }
     let out: Vec<Broken> = []
-    for e in todo.items_view() { s.check(e, mut out)? }
+    let all: Vec<bool> = s.attrs.to_vec().map { _a => true }
+    for e in todo.items_view() { s.check(e, s.facts(e)?, all, mut out)? }
     out
 }
 
@@ -909,7 +934,8 @@ pub fn Db.declare(mut db: Db, attrs: Vec<Attr>) -> u64 needs { std.sys.Clock, st
     if !bad.is_empty() { fail .Rejected { broken: bad } }
     let new = add_attrs(mut db.schemas, attrs, t)
     try {
-        let broken = view_at(db, t).check_all()?
+        let was: [Attr] = if new { db.schemas[db.schemas.len() - 2].attrs.view_of() } else { db.schemas[db.schemas.len() - 1].attrs.view_of() }
+        let broken = view_at(db, t).check_new(was)?
         if !broken.is_empty() { fail Error.Rejected { broken } }
         db.commit(attrs.clone(), [], [])?
     } catch { e => { if new { db.schemas.truncate(db.schemas.len() - 1) }; fail e } }
