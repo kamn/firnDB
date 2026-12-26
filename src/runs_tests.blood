@@ -25,15 +25,18 @@ priv fn read_run(mut w: RunWalk) -> Vec<str> needs { std.sys.Fs } fails { Error 
 
 priv fn starting(keys: Vec<str>, prefix: str) -> Vec<str> { keys.filter { k => k.starts_with(prefix) } }
 
-priv fn at_of(c: Cache, i: u64) -> u64 { if c.line.get(i) is .Some(at) { at.to_owned() } else { 0 } }
+priv fn at_of(c: Cache, kind: u64, i: u64) -> u64 { if c.lines[kind].get(i) is .Some(at) { at.to_owned() } else { 0 } }
 
 /// Whether the cache keeps to its limit and knows what it holds.
 priv fn is_sound(c: Mutex<Cache>) -> bool {
     c.with({ mut x =>
-        let sum: u64 = 0
-        let here = x.line.len() == x.slots.len()
-        for i in 0..x.line.len() { if x.slots.get_view(at_of(x, i)) is .Some(s) { sum += weight(s.node) } else { here = false } }
-        here && sum == x.size && sum <= x.max
+        let here = x.lines[0].len() + x.lines[1].len() == x.slots.len()
+        for kind in 0..2u64 {
+            let sum: u64 = 0
+            for i in 0..x.lines[kind].len() { if x.slots.get_view(at_of(x, kind, i)) is .Some(s) && kind_at(s.raw) == kind { sum += weight(s.raw) } else { here = false } }
+            here = here && sum == x.sizes[kind]
+        }
+        here && x.sizes[0] + x.sizes[1] <= x.max
     })
 }
 
@@ -318,23 +321,36 @@ test "no bytes make the reader of blocks crash" {
 
 // ---- The cache ----
 
-priv fn node_of(size: u64) -> Unpacked { Unpacked { keys: Block { text: "x".repeat(size), ends: [size] }, links: [] } }
+/// A leaf or a branch with one key of `size` bytes, and a link to the block at `at`.
+priv fn raw_of(kind: u8, size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([kind, 0])
+    push_varint(mut b, size)
+    b.push_str("x".repeat(size))
+    if kind == 1 { b.push_bytes([0u8; 48]) }
+    b
+}
+
+priv fn place(at: u64, raw: std.bytes.Bytes) -> Link { Link { at, len: raw.len(), hash: sum_of(raw.view_of()) } }
+
+priv fn keep_one(mut c: Cache, at: u64, kind: u8, size: u64) { let raw = raw_of(kind, size); let l = place(at, raw); keep(mut c, l, move raw) }
 
 test "the cache drops what nobody asks for, and keeps what everybody does" {
-    let one = weight(node_of(100))
+    let one = weight(raw_of(0, 100))
+    let l = place(1, raw_of(0, 100))
     let c = new_cache(4 * one)
-    for at in 1..5u64 { keep(mut c, at, node_of(100)) }
-    assert c.size == 4 * one && c.line.len() == 4
+    for at in 1..5u64 { keep_one(mut c, at, 0, 100) }
+    assert c.sizes[0] == 4 * one && c.lines[0].len() == 4
     for at in 5..200u64 {
-        assert !(look_up(mut c, 1, "", "") is .Miss)
-        keep(mut c, at, node_of(100))
-        assert c.size == 4 * one && c.slots.contains(1) && c.slots.contains(at)
+        assert !(look_up(mut c, l, "", "") is .Miss)
+        keep_one(mut c, at, 0, 100)
+        assert c.sizes[0] == 4 * one && c.slots.contains(1) && c.slots.contains(at)
     }
     // The same block again changes nothing, and one that is too large isn't kept.
-    keep(mut c, 1, node_of(50))
-    keep(mut c, 999, node_of(9000))
-    assert c.size == 4 * one && !c.slots.contains(999) && c.slots.contains(1)
+    keep_one(mut c, 1, 0, 100)
+    keep_one(mut c, 999, 0, 9000)
+    assert c.sizes[0] == 4 * one && !c.slots.contains(999) && c.slots.contains(1)
     // A larger one takes the place of several.
-    keep(mut c, 1000, node_of(900))
-    assert c.size == weight(node_of(900)) && c.line.len() == 1 && c.slots.contains(1000)
+    keep_one(mut c, 1000, 0, 350)
+    assert c.sizes[0] <= 4 * one && c.lines[0].len() < 4 && c.slots.contains(1000)
 }

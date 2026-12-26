@@ -28,7 +28,7 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 /// for a load that is a fifth faster. A cache of 64 MB makes random lookups two to six times as fast, one of 8 MB up to
 /// a half faster, and neither changes loads or scans.
 @derive(Copy)
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 2048 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 4096 }
 
 // ---- Data and its rules ----
 
