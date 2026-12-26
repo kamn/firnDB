@@ -32,8 +32,10 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 /// Measured with 2 and 10 million facts. Fewer facts make a load a third slower, and ten times as many take 80 MB more
 /// for a load that is a fifth faster. A cache of 64 MB makes random lookups two to six times as fast, one of 8 MB up to
 /// a half faster, and neither changes loads or scans.
+///
+/// `merge` is how many bytes of runs one commit merges, beside a part of a larger merge. Both together take about 0.1 s.
 @derive(Copy)
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 2048 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 2048, merge: u64 = 4_000_000 }
 
 // ---- Data and its rules ----
 
@@ -673,6 +675,7 @@ pub linear struct Db {
     priv free: Vec<Piece>,
     priv reach: u64,
     priv lists: [u64; 2],
+    priv merge: Merge,
     priv schemas: Vec<Schema>,
     /// The time of the last transaction, and the highest entity.
     priv at: i64,
@@ -709,7 +712,7 @@ priv fn start(path: str, make: bool, limits: Limits) -> Db needs { std.sys.Fs } 
 priv fn start_as(path: str, make: bool, again: bool, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(path, if make { .ReadWriteCreate } else { .ReadWrite })? } catch { e => fail Error.Io { what: "$e" } }
     let db = Db {
-        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, start: DATA, free: [], reach: DATA, lists: [0u64; 2], schemas: [Schema { t: 0, attrs: [] }],
+        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, start: DATA, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }],
         at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false,
     }
     errdefer Db.close(move db)
@@ -834,10 +837,10 @@ priv fn Db.replay(mut db: Db, last: Mark, mut stuck: bool) -> Mark needs { std.s
         if !done && !is_full(db) { continue }
         // An earlier run can have gone further than what is left. Nothing may be behind the last one.
         if done { cut_off(db.fd, end_in(room, last.end))? }
-        let s = write_index(db, room, last.end, done, .Some(log.clone()), mut stuck)?
+        let s = write_index(db, room, last.end, done, .Some(log.clone()), no_merge(), mut stuck)?
         if done { return Mark { list: last.list + 1, ..s.mark } }
         room = join(without(room, parts_of(s.runs)), s.dead)
-        db.go_to(s)
+        db.go_to(move s)
         db.start = db.mark.end
     }
 }
@@ -1011,7 +1014,10 @@ priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if db.mark.old || !is_full(db) { return }
     db.poisoned = true
     let stuck = false
-    let s = try { write_index(db, room_in(db, db.mark.end), db.mark.end, true, .None, mut stuck)? } catch { e => {
+    // If it fails, this merge begins again.
+    let g = std.mem.replace(mut db.merge, no_merge())
+    if g.to == 0 { g = next_merge(db) }
+    let s = try { write_index(db, without(room_in(db, db.mark.end), g.run.parts), db.mark.end, true, .None, move g, mut stuck)? } catch { e => {
         // Nothing of it counts yet. If only a read failed, the file can be as it was, and the handle goes on.
         if !stuck { cut_off(db.fd, db.mark.end)?; db.poisoned = false }
         fail e
@@ -1020,18 +1026,19 @@ priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
     db.poisoned = false
     db.start = s.mark.end
     db.mark = s.mark.clone()
-    db.go_to(s)
+    db.go_to(move s)
 }
 
 /// What there is after a run was written: the runs that count from then on, those whose space is free, and the rest as
 /// in `Foot` and `Db`.
-priv struct Moved { runs: Vec<Run>, dead: Vec<Piece>, free: Vec<Piece>, reach: u64, mark: Mark }
+priv struct Moved { runs: Vec<Run>, dead: Vec<Piece>, free: Vec<Piece>, reach: u64, mark: Mark, merge: Merge }
 
 /// The runs of `s` are the ones to read from now on.
-priv fn Db.go_to(mut db: Db, s: Moved) {
+priv fn Db.go_to(mut db: Db, move s: Moved) {
     db.runs = s.runs.clone()
     db.free = s.free.clone()
     db.reach = s.reach
+    db.merge = move s.merge
     db.tail = no_tail()
     db.covered = db.mark.t
     // It knows a block by its place, and there will be another one.
@@ -1045,52 +1052,110 @@ priv fn is_full(db: Db) -> bool { tail_size(db) >= db.limits.facts || db.mark.en
 
 priv fn ends_alone(k: str, by_entity: bool) -> bool { let r = Reading { k, at: 0 }; let _ = read_key(mut r, by_entity); r.at < k.len() }
 
-/// Writes what is in memory and the newest runs that are no larger than it as one into `room`. `end` is where the file
-/// ends. `log` is for who has no list of what is free: where all of the log is. A `Moved` that isn't the last one of a
-/// `replay` needs no list and no mark, so it has none. `stuck`: it was a write or a flush that failed.
-priv fn write_index(db: Db, room: Vec<Piece>, end: u64, last: bool, log: Option<Vec<Piece>>, mut stuck: bool) -> Moved needs { std.sys.Fs } fails { Error } {
+/// Writes what is in memory and the newest runs that are no larger than it as one into `room`, and goes on with `g`.
+/// `end` is where the file ends. `log` is for who has no list of what is free: where all of the log is. That one is in no
+/// hurry, and merges all at once. A `Moved` that isn't the last one of a `replay` needs no list and no mark, so it has
+/// none. `stuck`: it was a write or a flush that failed.
+priv fn write_index(db: Db, room: Vec<Piece>, end: u64, last: bool, log: Option<Vec<Piece>>, move g: Merge, mut stuck: bool) -> Moved needs { std.sys.Fs } fails { Error } {
     let w = write_in(db.fd, room, db.limits.block)
     try {
-        let runs = fill_run(db, mut w)?
+        let most: u64 = if log is .Some(_) { std.u64.MAX } else { db.limits.merge }
+        // Its keys are read twice, and are longer than in the file. So it is over after some 50 steps, whatever its size, and
+        // few runs have come in the meantime.
+        let done = g.to == 0 || gather(db, mut g, false, std.num.max(4 * db.limits.merge, length_of(parts_of(db.runs.slice(g.from, g.to))) / 20), mut w)?
+        // Each run that is taken makes it larger. So there are few runs, and a key is written again only a few times.
+        let (from, gathered, bytes) = (db.runs.len(), tail_size(db), 0u64)
+        while from > g.to && db.runs[from - 1].size <= gathered && length_of(db.runs[from - 1].parts) <= most - bytes {
+            from -= 1
+            gathered += db.runs[from].size
+            bytes += length_of(db.runs[from].parts)
+        }
+        let new = merge_of(from, db.runs.len())
+        let _ = gather(db, mut new, true, std.u64.MAX, mut w)?
+        let runs: Vec<Run> = db.runs.slice(0, from)
+        if done && g.to > 0 {
+            runs = db.runs.slice(0, g.from)
+            runs.push(g.run.clone())
+            runs.append_move(db.runs.slice(g.to, from))
+            g = no_merge()
+        }
+        runs.push(move new.run)
         let dead = without(parts_of(db.runs), parts_of(runs))
-        if !last { return Moved { runs, dead, free: [], reach: end, mark: db.mark.clone() } }
+        if !last { return Moved { runs, dead, free: [], reach: end, mark: db.mark.clone(), merge: move g } }
         let reach = end_of(w, end)
+        // What `g` has written so far is free for who reads this list: only this handle knows of it.
         let free = if log is .Some(x) { without([Piece { from: DATA, to: reach }], join(x, parts_of(runs))) } else {
             without(join(join(free_in(db), [Piece { from: end, to: reach }]), join(dead, foot_place(db.mark.foot))), parts_of(runs))
         }
         let foot = foot_of(db.mark, db.at, db.top, db.schemas, runs, free, reach)
         let mark = end_run(mut w, foot, db.mark, end)?
-        Moved { runs, dead, free, reach, mark }
+        Moved { runs, dead, free, reach, mark, merge: move g }
     } catch { e => { stuck = w.stuck; fail e } }
 }
 
-priv fn fill_run(db: Db, mut w: Writer) -> Vec<Run> needs { std.sys.Fs } fails { Error } {
-    // Each run that is taken makes it larger. So there are few runs, and a key is written again only a few times.
-    let (from, gathered) = (db.runs.len(), tail_size(db))
+/// A merge of the runs from `from` on and before `to`, or none if that is 0, and how far it is: the trees that are
+/// whole, the last key that was read and the last one that was written for the next one, and its open blocks. A large one
+/// goes on in each commit that writes a run. Nothing in the file leads to it before it is whole, so after a crash it
+/// begins again.
+priv struct Merge { from: u64, to: u64, run: Run, read: str, put: str, levels: Vec<Open> }
+
+priv fn merge_of(from: u64, to: u64) -> Merge { Merge { from, to, run: Run { parts: [], size: 0, low: std.u64.MAX, top: 0, trees: [] }, read: "", put: "", levels: [] } }
+
+priv fn no_merge() -> Merge { merge_of(0, 0) }
+
+/// The newest runs that are no larger than those after them, if there are any. They were too large for one commit.
+priv fn next_merge(db: Db) -> Merge {
+    let n = db.runs.len()
+    if n < 2 { return no_merge() }
+    let (from, gathered) = (n - 1, db.runs[n - 1].size)
     while from > 0 && db.runs[from - 1].size <= gathered { from -= 1; gathered += db.runs[from].size }
-    let run = Run { parts: [], size: 0, low: std.u64.MAX, top: 0, trees: [] }
-    for tree in 0..PAST + 2 {
+    if from == n - 1 { no_merge() } else { merge_of(from, n) }
+}
+
+/// Goes on with `g`, for about `budget` bytes of keys. `memory`: with what is there too. True if it is whole.
+priv fn gather(db: Db, mut g: Merge, memory: bool, budget: u64, mut w: Writer) -> bool needs { std.sys.Fs } fails { Error } {
+    w.used = []
+    w.last = std.mem.take(mut g.put)
+    w.levels = std.mem.take(mut g.levels)
+    let n: u64 = 0
+    while n < budget && g.run.trees.len() < PAST + 2 {
+        let tree = g.run.trees.len()
         // A fact and its end that meet are past from then on. To find those, who writes the past reads what is live again.
-        let m = walks(db, if tree < PAST { [tree] } else { [tree - PAST, tree] }, from, "")
-        while next_key(mut m)? is .Some((k, past)) {
+        let m = Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: true }
+        let from: Vec<u64> = if tree < PAST { [tree] } else { [tree - PAST, tree] }
+        for part in from {
+            for i in g.from..g.to {
+                if db.runs[i].trees[part] is .Some(root) { let r = walk_run(db.fd, db.cache, root, ""); r.lo = .Some(g.read.clone()); m.runs.push(move r) }
+            }
+            if part < PAST { m.live = m.runs.len() }
+            if memory { m.sets.push(walk(set_of(db.tail, part), "")) }
+        }
+        go_on(mut m, g.read)?
+        let over = false
+        while n < budget {
+            let .Some((k, past)) = next_key(mut m)? else { over = true; break }
+            n += k.len()
+            g.read = k.clone()
             if past != (tree >= PAST) { continue }
             put_key(mut w, k)?
             // All facts are here, so none of them can end without having begun.
-            if from == 0 && tree < BY_TX && ends_alone(k, tree == BY_ENTITY) { fail Error.Corrupt { at: w.at, why: "an index has the end of a fact that never began: this is a mistake in clot" } }
-            if tree % PAST != BY_ATTR { run.size += 1 }
+            if g.from == 0 && tree < BY_TX && ends_alone(k, tree == BY_ENTITY) { fail Error.Corrupt { at: w.at, why: "an index has the end of a fact that never began: this is a mistake in clot" } }
+            if tree % PAST != BY_ATTR { g.run.size += 1 }
             if tree % PAST == BY_ENTITY {
                 let r = Reading { k, at: 0 }
                 let e = next_number(mut r)
-                run.low = std.num.min(run.low, e)
-                run.top = std.num.max(run.top, e)
+                g.run.low = std.num.min(g.run.low, e)
+                g.run.top = std.num.max(g.run.top, e)
             }
         }
-        run.trees.push(finish(mut w)?)
+        if !over { break }
+        g.run.trees.push(finish(mut w)?)
+        g.read = ""
     }
-    run.parts = join(w.used, [])
-    let runs: Vec<Run> = db.runs.slice(0, from)
-    runs.push(move run)
-    runs
+    g.run.parts = join(g.run.parts, w.used)
+    g.put = std.mem.take(mut w.last)
+    g.levels = std.mem.take(mut w.levels)
+    g.run.trees.len() == PAST + 2
 }
 
 /// What the end of a run says about all transactions up to the one that `m` marks.

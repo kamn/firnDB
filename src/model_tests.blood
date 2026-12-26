@@ -351,7 +351,7 @@ priv fn trial(mut t: std.Tape, mut n: Seen, mut done: Vec<u64>) -> bool needs { 
     let log: Vec<Tx> = []
     old_file("/old.clot")?
     // Nothing is in memory for long, or all is, or something between.
-    let l = Limits { facts: [1u64, 1, 3, 3, 8, 1000][t.pick(6)], cache: [0u64, 3000, 3000, 20000][t.pick(4)], block: [1u64, 100, 300][t.pick(3)], bytes: [900u64, 1_000_000][t.pick(2)] }
+    let l = Limits { facts: [1u64, 1, 3, 3, 8, 1000][t.pick(6)], cache: [0u64, 3000, 3000, 20000][t.pick(4)], block: [1u64, 100, 300][t.pick(3)], bytes: [900u64, 1_000_000][t.pick(2)], merge: [1u64, 500, 3000, 1_000_000][t.pick(4)] }
     let round: u64 = 0
     while round < 14 {
         let db = start("/r.clot", round == 0, l)?

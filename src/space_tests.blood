@@ -19,8 +19,8 @@ test "pieces are joined and taken away as sets of bytes are" {
     proof.assert_ok()
 }
 
-/// A run before each change, and it fits in what is free, or not, or in part.
-priv fn always() -> Limits { Limits { facts: 1, cache: 3000, block: 100 } }
+/// A run before each change, and it fits in what is free, or not, or in part. Most merges take several of them.
+priv fn always() -> Limits { Limits { facts: 1, cache: 3000, block: 100, merge: 500 } }
 
 /// One more transaction, or by turns one that is refused, which leaves a run without a commit after it. Every fifth has a text that is longer than a block.
 priv fn turn(mut db: Db, i: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
@@ -165,14 +165,16 @@ test "a write, flush or read that fails while space is used again leaves nothing
         Db.close(move again)
         assert t >= acked && t <= acked + 1 && turns_verify()
     } } }
-    assert met == [66, 66, 74]
+    assert met == [72, 72, 60]
 }
 
 test "however long the work is, the file stays below the log and two and a half times the runs" {
+    let n: u64 = 0
     let proof = verify.check(name: "size", seed: 32, trials: 6) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             try {
-                let l = Limits { facts: 20 + t.pick(20), cache: 3000, block: 100 }
+                let l = Limits { facts: 20 + t.pick(20), cache: 3000, block: 100, merge: [10_000u64, 1_000_000][n % 2] }
+                n += 1
                 let log: u64 = 0
                 { let db = start("/s.clot", true, l)?; defer Db.close(move db); let _ = db.declare(schema())?; log = spot_of(db, 1)?.len }
                 let (worst, most, pieces): (u64, u64, u64) = (0, 0, 0)
@@ -197,7 +199,7 @@ test "however long the work is, the file stays below the log and two and a half 
                     pieces = std.num.max(pieces, free_in(db).len())
                 }
                 // More than at once in runs is only there while the largest ones are merged, and some of it is lost at the ends.
-                if worst < 150 || worst > 250 || pieces > 80 { std.test.fail_msg("$worst% of the runs, $pieces pieces free"); return false }
+                if worst < 150 || worst > 250 || pieces > 120 { std.test.fail_msg("$worst% of the runs, $pieces pieces free"); return false }
                 true
             } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
         }
@@ -238,6 +240,32 @@ test "a second reindex takes the space that the first one left" {
         assert sizes.all { n => n <= sizes[0] }
         let db = start("/b.clot", false, small())?
         defer Db.close(move db)
+        assert db.verify()?.is_empty()
+    }
+}
+
+test "no commit writes much more than its share of a large merge" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let l = Limits { facts: 20, cache: 30000, block: 1000, merge: 4000 }
+        let db = start("/p.clot", true, l)?
+        defer Db.close(move db)
+        let _ = db.declare(schema())?
+        let was = std.sys.Fs.read("/p.clot")?
+        // The most bytes that changed in one commit, the most runs, the largest run, and how often a merge went on.
+        let (worst, runs, large, on): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for i in 0..1200u64 {
+            let _ = db.transact([add(1 + i, "user/name", text("n$i")), add(1 + i / 2, "task/percent", int((i % 90).to_i64()))])?
+            let b = std.sys.Fs.read("/p.clot")?
+            let n: u64 = b.len() - was.len()
+            for j in DATA..was.len() { if b[j] != was[j] { n += 1 } }
+            was = move b
+            worst = std.num.max(worst, n)
+            runs = std.num.max(runs, db.runs.len())
+            for r in db.runs { large = std.num.max(large, length_of(r.parts)) }
+            if db.merge.to > 0 && db.merge.run.size > 0 { on += 1 }
+        }
+        // A run of three times as much was made of others, over many commits.
+        assert worst < 8 * l.merge && large > 3 * worst && runs < 11 && on > 50
         assert db.verify()?.is_empty()
     }
 }
