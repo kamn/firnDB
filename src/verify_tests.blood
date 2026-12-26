@@ -155,7 +155,7 @@ priv fn crossed(mut db: Db) {
         return
     }
 }
-priv fn long_number(mut db: Db) { let (h, _) = first_live(db, false); let k = both_keys(h, .None).0; let _ = db.tail.live.by_entity.remove(k); let _ = db.tail.live.by_entity.insert("\u{2}\u{0}${k[1..k.len()]}") }
+priv fn long_number(mut db: Db) { let (h, _) = first_live(db, false); let k = both_keys(h, .None).0; let _ = db.tail.live.by_entity.remove(k); let _ = db.tail.live.by_entity.insert("\u{40}$k") }
 priv fn lose_tx(mut db: Db) { let k = keys_of(db.tail.txs)[1].clone(); let _ = db.tail.txs.remove(k) }
 priv fn tx_too_many(mut db: Db) { let _ = db.tail.txs.insert(spot_key(Spot { t: db.mark.t + 1, at: 0, from: DATA, len: 5, hash: [1u64; 4] })) }
 priv fn change_spot(mut db: Db, change: fn(mut Spot) -> ()) { let k = keys_of(db.tail.txs)[1].clone(); let s = read_spot(k); let _ = db.tail.txs.remove(k); change(mut s); let _ = db.tail.txs.insert(spot_key(s)) }
@@ -246,9 +246,9 @@ test "a mistake of clot in an index is reported, in memory and in a run, and rei
 }
 
 test "a key that can't be read, or where nobody finds it, is reported and not read" {
-    let keys = ["\u{1}\u{3}\u{7}", "\u{b}\u{1}\u{1}\u{1}", "\u{1}\u{1}\u{1}\u{1}\u{4}abc", "\u{1}\u{1}\u{1}\u{1}\u{4}abc\u{0}", "\u{1}\u{1}\u{1}\u{1}\u{6}", "\u{1}\u{1}\u{1}\u{1}\u{0}\u{1a}", "\u{1}\u{1}\u{1}\u{1}\u{5}\u{11}\u{1}", "\u{1}"]
+    let keys = ["\u{1}\u{40}", "\u{7f}\u{b}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{3}\u{1}\u{1}\u{1}", "\u{1}\u{1}\u{4}abc", "\u{1}\u{1}\u{4}abc\u{0}", "\u{1}\u{1}\u{6}", "\u{1}\u{1}\u{0}\u{1a}", "\u{1}\u{1}\u{5}\u{11}\u{1}", "\u{1}", "\u{7e}\u{1}", "\u{7f}", "\u{7f}\u{7}\u{1}"]
     let good = both_keys(fact_of(1, 1, text("x"), 1, 0), .None).0
-    assert is_key(good, BY_ENTITY) && !is_key(good, BY_TX) && !is_key("$good\u{1}\u{1}", BY_ENTITY) && !is_key("", BY_ENTITY) && !is_key(good[0..good.len() - 1], BY_ENTITY)
+    assert is_key(good, BY_ENTITY) && !is_key(good, BY_TX) && is_key("$good\u{1}\u{1}", BY_ENTITY) && !is_key("$good\u{1}", BY_ENTITY) && !is_key("", BY_ENTITY) && !is_key(good[0..good.len() - 1], BY_ENTITY)
     for k in keys { assert !is_key(k, BY_ENTITY) && !is_key(k, BY_ATTR) && !is_key(k, BY_TX) }
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let fd = open_file()?

@@ -22,12 +22,22 @@ priv fn push_digits(mut k: Vec<u8>, n: u64, size: u64, flip: u8) {
     for i in 0..size { k.push(((n >> (7 * (size - 1 - i))) & 127).to_u8() ^ flip) }
 }
 
-/// A larger number has more digits, or larger ones.
+/// A larger number has more digits, or larger ones. The first byte has a bit for each byte that follows, then a 0, and
+/// then the highest bits of the number: below 64 it is all. From 42 bits on it is 127, and then come the size and digits.
 priv fn push_number(mut k: Vec<u8>, n: u64) {
-    let size = size_of(n)
-    k.push(size.to_u8())
-    push_digits(mut k, n, size, 0)
+    let more = if n < 64 { 0 } else { (63 - n.leading_zeros()) / 6 }
+    if more < 7 {
+        k.push(((127u64 << (7 - more)) & 127 | (n >> (7 * more))).to_u8())
+        push_digits(mut k, n, more, 0)
+        return
+    }
+    k.push(127)
+    k.push(size_of(n).to_u8())
+    push_digits(mut k, n, size_of(n), 0)
 }
+
+/// How many bytes follow the first one, which isn't 127.
+priv fn more_after(head: u64) -> u64 { (127 - head).leading_zeros() - 57 }
 
 /// From 0 on, 16 and the size. Below 0, 15 less the size, and the digits of `-n - 1` upside down.
 priv fn push_signed(mut k: Vec<u8>, n: i64) {
@@ -62,7 +72,12 @@ priv fn next_digits(mut r: Reading, size: u64, flip: u64) -> u64 {
     n
 }
 
-priv fn next_number(mut r: Reading) -> u64 { let size = next_byte(mut r); next_digits(mut r, size, 0) }
+priv fn next_number(mut r: Reading) -> u64 {
+    let head = next_byte(mut r)
+    if head == 127 { let size = next_byte(mut r); return next_digits(mut r, size, 0) }
+    let more = more_after(head)
+    ((head & (63 >> more)) << (7 * more)) | next_digits(mut r, more, 0)
+}
 
 priv fn next_signed(mut r: Reading) -> i64 {
     let head = next_byte(mut r)
@@ -182,7 +197,9 @@ priv fn passes(k: view str, mut at: u64, part: u8) -> bool {
         }
         return at <= k.len()
     }
-    let size = if part == 'n' { head } else if head >= 16 { head - 16 } else { 15 - head }
+    if part == 'n' && head > 127 { return false }
+    if part == 'n' && head == 127 { if at >= k.len() { return false }; at += 1 }
+    let size = if part == 's' { if head >= 16 { head - 16 } else { 15 - head } } else if head == 127 { k.byte(at - 1).to_u64() } else { more_after(head) }
     if size > (if part == 'n' { 10 } else { 9 }) || size > k.len() - at { return false }
     for i in at..at + size { if k.byte(i) > 127 { return false } }
     at += size
