@@ -347,7 +347,7 @@ that tries every value for every variable. Counts that need no rows are compared
 - One process at a time, for reading too.
 - A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
   no row can come twice, so a million facts take no more than their groups. A `count` with one pattern, such as
-  `[:find ?g (count ?e) :where [?e :a ?g]]`, makes no rows at all: it reads a million facts in some 12 ms, and only those of one
+  `[:find ?g (count ?e) :where [?e :a ?g]]`, makes no rows at all: it reads a million facts in some 15 ms, and only those of one
   value if that is given. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
