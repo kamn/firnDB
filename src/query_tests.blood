@@ -704,6 +704,9 @@ test "queries over the past" {
         // A rule that nothing calls has to fit one of the databases, not each.
         assert "${q("[:find ?b :in $ $$then % :where [$$then ?b :p/ok true]]", [.Now { s: db.as_of(0) }, .Now { s: db.as_of(2) }], [word("[[(okay ?e) [?e :p/ok true]]]")])?}" == "[[1]]"
         assert past(since, "[:find ?m :where [2 :db/txInstant ?m]]") == "[]"
+        // The past doesn't know the transactions that came later.
+        assert ask(db.as_of(2), "[:find ?t :where [?t :db/txInstant _]]", []) == "[[1] [2]]"
+        assert ask(db.as_of(2), "[:find ?m :where [3 :db/txInstant ?m]]", []) == "[]"
         // What was there before and is not now.
         assert "${q("[:find ?e :in $$old $ :where [$$old ?e :p/ok true] ($ not [?e :p/ok true])]", [.Now { s: db.as_of(2) }, .Now { s }], [])?}" == "[[1]]"
         for c in ["[(get-else $ 1 :p/age 0) ?x]", "[(get-some $ 1 :p/age) ?x]", "[(missing? $ 1 :p/age) ?x]", "[[:p/name \"Ana\"] :p/age ?x]"] {
@@ -1143,8 +1146,8 @@ test "random queries agree with brute force, in any order of clauses" {
                     ops.push(add(tx.to_u64() + 6, "here", .Bool { b: true }))
                     let _ = db.transact(ops)?
                 }
-                let mode = t.pick(3)
-                let facts: Vec<Mini> = if mode == 0 { now.clone() } else if mode == 1 { log.clone() } else { now.filter { f => f.t > 3 } }
+                let mode = t.pick(4)
+                let facts: Vec<Mini> = match mode { 0 => now.clone(), 1 => log.clone(), 2 => now.filter { f => f.t > 3 }, _ => log.filter { f => f.t == 3 } }
 
                 let list: Vec<Vec<i64>> = []
                 for _i in 0..t.pick(6) { let x: Vec<u64> = [1 + t.pick(3), t.pick(5), 1 + t.pick(3), t.pick(5), t.pick(5), 1 + t.pick(3)]; list.push(x.map { n => n.to_i64() }) }
@@ -1178,8 +1181,8 @@ test "random queries agree with brute force, in any order of clauses" {
                 for r in rules { program.push("[(${if r.0 == "$$r link" { "link" } else { r.0 }} ${std.text.join(r.1, " ")}) ${write_all(r.2)}] ") }
                 program.push("]")
                 let query = "[:find ${std.text.join(head, " ")} :in $$ $$r % :where ${write_all(body)}]"
-                let db_then = if mode == 1 { db.history() } else { db.since(3) }
-                let got = try { if mode == 0 { "${db.now().q(query, [cells.clone(), word(program)])?}" } else { "${db_then.q(query, [cells.clone(), word(program)])?}" } } catch { e => "$e" }
+                let (state, past) = (if mode == 0 { db.now() } else { db.as_of(3) }, if mode == 1 { db.history() } else { db.since(3) })
+                let got = try { "${q(query, [if mode == 1 || mode == 2 { .Past { p: past } } else { .Now { s: state } }], [cells.clone(), word(program)])?}" } catch { e => "$e" }
                 asked += 1
                 if !(head.all { v => bound.contains(v) }) {
                     refused += 1

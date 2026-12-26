@@ -1,0 +1,163 @@
+/// Facts as sorted keys. The order of the keys is the order of what they stand for:
+///
+///   by entity      e | a | value | t | i
+///   by attribute   a | value | e | t | i
+///
+/// `i` is the place of the datom in its transaction, so that the facts of an entity can be put in the order
+/// in which they came. The key of a fact that ended is the same, and then the `t` and `i` of its end.
+///
+/// A key is a `str`, since one of up to 23 bytes needs no memory of its own, which most are: that halves
+/// the memory and the time of a lookup. So all bytes but those of texts are below 128.
+namespace clot
+
+/// One fact of entity `e`, and the place of its datom in its transaction.
+@derive(Eq, Show)
+priv struct Hit { e: u64, i: u64, f: Fact }
+
+/// How many digits of 7 bits `n` has.
+priv fn size_of(n: u64) -> u64 { (70 - n.leading_zeros()) / 7 }
+
+priv fn push_digits(mut k: Vec<u8>, n: u64, size: u64, flip: u8) {
+    for i in 0..size { k.push(((n >> (7 * (size - 1 - i))) & 127).to_u8() ^ flip) }
+}
+
+/// A larger number has more digits, or larger ones.
+priv fn push_number(mut k: Vec<u8>, n: u64) {
+    let size = size_of(n)
+    k.push(size.to_u8())
+    push_digits(mut k, n, size, 0)
+}
+
+/// From 0 on, 16 and the size. Below 0, 15 less the size, and the digits of `-n - 1` upside down.
+priv fn push_signed(mut k: Vec<u8>, n: i64) {
+    let m = (if n < 0 { -(n + 1) } else { n }).to_u64()
+    let size = size_of(m)
+    k.push((if n < 0 { 15 - size } else { 16 + size }).to_u8())
+    push_digits(mut k, m, size, if n < 0 { 127 } else { 0 })
+}
+
+/// One byte for the kind, then the value. The order of decimals isn't that of their keys: nothing uses it.
+priv fn push_value(mut k: Vec<u8>, v: Value) {
+    match v {
+        .Int { n } => { k.push(0); push_signed(mut k, n) },
+        .Instant { ms } => { k.push(1); push_signed(mut k, ms) },
+        .Ref { e } => { k.push(2); push_number(mut k, e) },
+        .Bool { b } => { k.push(3); k.push(if b { 1 } else { 0 }) },
+        // A zero in it is 00 7F, and it ends with 00 00. So no text is the start of another one's key.
+        .Text { s } => { k.push(4); k.push_str(s.replace("\u{0}", "\u{0}\u{7f}")); k.push(0); k.push(0) },
+        .Decimal { d } => { k.push(5); push_signed(mut k, d.digits); k.push(d.scale) },
+    }
+}
+
+/// A key and how far it has been read.
+@derive(Copy)
+priv struct Reading { k: view str, at: u64 }
+
+priv fn next_byte(mut r: Reading) -> u64 { r.at += 1; r.k.byte(r.at - 1).to_u64() }
+
+priv fn next_digits(mut r: Reading, size: u64, flip: u64) -> u64 {
+    let n: u64 = 0
+    for _i in 0..size { n = (n << 7) | (next_byte(mut r) ^ flip) }
+    n
+}
+
+priv fn next_number(mut r: Reading) -> u64 { let size = next_byte(mut r); next_digits(mut r, size, 0) }
+
+priv fn next_signed(mut r: Reading) -> i64 {
+    let head = next_byte(mut r)
+    if head >= 16 { next_digits(mut r, head - 16, 0).to_i64() } else { -next_digits(mut r, 15 - head, 127).to_i64() - 1 }
+}
+
+priv fn next_value(mut r: Reading) -> Value {
+    match next_byte(mut r) {
+        0 => .Int { n: next_signed(mut r) },
+        1 => .Instant { ms: next_signed(mut r) },
+        2 => .Ref { e: next_number(mut r) },
+        3 => .Bool { b: next_byte(mut r) == 1 },
+        4 => {
+            let from = r.at
+            let escaped = false
+            while r.k.byte(r.at) != 0 || r.k.byte(r.at + 1) != 0 { if r.k.byte(r.at) == 0 { escaped = true }; r.at += 1 }
+            r.at += 2
+            let s = r.k[from..r.at - 2].clone()
+            .Text { s: if escaped { s.replace("\u{0}\u{7f}", "\u{0}") } else { s } }
+        },
+        _ => { let digits = next_signed(mut r); .Decimal { d: Decimal { digits, scale: next_byte(mut r).to_u8() } } },
+    }
+}
+
+/// It is never the empty text: every part of a key is UTF-8.
+priv fn text_of(k: Vec<u8>) -> str { std.bytes.to_str(k.view_of()) ?? "" }
+
+/// What the keys of `e`, or of `e` and `a`, or of a fact start with, by entity.
+priv fn of_entity(e: u64, a: Option<u64>, v: Option<Value>) -> str {
+    let k: Vec<u8> = Vec.with_capacity(64)
+    push_number(mut k, e)
+    if a is .Some(n) { push_number(mut k, n); if v is .Some(x) { push_value(mut k, x) } }
+    text_of(k)
+}
+
+/// What the keys of `a`, or of `a` and `v` start with, by attribute.
+priv fn of_attr(a: u64, v: Option<Value>) -> str {
+    let k: Vec<u8> = Vec.with_capacity(64)
+    push_number(mut k, a)
+    if v is .Some(x) { push_value(mut k, x) }
+    text_of(k)
+}
+
+/// The key of `h` by entity, and the one by attribute. `end` is the `t` and `i` of its end.
+priv fn both_keys(h: Hit, end: Option<(u64, u64)>) -> (str, str) {
+    let e: Vec<u8> = Vec.with_capacity(64)
+    let a: Vec<u8> = Vec.with_capacity(64)
+    push_number(mut e, h.e)
+    push_number(mut a, h.f.a)
+    push_value(mut a, h.f.v)
+    e.push_bytes(a.view_of())
+    push_number(mut a, h.e)
+    for k in [h.f.t, h.i] { push_number(mut e, k); push_number(mut a, k) }
+    if end is .Some(x) { for k in [x.0, x.1] { push_number(mut e, k); push_number(mut a, k) } }
+    (text_of(e), text_of(a))
+}
+
+/// What a key stands for. The end of the fact, if there is one, is left to read.
+priv fn read_key(mut r: Reading, by_entity: bool) -> Hit {
+    let e: u64 = if by_entity { next_number(mut r) } else { 0 }
+    let a = next_number(mut r)
+    let v = next_value(mut r)
+    if !by_entity { e = next_number(mut r) }
+    let t = next_number(mut r)
+    Hit { e, i: next_number(mut r), f: Fact { a, v: move v, t, add: true } }
+}
+
+/// The same keys in both orders.
+priv struct Keys { by_entity: std.BTreeSet<str>, by_attr: std.BTreeSet<str> }
+
+priv fn no_keys() -> Keys { Keys { by_entity: std.BTreeSet.new(), by_attr: std.BTreeSet.new() } }
+
+priv fn put_keys(mut s: Keys, h: Hit, end: Option<(u64, u64)>) {
+    let (e, a) = both_keys(h, end)
+    let _ = s.by_entity.insert(move e)
+    let _ = s.by_attr.insert(move a)
+}
+
+priv fn take_keys(mut s: Keys, h: Hit) {
+    let (e, a) = both_keys(h, .None)
+    let _ = s.by_entity.remove(e)
+    let _ = s.by_attr.remove(a)
+}
+
+@derive(Copy)
+priv struct Stop {}
+
+/// Calls `f` to read each key that starts with `prefix`, in order, until it says no. True if it never did.
+priv fn each_key(s: Keys, by_entity: bool, prefix: str, f: (mut Reading) -> bool) -> bool {
+    let from: std.Bound<str> = .Included { value: prefix.clone() }
+    let set: view std.BTreeSet<str> = if by_entity { s.by_entity } else { s.by_attr }
+    let on = true
+    let _ = try { set.for_each_range(from, .Unbounded, { k =>
+        let mine = k.starts_with(prefix)
+        if mine { let r = Reading { k, at: 0 }; on = f(mut r) }
+        if !mine || !on { fail Stop {} }
+    }); true } catch { Stop {} => false }
+    on
+}

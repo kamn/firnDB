@@ -31,7 +31,7 @@ priv fn del(e: u64, attr: str, v: Value) -> Op { .Del { e, attr: attr.clone(), v
 priv fn user(e: u64, name: str) -> Vec<Op> { [add(e, "user/email", text("$name@x")), add(e, "user/name", text(name))] }
 
 priv fn dump(s: State) -> str {
-    let out = "${s.attrs}"
+    let out = "${s.attrs.to_vec()}"
     for e in s.entities() {
         let lines: Vec<str> = []
         for f in s.facts(e) { lines.push("$e $f") }
@@ -155,7 +155,7 @@ test "rules can change later, but not against the facts of today" {
         let _ = db.transact([add(1, "p", int(80))])?
         let said = try { let _ = db.declare(percent(50))?; "" } catch { e => "$e" }
         assert said.contains("breaks Rule.Range")
-        assert db.now().attrs == percent(100)
+        assert db.now().attrs.to_vec() == percent(100)
         let _ = db.transact([add(1, "p", int(40))])?
         let _ = db.declare(percent(50))?
         assert refusal(mut db, [add(1, "p", int(80))]).contains("breaks Rule.Range")
@@ -171,15 +171,6 @@ test "rules can change later, but not against the facts of today" {
             assert (try { let _ = db.declare([bad.clone()])?; "" } catch { e => "$e" }).contains("Rejected")
         }
     }
-}
-
-/// The rows and indexes of `s`, in an order that does not depend on how they came about.
-priv fn insides(s: State) -> str {
-    let lines: Vec<str> = []
-    for k in s.index.keys() { let es = s.index.get_cloned(k) ?? []; es.sort(); lines.push("$k: $es") }
-    for a in s.having.keys() { let es = (s.having.get_cloned(a) ?? Set.new()).items(); es.sort(); if !es.is_empty() { lines.push("$a has $es") } }
-    lines.sort()
-    "${dump(s)}\n${s.times}\n$lines"
 }
 
 test "a fact knows its transaction, also after a refusal, and the past can be read" {
@@ -339,50 +330,6 @@ test "old facts and rules are written as they always were" {
         assert std.enc.hex_str(db.root()) == "1ecaa1741e2b361d9a33318a70708581e067ea085f7357bd41560399e0cdbfd2"
         assert dump(db.now()) == was && db.now().check_all().is_empty()
     }
-}
-
-// ---- Random transactions ----
-
-priv fn random_op(mut t: std.Tape) -> Op {
-    let e = 1 + t.pick(5)
-    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag", "task/cost", "task/most", "task/from", "task/to"]
-    let i = t.pick(names.len)
-    let v: Value = match i {
-        2 => .Ref { e: 1 + t.pick(6) },
-        3 => text(["open", "done", "lost"][t.pick(3)]),
-        4 | 5 => int(t.pick(4).to_i64()),
-        6 => int(t.pick(4).to_i64() * 50 - 25),
-        8 => .Bool { b: t.bool() },
-        9 | 10 => dec(["-0.5", "0", "1.5", "1.50", "10"][t.pick(5)]),
-        11 | 12 => at([0i64, 50, 100, 101][t.pick(4)]),
-        _ => text(["ana@x", "bo@x", ""][t.pick(3)]),
-    }
-    if t.pick(3) == 0 { del(e, names[i], v) } else { add(e, names[i], v) }
-}
-
-test "random transactions: the quick check misses nothing, a refusal changes nothing, history replays" {
-    let proof = verify.check(name: "random", seed: 7, trials: 300) { mut t =>
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-            try {
-                let db = Db.create("/r.clot")?
-                defer Db.close(move db)
-                let _ = db.declare(schema())?
-                let dumps: Vec<str> = [insides(db.now())]
-                let ok = true
-                for _i in 0..12u64 {
-                    let ops: Vec<Op> = if t.pick(3) == 0 { user(1 + t.pick(5), ["ana", "bo", "cy"][t.pick(3)]) } else { [] }
-                    for _j in 0..1 + t.pick(3) { ops.push(random_op(mut t)) }
-                    let before = db.t()
-                    let said = refusal(mut db, ops)
-                    if !(said.is_empty() || said.contains("Rejected")) { ok = false }
-                    if db.t() > before { dumps.push(insides(db.now())) }
-                }
-                for i in 0..dumps.len() { if insides(db.as_of(i + 1)) != dumps[i] { ok = false } }
-                ok
-            } catch { e => { let _: Error = e; false } }
-        }
-    }
-    proof.assert_ok()
 }
 
 // ---- Power cuts ----

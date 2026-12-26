@@ -1,0 +1,466 @@
+/// The database as it was before its facts were sorted keys: maps, and the past by replaying the log. It
+/// checks everyone who points to an entity that changed. It is the second opinion on random transactions.
+namespace clot
+
+priv struct Model {
+    attrs: Vec<Attr>,
+    rows: Map<u64, Vec<Fact>>,
+    index: Map<str, Vec<u64>>,
+    having: Map<u64, Set<u64>>,
+    times: Vec<i64>,
+}
+
+priv fn empty_model() -> Model { Model { attrs: [], rows: Map.new(), index: Map.new(), having: Map.new(), times: [] } }
+
+priv fn key(a: u64, v: Value) -> str {
+    match v {
+        .Int { n } => "$a i$n",
+        .Text { s } => "$a t$s",
+        .Bool { b } => "$a b$b",
+        .Ref { e } => "$a r$e",
+        .Decimal { d } => "$a d$d",
+        .Instant { ms } => "$a m$ms",
+    }
+}
+
+priv fn Model.facts(s: Model, e: u64) -> Vec<Fact> { s.rows.get_cloned(e) ?? [] }
+
+priv fn Model.entities(s: Model) -> Vec<u64> {
+    let out: Vec<u64> = s.rows.keys()
+    out.sort()
+    out
+}
+
+priv fn Model.all(s: Model, e: u64, attr: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let .Some(a) = place_of(s, attr) else { return out }
+    for f in s.facts(e) { if f.a == a { out.push(f.v.clone()) } }
+    out
+}
+
+priv fn Model.get(s: Model, e: u64, attr: str) -> Option<Value> { s.all(e, attr).get_cloned(0) }
+
+/// The entities whose `attr` is `v`.
+priv fn Model.find(s: Model, attr: str, v: Value) -> Vec<u64> {
+    let .Some(a) = place_of(s, attr) else { return [] }
+    s.index.get_cloned(key(a, v)) ?? []
+}
+
+priv fn Model.has(s: Model, e: u64, a: u64, v: Value) -> bool {
+    // The shorter of the two lists: one value can have many entities, and one entity many values.
+    let .Some(es) = s.index.get_view(key(a, v)) else { return false }
+    let .Some(row) = s.rows.get_view(e) else { return false }
+    if es.len() < row.len() { es.contains(e) } else { row.any { f => f.a == a && f.v == v } }
+}
+
+/// Puts a fact in the rows and in both indexes.
+priv fn Model.put(mut s: Model, e: u64, move f: Fact) {
+    s.index.push_entry(key(f.a, f.v), e)
+    let i = s.having.ensure_default(f.a)
+    s.having.with_value_mut(i) { es => let _ = es.insert(e) }
+    s.rows.push_entry(e, move f)
+}
+
+/// Puts one datom of transaction `t` in effect. False, with nothing changed, if it does not fit the state.
+priv fn Model.apply(mut s: Model, d: Datom, t: u64) -> bool {
+    if d.a >= s.attrs.len() || d.e == 0 || s.has(d.e, d.a, d.v) == d.add { return false }
+    if d.add {
+        s.put(d.e, Fact { a: d.a, v: d.v.clone(), t, add: true })
+        return true
+    }
+    let k = key(d.a, d.v)
+    let _ = s.rows.modify(d.e) { row => row.retain { f => !(f.a == d.a && f.v == d.v) } }
+    let _ = s.index.modify(k) { es => if (es.find_index { e => e == d.e }) is .Some(i) { let _ = es.swap_remove(i) ?? 0 } }
+    if s.index.get_view(k) is .Some(es) && es.is_empty() { let _ = s.index.remove(k) }
+    let (lost_attr, empty): (bool, bool) = if s.rows.get_view(d.e) is .Some(row) { (!row.any({ f => f.a == d.a }), row.is_empty()) } else { (true, true) }
+    if lost_attr { let _ = s.having.modify(d.a) { es => let _ = es.remove(d.e) } }
+    if empty { let _ = s.rows.remove(d.e) }
+    true
+}
+
+/// Takes `datoms` out again. `was` is the rows they touched: a fact that comes back is as old as it was.
+priv fn Model.undo(mut s: Model, datoms: Vec<Datom>, was: Map<u64, Vec<Fact>>) {
+    for i in 0..datoms.len() {
+        let d = datoms[datoms.len() - 1 - i].clone()
+        d.add = !d.add
+        let _ = s.apply(d, 0)
+    }
+    for e in was.keys() { s.rows.insert(e, was.get_cloned(e) ?? []) }
+}
+
+/// Every rule that entity `e` breaks. It reads the entity, whom it points to, and the index.
+priv fn Model.check(s: Model, e: u64, mut out: Vec<Broken>) {
+    let facts = s.facts(e)
+    for f in facts {
+        let attr = s.attrs[f.a].clone()
+        let say: Vec<str> = []
+        if kind_of(f.v) != attr.kind { say.push("${f.v} is not ${attr.kind}") }
+        if !attr.many {
+            let n: u64 = 0
+            for g in facts { if g.a == f.a { n += 1 } }
+            if n > 1 { say.push("has $n values, and one is allowed") }
+        }
+        if attr.unique && s.index.get_view(key(f.a, f.v)) is .Some(es) && es.len() > 1 {
+            say.push("${f.v} is taken")
+        }
+        if f.v is .Ref { e: to } && !s.rows.contains(to) { say.push("points to $to, which has no facts") }
+        for r in attr.rules {
+            let ok: bool = match r {
+                .Range { min, max } => if f.v is .Int { n } { min <= n && n <= max } else { false },
+                .Between { min, max } => !(min is .Some(x) && above(x, f.v)) && !(max is .Some(y) && above(f.v, y)),
+                .Length { min, max } => if f.v is .Text { s: x } { min <= x.len() && x.len() <= max } else { false },
+                .OneOf { texts } => if f.v is .Text { s: x } { texts.contains(x) } else { false },
+                .Needs { attr: other } => s.get(e, other) is .Some(_),
+                .Target { attr: other } => if f.v is .Ref { e: to } { s.get(to, other) is .Some(_) } else { false },
+                .AtMost { attr: other } => {
+                    let fits = true
+                    for w in s.all(e, other) { if above(f.v, w) { fits = false } }
+                    fits
+                },
+            }
+            if !ok { say.push("${f.v} breaks $r") }
+        }
+        for why in say { out.push(Broken { e, attr: attr.name.clone(), why: why.clone() }) }
+    }
+}
+
+priv fn Model.check_all(s: Model) -> Vec<Broken> {
+    let out: Vec<Broken> = check_schema(s.attrs.view_of())
+    for e in s.entities() { s.check(e, mut out) }
+    out
+}
+
+/// Checks what `datoms` can have broken: the entities they touch, and those that point to them.
+priv fn Model.check_changed(s: Model, datoms: Vec<Datom>) -> Vec<Broken> {
+    let todo: Set<u64> = Set.new()
+    for d in datoms {
+        let _ = todo.insert(d.e)
+        for a in 0..s.attrs.len() {
+            if s.attrs[a].kind == .Ref {
+                for from in s.index.get_cloned(key(a, .Ref { e: d.e })) ?? [] { let _ = todo.insert(from) }
+            }
+        }
+    }
+    let out: Vec<Broken> = []
+    for e in todo.items_view() { s.check(e, mut out) }
+    out
+}
+
+/// Turns `ops` into datoms. They are one set of changes, with no order: ops that contradict each
+/// other are refused, not settled by which came last.
+priv fn Model.plan(s: Model, ops: Vec<Op>) -> Vec<Datom> fails { Error } {
+    let bad: Vec<Broken> = []
+    let adds: Vec<Datom> = []
+    let dels: Vec<Datom> = []
+    let seen: Map<str, bool> = Map.new()
+    let ones: Map<str, bool> = Map.new()
+    for op in ops {
+        let (e, name, v, add): (u64, str, Value, bool) = match op {
+            .Add { e, attr, v } => (e, attr.clone(), v.clone(), true),
+            .Del { e, attr, v } => (e, attr.clone(), v.clone(), false),
+        }
+        let .Some(a) = place_of(s, name) else {
+            bad.push(Broken { e, attr: name.clone(), why: "is not in the schema" })
+            continue
+        }
+        let id = "$e ${key(a, v)}"
+        if seen.lookup(id) is .Some(before) {
+            if before != add { bad.push(Broken { e, attr: name.clone(), why: "$v is both added and removed" }) }
+            continue
+        }
+        seen.insert(id.clone(), add)
+        let there = s.has(e, a, v)
+        if e == 0 {
+            bad.push(Broken { e, attr: name.clone(), why: "0 is not an entity" })
+        } else if !add {
+            if there { dels.push(Datom { e, a, v: v.clone(), add }) }
+            else { bad.push(Broken { e, attr: name.clone(), why: "$v is not there to remove" }) }
+        } else {
+            if !s.attrs[a].many {
+                let one = "$e $a"
+                if ones.contains(one) { bad.push(Broken { e, attr: name.clone(), why: "gets two values" }) }
+                ones.insert(move one, true)
+            }
+            if !there { adds.push(Datom { e, a, v: v.clone(), add }) }
+        }
+    }
+    if !bad.is_empty() { fail .Rejected { broken: bad } }
+    // A new value of a single attribute ends the old one.
+    for d in adds {
+        if !s.attrs[d.a].many {
+            for f in s.facts(d.e) {
+                if f.a == d.a && !seen.contains("${d.e} ${key(f.a, f.v)}") {
+                    dels.push(Datom { e: d.e, a: f.a, v: f.v.clone(), add: false })
+                }
+            }
+        }
+    }
+    dels.append_move(move adds)
+    dels
+}
+
+priv fn Model.replay(mut s: Model, tx: Tx) -> bool {
+    set_attrs(mut s, tx.attrs)
+    s.times.push(tx.at)
+    for d in tx.datoms { if !s.apply(d, tx.t) { return false } }
+    true
+}
+
+priv fn set_attrs(mut s: Model, attrs: Vec<Attr>) {
+    for a in attrs {
+        if place_of(s, a.name) is .Some(i) { s.attrs[i] = a.clone() } else { s.attrs.push(a.clone()) }
+    }
+}
+
+priv fn place_of(s: Model, name: str) -> Option<u64> { s.attrs.find_index { a => a.name == name } }
+
+/// What the old `declare` did, apart from the disk. The refusals are sorted: which comes first was chance.
+priv fn Model.declare(mut s: Model, attrs: Vec<Attr>) -> str {
+    let old = s.attrs.clone()
+    set_attrs(mut s, attrs)
+    let broken = s.check_all()
+    if !broken.is_empty() { s.attrs = old }
+    sorted(broken)
+}
+
+/// What the old `transact` did, apart from the disk.
+priv fn Model.transact(mut s: Model, ops: Vec<Op>, t: u64) -> str {
+    let datoms = try { s.plan(ops)? } catch { Error.Rejected { broken } => return sorted(broken), e => return "$e" }
+    let was: Map<u64, Vec<Fact>> = Map.new()
+    for d in datoms { if s.rows.contains(d.e) && !was.contains(d.e) { was.insert(d.e, s.facts(d.e)) } }
+    for d in datoms { let _ = s.apply(d, t) }
+    let broken = s.check_changed(datoms)
+    if !broken.is_empty() { s.undo(datoms, was) }
+    sorted(broken)
+}
+
+priv fn sorted(broken: Vec<Broken>) -> str { let lines: Vec<str> = broken.map { b => "$b" }; lines.sort(); std.text.join(lines, "\n") }
+
+/// All that a model holds, with the facts of each entity in the order in which they came.
+priv fn Model.show(s: Model) -> str {
+    let lines: Vec<str> = ["${s.attrs} ${s.times}"]
+    for e in s.entities() { lines.push("$e: ${s.facts(e)}") }
+    let more: Vec<str> = []
+    for k in s.index.keys() { let es = s.index.get_cloned(k) ?? []; es.sort(); more.push("$k: $es") }
+    for a in s.having.keys() { let es = (s.having.get_cloned(a) ?? Set.new()).items(); es.sort(); if !es.is_empty() { more.push("$a has $es") } }
+    more.sort()
+    lines.append_move(move more)
+    std.text.join(lines, "\n")
+}
+
+/// The same for a view, once by entity and once by attribute.
+priv fn insides(s: State) -> str {
+    let times: Vec<i64> = if s.of is .Facts { f } { f.times.slice(0, s.t) } else { [] }
+    let lines: Vec<str> = ["${s.attrs.to_vec()} $times"]
+    for e in s.entities() { lines.push("$e: ${s.facts(e)}") }
+    let index: Map<str, Vec<u64>> = Map.new()
+    let having: Map<u64, Set<u64>> = Map.new()
+    for a in 0..s.attrs.len() {
+        scan(s, false, of_attr(a, .None), { move h =>
+            assert h.f.a == a
+            index.push_entry(key(a, h.f.v), h.e)
+            let i = having.ensure_default(a)
+            having.with_value_mut(i) { es => let _ = es.insert(h.e) }
+            true
+        })
+    }
+    let more: Vec<str> = []
+    for k in index.keys() { let es = index.get_cloned(k) ?? []; es.sort(); more.push("$k: $es") }
+    for a in having.keys() { let es = (having.get_cloned(a) ?? Set.new()).items(); es.sort(); more.push("$a has $es") }
+    more.sort()
+    lines.append_move(move more)
+    std.text.join(lines, "\n")
+}
+
+// ---- Random transactions ----
+
+priv fn random_op(mut t: std.Tape) -> Op {
+    let e = 1 + t.pick(5)
+    let names = ["user/email", "user/name", "task/owner", "task/state", "task/start", "task/end", "task/percent", "task/tag", "flag", "task/cost", "task/most", "task/from", "task/to"]
+    let i = t.pick(names.len)
+    let v: Value = match i {
+        2 => .Ref { e: 1 + t.pick(6) },
+        3 => text(["open", "done", "lost"][t.pick(3)]),
+        4 | 5 => int(t.pick(4).to_i64()),
+        6 => int(t.pick(4).to_i64() * 50 - 25),
+        8 => .Bool { b: t.bool() },
+        9 | 10 => dec(["-0.5", "0", "1.5", "1.50", "10"][t.pick(5)]),
+        11 | 12 => at([0i64, 50, 100, 101][t.pick(4)]),
+        _ => text(["ana@x", "bo@x", ""][t.pick(3)]),
+    }
+    if t.pick(3) == 0 { del(e, names[i], v) } else { add(e, names[i], v) }
+}
+
+/// The first question that the database answers in another way than the model. `was` is the model after each transaction.
+priv fn unlike(db: Db, m: Model, was: Vec<Model>, log: Vec<Tx>) -> str {
+    if insides(db.now()) != m.show() { return "now: ${insides(db.now())}\n and not ${m.show()}" }
+    for i in 0..was.len() { if insides(db.as_of(i)) != was[i].show() { return "as_of($i): ${insides(db.as_of(i))}\n and not ${was[i].show()}" } }
+    if insides(db.as_of(std.u64.MAX)) != m.show() { return "as_of of a later time" }
+    let history = empty_model()
+    let top: u64 = 0
+    for tx in log { for d in tx.datoms { top = std.num.max(top, d.e); history.put(d.e, Fact { a: d.a, v: d.v.clone(), t: tx.t, add: d.add }) } }
+    history.attrs = m.attrs.clone()
+    history.times = m.times.clone()
+    if insides(db.history().s) != history.show() { return "history: ${insides(db.history().s)}\n and not ${history.show()}" }
+    for t in 0..was.len() + 1 {
+        let since = empty_model()
+        since.attrs = m.attrs.clone()
+        since.times = m.times.clone()
+        for e in m.entities() { for f in m.facts(e) { if f.t > t { since.put(e, f.clone()) } } }
+        if insides(db.since(t).s) != since.show() { return "since($t): ${insides(db.since(t).s)}\n and not ${since.show()}" }
+    }
+    for at in -1..(if m.times.is_empty() { 0 } else { m.times[m.times.len() - 1] }) + 2 { if db.t_at(at) != m.times.count({ x => x <= at }) { return "t_at($at)" } }
+    if db.fresh() != top + 1 { return "fresh: ${db.fresh()}, and not ${top + 1}" }
+    ""
+}
+
+/// The reasons in a refusal, sorted as those of a model are.
+priv fn reasons(e: Error) -> str { match e { .Rejected { broken } => sorted(broken), x => "$x" } }
+
+test "random transactions: the same facts, refusals and past as the model has" {
+    let (done, refused, declared, undeclared): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let proof = verify.check(name: "random", seed: 7, trials: 300) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            try {
+                let m = empty_model()
+                let was: Vec<Model> = [m.clone()]
+                {
+                let db = Db.create("/r.clot")?
+                defer Db.close(move db)
+                for round in 0..14u64 {
+                    let next = db.t() + 1
+                    let declares = round == 0 || t.pick(6) == 0
+                    let (said, want): (str, str) = if declares {
+                        // The rules of a few attributes change, or nothing does.
+                        let attrs = schema()
+                        if round > 0 {
+                            attrs = [schema()[t.pick(13)].clone()]
+                            if t.bool() { attrs[0].rules = [] }
+                            if t.pick(3) == 0 { attrs[0].many = !attrs[0].many }
+                            // Stricter than before: the facts of today may be against it.
+                            if t.pick(3) == 0 { attrs[0].rules.push(.Needs { attr: "flag" }) }
+                            if t.pick(3) == 0 { attrs[0].unique = true }
+                            if t.pick(4) == 0 { attrs.push(Attr { name: "more/$round", kind: .Int }) }
+                        }
+                        declared += 1
+                        (try { let _ = db.declare(attrs)?; "" } catch { e => reasons(e) }, m.declare(attrs))
+                    } else {
+                        let ops: Vec<Op> = if t.pick(3) == 0 { user(1 + t.pick(5), ["ana", "bo", "cy"][t.pick(3)]) } else { [] }
+                        for _j in 0..1 + t.pick(3) { ops.push(random_op(mut t)) }
+                        (try { let _ = db.transact(ops)?; "" } catch { e => reasons(e) }, m.transact(ops, next))
+                    }
+                    if said != want { std.test.fail_msg("said $said\n and not $want"); return false }
+                    if said.is_empty() { done += 1 } else if declares { undeclared += 1 } else { refused += 1 }
+                    if !db.now().check_all().is_empty() { std.test.fail_msg("facts that break the rules") }
+                    if db.t() == was.len() { m.times.push(db.log()[db.t() - 1].at); was.push(m.clone()) }
+                    // A refusal and a transaction without a change leave everything as it is.
+                    let wrong = unlike(db, m, was, db.log().to_vec())
+                    if !wrong.is_empty() { std.test.fail_msg(wrong); return false }
+                    std.sys.Clock.sleep(std.time.millis(t.pick(3).to_i64()))
+                }
+                }
+                let db = Db.open("/r.clot")?
+                defer Db.close(move db)
+                let wrong = unlike(db, m, was, db.log().to_vec())
+                if !wrong.is_empty() { std.test.fail_msg("opened again: $wrong") }
+                wrong.is_empty()
+            } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+        }
+    }
+    proof.assert_ok()
+    // All of them have to be common.
+    assert done > 1000 && refused > 1000 && declared > 500 && undeclared > 10
+}
+
+test "facts of one transaction can begin and end in it, and what ended is out of the way" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        // `transact` never writes this, but a file with it was always taken.
+        let (on, off) = (Datom { e: 1, a: 0, v: int(5), add: true }, Datom { e: 1, a: 0, v: int(5), add: false })
+        let txs: Vec<Tx> = [Tx { t: 1, at: 7, attrs: percent(9), datoms: [on.clone(), off.clone(), on.clone()] }, Tx { t: 2, at: 8, attrs: [], datoms: [off.clone(), on.clone(), off.clone()] }, Tx { t: 3, at: 8, attrs: [], datoms: [on.clone()] }]
+        std.sys.Fs.write("/a.clot", new_file().view_of().to_vec())?
+        let m = empty_model()
+        let was: Vec<Model> = [m.clone()]
+        let last = genesis().hash
+        for i in 0..txs.len() {
+            let f = frame(last, txs[i])
+            last = hash_at(f.view_of(), f.len() - 32)
+            let b = std.sys.Fs.read("/a.clot")?
+            b.push_bytes(f.view_of())
+            std.sys.Fs.write("/a.clot", b)?
+            assert m.replay(txs[i])
+            was.push(m.clone())
+            // A frame that has no mark yet is taken over.
+            let db = Db.open("/a.clot")?
+            defer Db.close(move db)
+            assert unlike(db, m, was, txs.slice(0, i + 1)) == ""
+        }
+        let db = Db.open("/a.clot")?
+        defer Db.close(move db)
+        // Who has seen enough isn't asked about the past.
+        let asked: u64 = 0
+        scan(db.history().s, true, "", { move _h => asked += 1; false })
+        assert asked == 1
+        // A datom of no entity, or of an attribute that isn't declared, is no fact.
+        for bad in [Datom { e: 0, a: 0, v: int(5), add: true }, Datom { e: 1, a: 1, v: int(5), add: true }] {
+            let b = new_file()
+            b.push_bytes(frame(genesis().hash, Tx { t: 1, at: 7, attrs: percent(9), datoms: [bad.clone()] }).view_of())
+            std.sys.Fs.write("/b.clot", b.view_of().to_vec())?
+            let said = try { let odd = Db.open("/b.clot")?; Db.close(move odd); "" } catch { e => "$e" }
+            assert said.contains("does not follow")
+        }
+        // Who reads what is true now passes over nothing else.
+        for i in 0..50i64 { let _ = db.transact([add(1, "p", int(i % 9))])? }
+        assert db.facts.live.by_entity.len() == 1 && db.facts.live.by_attr.len() == 1 && db.facts.past.by_entity.len() == 53
+    }
+}
+
+// ---- Keys ----
+
+/// Values of one kind, each above the one before.
+priv fn ladder() -> Vec<Vec<Value>> {
+    let ns: Vec<i64> = [std.i64.MIN, std.i64.MIN + 1, -4_611_686_018_427_387_905, -16385, -16384, -129, -128, -127, -2, -1, 0, 1, 127, 128, 129, 16383, 16384, 2_097_151, 2_097_152, 4_611_686_018_427_387_904, std.i64.MAX - 1, std.i64.MAX]
+    let es: Vec<u64> = [1, 2, 127, 128, 16383, 16384, 0x8000_0000_0000_0000, std.u64.MAX]
+    let texts: Vec<str> = ["", "\u{0}", "\u{0}\u{0}", "\u{0}\u{0}a", "\u{0}\u{1}", "\u{0}a", "\u{0}\u{7f}", "\u{1}", "a", "a\u{0}", "a\u{0}\u{0}", "a\u{0}b", "a\u{0}\u{7f}", "a\u{1}", "aa", "a\u{7f}", "b", "é", "日本", "🩸"]
+    let ds: Vec<str> = ["-9223372036854775808", "-1.5", "-0.000000000000000001", "0", "1", "1.5", "15", "0.15", "9.223372036854775807"]
+    [ns.map { n => int(n) }, ns.map { n => at(n) }, es.map { e => ref_to(e) }, [.Bool { b: false }, .Bool { b: true }], texts.map { s => text(s) }, ds.map { s => dec(s) }]
+}
+
+priv fn ref_to(e: u64) -> Value { .Ref { e } }
+
+priv fn fact_of(e: u64, a: u64, v: Value, t: u64, i: u64) -> Hit { Hit { e, i, f: Fact { a, v: v.clone(), t, add: true } } }
+
+priv fn read_all(k: str, by_entity: bool) -> (Hit, Option<(u64, u64)>) {
+    let r = Reading { k, at: 0 }
+    let h = read_key(mut r, by_entity)
+    let end: Option<(u64, u64)> = if r.at < k.len() { .Some((next_number(mut r), next_number(mut r))) } else { .None }
+    assert r.at == k.len()
+    (move h, end)
+}
+
+test "the order of keys is the order of values, and each key is read as what was written" {
+    for values in ladder() {
+        for i in 0..values.len() {
+            for (e, a, t, n) in [(1u64, 0u64, 1u64, 0u64), (127, 127, 127, 63), (128, 128, 128, 64), (std.u64.MAX, 300, std.u64.MAX, 1_000_000)] {
+                let h = fact_of(e, a, values[i], t, n)
+                let (x, y) = both_keys(h, .None)
+                assert read_all(x, true) == (h.clone(), .None) && read_all(y, false) == (h.clone(), .None)
+                let (p, q) = both_keys(h, .Some((t, n)))
+                assert read_all(p, true) == (h.clone(), .Some((t, n))) && read_all(q, false) == (h.clone(), .Some((t, n))) && p.starts_with(x) && q.starts_with(y)
+                assert x.starts_with(of_entity(e, .Some(a), .Some(values[i].clone()))) && x.starts_with(of_entity(e, .None, .None))
+                assert y.starts_with(of_attr(a, .Some(values[i].clone()))) && y.starts_with(of_attr(a, .None))
+            }
+            for j in 0..values.len() {
+                // By the value first, whatever comes after it.
+                let (x, y) = (fact_of(5, 1, values[i], 9, 9), fact_of(5, 1, values[j], 1, 0))
+                let order = std.Ord.cmp(i, j)
+                if values[i] is .Decimal { .. } { assert i == j || both_keys(x, .None).0 != both_keys(y, .None).0 }
+                else if i != j { assert std.Ord.cmp(both_keys(x, .None).0, both_keys(y, .None).0) == order && std.Ord.cmp(both_keys(x, .None).1, both_keys(y, .None).1) == order }
+                assert i == j || !both_keys(x, .None).0.starts_with(of_entity(5, .Some(1), .Some(values[j].clone())))
+            }
+        }
+    }
+    // Then by entity, by transaction and by place.
+    let v = text("x")
+    let steps: Vec<Hit> = [fact_of(1, 1, v, 1, 0), fact_of(1, 1, v, 1, 1), fact_of(1, 1, v, 2, 0), fact_of(1, 1, v, 128, 0), fact_of(1, 1, v, 129, 0), fact_of(2, 1, v, 1, 0), fact_of(128, 1, v, 1, 0), fact_of(16384, 1, v, 1, 0)]
+    for i in 1..steps.len() { assert both_keys(steps[i - 1], .None).0 < both_keys(steps[i], .None).0 && both_keys(steps[i - 1], .None).1 < both_keys(steps[i], .None).1 }
+}

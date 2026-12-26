@@ -235,7 +235,7 @@ priv fn Compiler.source(c: Compiler, name: str, own: Option<u64>, line: u64) -> 
 }
 
 priv fn attr_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
-    if s.list is .Some(_) { fail bad(line, "rows have no attributes: this needs a database") }
+    if s.of is .Rows { .. } { fail bad(line, "rows have no attributes: this needs a database") }
     let name = match f { .Keyword { s: x } => x.clone(), .Text { s: x } => x.clone(), _ => fail bad(line, "an attribute must be named here, such as :user/name") }
     if s.attr_id(name) is .Some(a) { return a }
     fail bad(line, ":$name is not in the schema")
@@ -259,7 +259,7 @@ priv fn entity_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
             if !attr.unique { fail bad(line, ":${attr.name} is not unique, so it can't name an entity") }
             if s.history { fail bad(line, "a lookup ref on a history can mean several entities: use a pattern") }
             let v = constant(s, items[1], .Is { k: attr.kind }, line)?
-            if v.value() is .Some(x) && s.index.get_view(key(a, x)) is .Some(es) { return es[0] }
+            if v.value() is .Some(x) { return having(s, a, x).get_cloned(0) ?? 0 }
             return 0
         },
         _ => (),
@@ -453,7 +453,7 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let items = all.slice(if named { 1 } else { 0 }, all.len())
     let src = c.source(if named { name } else { "" }, own, line)?
     let s: view State = dbs[src]
-    if s.list is .Some(list) { return c.row_pattern(s, list, mut vars, items, src, line)? }
+    if s.of is .Rows { r: list } { return c.row_pattern(s, list, mut vars, items, src, line)? }
     if items.is_empty() || items.len() > 5 { fail bad(line, "a pattern has 1 to 5 places: entity, attribute, value, transaction, operation") }
     if items.len() > 1 && items[1] == (Form.Keyword { s: "db/txInstant" }) {
         if items.len() > 3 { fail bad(line, ":db/txInstant has only a transaction and a time") }
@@ -1402,49 +1402,46 @@ priv fn match_facts(s: State, step: Step, row: Vec<Cell>, mut out: Vec<Vec<Cell>
     let name = value_in(row, a)
     if name is .Text { s: x } { want_a = s.attr_id(x); if want_a is .None { return } }
     let want_v = value_in(row, v)
-    let ents: Vec<u64> = []
-    if value_in(row, e) is .Ref { e: x } { ents.push(x) }
-    else if want_a is .Some(i) {
-        if want_v.value() is .Some(x) { ents = s.index.get_cloned(key(i, x)) ?? [] }
-        else if s.having.get_view(i) is .Some(es) { ents = es.items() }
-    } else if want_v.value() is .Some(x) {
-        for i in 0..s.attrs.len() { if s.index.get_view(key(i, x)) is .Some(es) { ents.append_cloned(es) } }
-    } else { ents = s.rows.keys() }
-    // A history has an entity once for each fact, and it can have a value under several attributes.
-    if s.history || want_a is .None { ents.sort(); ents.dedup() }
+    let v_known = want_v.value()
+    let of_one = value_in(row, e) is .Ref { .. }
+    // Who has the value, with an attribute that isn't known: one after the other.
+    let each = !of_one && want_a is .None && v_known is .Some(_)
     let adds = clause_vars(step, false).any { i => row[i] == .Nil }
-    for x in ents {
-        let .Some(facts) = s.rows.get_view(x) else { continue }
-        for f in facts.view_of() {
-            if want_a is .Some(i) && i != f.a { continue }
-            let val = Cell.of(f.v)
-            if want_v != .Nil && want_v != val { continue }
+    let on = true
+    for i in 0..(if each { s.attrs.len() } else { 1 }) {
+        let prefix = if value_in(row, e) is .Ref { e: x } { of_entity(x, want_a, v_known) } else if each { of_attr(i, v_known) } else if want_a is .Some(x) { of_attr(x, v_known) } else { "" }
+        scan(s, of_one || prefix.is_empty(), prefix, { move h =>
+            let val = Cell.of(h.f.v)
+            if want_v != .Nil && want_v != val { return true }
             let r = row.clone()
-            let ok = unify(mut r, e, .Ref { e: x }) && (attr is .Some(_) || a is .Any || unify(mut r, a, .Text { s: s.attrs[f.a].name.clone() }))
-                && unify(mut r, v, val) && unify(mut r, t, .Int { n: f.t.to_i64() }) && unify(mut r, op, .Bool { b: f.add })
-            if !ok { continue }
+            let ok = unify(mut r, e, .Ref { e: h.e }) && (attr is .Some(_) || a is .Any || unify(mut r, a, .Text { s: s.attrs[h.f.a].name.clone() }))
+                && unify(mut r, v, val) && unify(mut r, t, .Int { n: h.f.t.to_i64() }) && unify(mut r, op, .Bool { b: h.f.add })
+            if !ok { return true }
             out.push(r)
             // Another match would only give the same row again.
-            if !adds { return }
-        }
+            on = adds
+            on
+        })
+        if !on { return }
     }
 }
 
 priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Vec<Cell>>) {
+    let .Facts { f: facts } = s.of else { return }
     let (from, to): (u64, u64) = if value_in(row, t) is .Int { n } {
-        if n < 1 || n.to_u64() <= s.after || n.to_u64() > s.times.len() { return }
+        if n < 1 || n.to_u64() <= s.after || n.to_u64() > s.t { return }
         (n.to_u64() - 1, n.to_u64())
-    } else { (std.num.min(s.after, s.times.len()), s.times.len()) }
+    } else { (std.num.min(s.after, s.t), s.t) }
     for i in from..to {
         let r = row.clone()
-        if unify(mut r, t, .Int { n: (i + 1).to_i64() }) && unify(mut r, at, .Instant { ms: s.times[i] }) { out.push(r) }
+        if unify(mut r, t, .Int { n: (i + 1).to_i64() }) && unify(mut r, at, .Instant { ms: facts.times[i] }) { out.push(r) }
     }
 }
 
 /// The same for a list of rows.
 priv fn match_rows(s: State, step: Step, row: Vec<Cell>, mut m: Meter, mut out: Vec<Vec<Cell>>) fails { Error } {
     let .Row { src, at, .. } = step else { return }
-    let .Some(list) = s.list else { return }
+    let .Rows { r: list } = s.of else { return }
     let known: Vec<u64> = []
     let want: Vec<Cell> = []
     for i in 0..at.len() { let c = value_in(row, at[i]); if c != .Nil { known.push(i); want.push(c) } }
@@ -1935,7 +1932,7 @@ pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error
     let given: Vec<Given> = []
     let values: Vec<Cell> = []
     // One for each source. That of a database stays empty.
-    let lists: Vec<State> = []
+    let lists: Vec<Rows> = []
     let n_in: u64 = 0
     for x in ins {
         let s = symbol(x)
@@ -1949,10 +1946,7 @@ pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error
         }
         if s.starts_with("$") {
             given.push(.Source { i: lists.len() })
-            let list = empty_state()
-            if from is .None { list.list = .Some(read_rows(v, s)?) }
-            if from is .Some(.Rows { c }) { list.list = .Some(read_rows(c, s)?) }
-            lists.push(move list)
+            lists.push(match from { .None => read_rows(v, s)?, .Some(.Rows { c }) => read_rows(c, s)?, _ => Rows { rows: [], tys: [] } })
             continue
         }
         if s.is_empty() || is_var(s) || s == "_" { given.push(.Value); values.push(v); continue }
@@ -1960,9 +1954,12 @@ pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error
         given.push(if s == "%" { .Rules { defs: read_defs(read_edn(text)?)? } } else { .Pattern { f: read_edn(text)? } })
     }
     if srcs.len() > lists.len() || n_in != inputs.len() { fail bad(1, ":in names ${lists.len()} sources and $n_in inputs, and ${srcs.len()} and ${inputs.len()} are given") }
+    let none: Vec<Attr> = []
+    let states: Vec<State> = []
+    for i in 0..lists.len() { states.push(State { attrs: none.view_of(), of: .Rows { r: lists[i] }, t: 0, after: 0, history: false }) }
     let dbs: Vec<view State> = []
     for i in 0..lists.len() {
-        let list: view State = lists[i]
+        let list: view State = states[i]
         dbs.push(if i < srcs.len() { state_of(srcs[i], list) } else { list })
     }
     let p = compile(f, dbs, given, 1, .None)?

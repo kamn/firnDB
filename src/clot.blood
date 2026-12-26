@@ -99,38 +99,48 @@ pub enum Error {
 @derive(Eq, Show)
 pub struct Fact { pub a: u64, pub v: Value, pub t: u64, pub add: bool }
 
+/// A view of an open database, as it is or as it was. It costs nothing to make, and holds as long as the
+/// database doesn't change.
+@derive(Copy)
 pub struct State {
-    pub attrs: Vec<Attr>,
-    priv rows: Map<u64, Vec<Fact>>,
-    /// Attribute and value to entities: for lookups, uniqueness, and who refers to an entity.
-    priv index: Map<str, Vec<u64>>,
-    /// Attribute to entities.
-    priv having: Map<u64, Set<u64>>,
-    /// When each transaction was made, from transaction 1. Those up to `after` are out of view.
-    priv times: Vec<i64>,
+    pub attrs: [Attr],
+    priv of: Held,
+    /// Facts are in view from after transaction `after` up to `t`.
+    priv t: u64,
     priv after: u64,
     priv history: bool,
-    /// Instead of all this, the rows of a source that is no database.
-    priv list: Option<Rows> = .None,
 }
+
+/// The facts of a database, or the rows of a source that is none.
+@derive(Copy)
+priv enum Held { Facts { f: view Facts }, Rows { r: view Rows } }
 
 /// `since` or `history`: only for queries. "The value" of an attribute isn't in it or isn't one, so it
 /// has none of the lookups of `State`.
+@derive(Copy)
 pub struct Past { priv s: State }
 
-priv fn empty_state() -> State {
-    State { attrs: [], rows: Map.new(), index: Map.new(), having: Map.new(), times: [], after: 0, history: false }
+/// All facts there ever were. A value that changed a million times must not slow down who reads the last
+/// one, so what is true now is apart from what ended.
+priv struct Facts {
+    live: Keys,
+    past: Keys,
+    /// When each transaction was made, from transaction 1.
+    times: Vec<i64>,
+    /// The attributes, and from which transaction on they were so.
+    schemas: Vec<(u64, Vec<Attr>)>,
 }
 
-priv fn key(a: u64, v: Value) -> str {
-    match v {
-        .Int { n } => "$a i$n",
-        .Text { s } => "$a t$s",
-        .Bool { b } => "$a b$b",
-        .Ref { e } => "$a r$e",
-        .Decimal { d } => "$a d$d",
-        .Instant { ms } => "$a m$ms",
-    }
+/// A fact that ended: what it was, and the place of its end in the transaction that did it.
+priv struct Ended { was: Hit, i: u64 }
+
+priv fn no_facts() -> Facts { Facts { live: no_keys(), past: no_keys(), times: [], schemas: [(0, [])] } }
+
+/// The facts right after transaction `t`, with the rules of that time.
+priv fn view_at(s: Facts, t: u64) -> State from { s } {
+    let i = s.schemas.len() - 1
+    while i > 0 && s.schemas[i].0 > t { i -= 1 }
+    State { attrs: s.schemas[i].1.view_of(), of: .Facts { f: s }, t, after: 0, history: false }
 }
 
 priv fn kind_of(v: Value) -> Kind {
@@ -153,73 +163,103 @@ pub fn State.attr_id(s: State, name: str) -> Option<u64> {
     .None
 }
 
-pub fn State.facts(s: State, e: u64) -> Vec<Fact> { s.rows.get_cloned(e) ?? [] }
+/// Calls `f` with each fact in view whose key starts with `prefix`, until it says no.
+priv fn scan(s: State, by_entity: bool, prefix: str, f: (move Hit) -> bool) {
+    let .Facts { f: facts } = s.of else { return }
+    let on = each_key(facts.live, by_entity, prefix, { mut k =>
+        let h = read_key(mut k, by_entity)
+        if s.after < h.f.t && h.f.t <= s.t { f(move h) } else { true }
+    })
+    if !on || (s.t >= facts.times.len() && !s.history) { return }
+    let _ = each_key(facts.past, by_entity, prefix, { mut k =>
+        let h = read_key(mut k, by_entity)
+        let (t, i) = (next_number(mut k), next_number(mut k))
+        if s.history {
+            let end = Hit { e: h.e, i, f: Fact { a: h.f.a, v: h.f.v.clone(), t, add: false } }
+            return f(move h) && f(move end)
+        }
+        if h.f.t <= s.t && t > s.t { f(move h) } else { true }
+    })
+}
+
+priv fn State.any(s: State, by_entity: bool, prefix: str) -> bool {
+    let found = false
+    scan(s, by_entity, prefix, { move _h => found = true; false })
+    found
+}
+
+/// The facts of `e`, or those of one attribute of it, in the order in which they came.
+priv fn State.facts_of(s: State, e: u64, a: Option<u64>) -> Vec<Fact> {
+    let hits: Vec<Hit> = []
+    scan(s, true, of_entity(e, a, .None), { move h => hits.push(move h); true })
+    hits.sort_by { x, y => std.Ord.cmp((x.f.t, x.i), (y.f.t, y.i)) }
+    let out: Vec<Fact> = []
+    for h in move hits { out.push(move h.f) }
+    out
+}
+
+pub fn State.facts(s: State, e: u64) -> Vec<Fact> { s.facts_of(e, .None) }
 
 pub fn State.entities(s: State) -> Vec<u64> {
-    let out: Vec<u64> = s.rows.keys()
+    let out: Vec<u64> = []
+    scan(s, true, "", { move h => if out.is_empty() || out[out.len() - 1] != h.e { out.push(h.e) }; true })
     out.sort()
+    out.dedup()
     out
 }
 
 pub fn State.all(s: State, e: u64, attr: str) -> Vec<Value> {
-    let out: Vec<Value> = []
-    let .Some(a) = s.attr_id(attr) else { return out }
-    for f in s.facts(e) { if f.a == a { out.push(f.v.clone()) } }
-    out
+    let .Some(a) = s.attr_id(attr) else { return [] }
+    s.facts_of(e, .Some(a)).map { f => f.v.clone() }
 }
 
 pub fn State.get(s: State, e: u64, attr: str) -> Option<Value> { s.all(e, attr).get_cloned(0) }
 
-/// The entities whose `attr` is `v`.
+/// The entities whose `attr` is `v`, in order.
 pub fn State.find(s: State, attr: str, v: Value) -> Vec<u64> {
     let .Some(a) = s.attr_id(attr) else { return [] }
-    s.index.get_cloned(key(a, v)) ?? []
+    having(s, a, v)
 }
 
-priv fn State.has(s: State, e: u64, a: u64, v: Value) -> bool {
-    // The shorter of the two lists: one value can have many entities, and one entity many values.
-    let .Some(es) = s.index.get_view(key(a, v)) else { return false }
-    let .Some(row) = s.rows.get_view(e) else { return false }
-    if es.len() < row.len() { es.contains(e) } else { row.any { f => f.a == a && f.v == v } }
+priv fn having(s: State, a: u64, v: Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    scan(s, false, of_attr(a, .Some(v.clone())), { move h => out.push(h.e); true })
+    out.sort()
+    out
 }
 
-/// Puts a fact in the rows and in both indexes.
-priv fn State.put(mut s: State, e: u64, move f: Fact) {
-    s.index.push_entry(key(f.a, f.v), e)
-    let i = s.having.ensure_default(f.a)
-    s.having.with_value_mut(i) { es => let _ = es.insert(e) }
-    s.rows.push_entry(e, move f)
-}
+priv fn hit_of(d: Datom, t: u64, i: u64) -> Hit { Hit { e: d.e, i, f: Fact { a: d.a, v: d.v.clone(), t, add: d.add } } }
 
-/// Puts one datom of transaction `t` in effect. False, with nothing changed, if it does not fit the state.
-priv fn State.apply(mut s: State, d: Datom, t: u64) -> bool {
-    if d.a >= s.attrs.len() || d.e == 0 || s.has(d.e, d.a, d.v) == d.add { return false }
-    if d.add {
-        s.put(d.e, Fact { a: d.a, v: d.v.clone(), t, add: true })
+/// Puts datom `i` of transaction `t` in effect. False, with nothing changed, if it does not fit the facts.
+priv fn Facts.apply(mut s: Facts, d: Datom, t: u64, i: u64, mut ended: Vec<Ended>) -> bool {
+    let attrs: u64 = s.schemas[s.schemas.len() - 1].1.len()
+    if d.a >= attrs || d.e == 0 { return false }
+    let was: Option<Hit> = .None
+    let _ = each_key(s.live, true, of_entity(d.e, .Some(d.a), .Some(d.v.clone())), { mut k => was = .Some(read_key(mut k, true)); false })
+    if was is .Some(h) {
+        if d.add { return false }
+        take_keys(mut s.live, h)
+        ended.push(Ended { was: h.clone(), i })
         return true
     }
-    let k = key(d.a, d.v)
-    let _ = s.rows.modify(d.e) { row => row.retain { f => !(f.a == d.a && f.v == d.v) } }
-    let _ = s.index.modify(k) { es => if (es.find_index { e => e == d.e }) is .Some(i) { let _ = es.swap_remove(i) ?? 0 } }
-    if s.index.get_view(k) is .Some(es) && es.is_empty() { let _ = s.index.remove(k) }
-    let (lost_attr, empty): (bool, bool) = if s.rows.get_view(d.e) is .Some(row) { (!row.any({ f => f.a == d.a }), row.is_empty()) } else { (true, true) }
-    if lost_attr { let _ = s.having.modify(d.a) { es => let _ = es.remove(d.e) } }
-    if empty { let _ = s.rows.remove(d.e) }
-    true
+    if d.add { put_keys(mut s.live, hit_of(d, t, i), .None) }
+    d.add
 }
 
-/// Takes `datoms` out again. `was` is the rows they touched: a fact that comes back is as old as it was.
-priv fn State.undo(mut s: State, datoms: Vec<Datom>, was: Map<u64, Vec<Fact>>) {
-    for i in 0..datoms.len() {
-        let d = datoms[datoms.len() - 1 - i].clone()
-        d.add = !d.add
-        let _ = s.apply(d, 0)
-    }
-    for e in was.keys() { s.rows.insert(e, was.get_cloned(e) ?? []) }
+/// Takes the datoms of transaction `t` out again. A fact that comes back is as old as it was.
+priv fn Facts.undo(mut s: Facts, datoms: Vec<Datom>, t: u64, ended: Vec<Ended>) {
+    for i in 0..datoms.len() { if datoms[i].add { take_keys(mut s.live, hit_of(datoms[i], t, i)) } }
+    for x in ended { put_keys(mut s.live, x.was, .None) }
+}
+
+/// Transaction `t` is there to stay, so what it ended is past.
+priv fn Facts.settle(mut s: Facts, t: u64, at: i64, ended: Vec<Ended>) {
+    s.times.push(at)
+    for x in ended { put_keys(mut s.past, x.was, .Some((t, x.i))) }
 }
 
 /// What is wrong with a schema by itself.
-priv fn check_schema(attrs: Vec<Attr>) -> Vec<Broken> {
+priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
     let out: Vec<Broken> = []
     for i in 0..attrs.len() {
         let a = attrs[i].clone()
@@ -266,10 +306,10 @@ priv fn State.check(s: State, e: u64, mut out: Vec<Broken>) {
             for g in facts { if g.a == f.a { n += 1 } }
             if n > 1 { say.push("has $n values, and one is allowed") }
         }
-        if attr.unique && s.index.get_view(key(f.a, f.v)) is .Some(es) && es.len() > 1 {
+        if attr.unique && s.taken(e, f) {
             say.push("${f.v} is taken")
         }
-        if f.v is .Ref { e: to } && !s.rows.contains(to) { say.push("points to $to, which has no facts") }
+        if f.v is .Ref { e: to } && !s.any(true, of_entity(to, .None, .None)) { say.push("points to $to, which has no facts") }
         for r in attr.rules {
             let ok: bool = match r {
                 .Range { min, max } => if f.v is .Int { n } { min <= n && n <= max } else { false },
@@ -290,6 +330,13 @@ priv fn State.check(s: State, e: u64, mut out: Vec<Broken>) {
     }
 }
 
+/// Whether another entity than `e` has the value of `f` too.
+priv fn State.taken(s: State, e: u64, f: Fact) -> bool {
+    let found = false
+    scan(s, false, of_attr(f.a, .Some(f.v.clone())), { move h => found = h.e != e; !found })
+    found
+}
+
 /// Checks every entity. After any commit this finds nothing.
 pub fn State.check_all(s: State) -> Vec<Broken> {
     let out: Vec<Broken> = check_schema(s.attrs)
@@ -304,12 +351,12 @@ priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> {
     for d in datoms {
         let _ = todo.insert(d.e)
         if d.add { continue }
-        let (kept, empty): (bool, bool) = if s.rows.get_view(d.e) is .Some(row) { (row.any({ f => f.a == d.a }), false) } else { (false, true) }
-        if kept { continue }
+        if s.any(true, of_entity(d.e, .Some(d.a), .None)) { continue }
+        let empty = !s.any(true, of_entity(d.e, .None, .None))
         let lost: Rule = .Target { attr: s.attrs[d.a].name.clone() }
         for a in 0..s.attrs.len() {
             if s.attrs[a].kind == .Ref && (empty || s.attrs[a].rules.contains(lost)) {
-                for from in s.index.get_cloned(key(a, .Ref { e: d.e })) ?? [] { let _ = todo.insert(from) }
+                for from in having(s, a, .Ref { e: d.e }) { let _ = todo.insert(from) }
             }
         }
     }
@@ -325,7 +372,7 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> fails { Error } {
     let adds: Vec<Datom> = []
     let dels: Vec<Datom> = []
     let seen: Map<str, bool> = Map.new()
-    let ones: Map<str, bool> = Map.new()
+    let ones: Set<(u64, u64)> = Set.new()
     for op in ops {
         let (e, name, v, add): (u64, str, Value, bool) = match op {
             .Add { e, attr, v } => (e, attr.clone(), v.clone(), true),
@@ -335,13 +382,13 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> fails { Error } {
             bad.push(Broken { e, attr: name.clone(), why: "is not in the schema" })
             continue
         }
-        let id = "$e ${key(a, v)}"
+        let id = of_entity(e, .Some(a), .Some(v.clone()))
         if seen.lookup(id) is .Some(before) {
             if before != add { bad.push(Broken { e, attr: name.clone(), why: "$v is both added and removed" }) }
             continue
         }
         seen.insert(id.clone(), add)
-        let there = s.has(e, a, v)
+        let there = s.any(true, id)
         if e == 0 {
             bad.push(Broken { e, attr: name.clone(), why: "0 is not an entity" })
         } else if !add {
@@ -349,9 +396,7 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> fails { Error } {
             else { bad.push(Broken { e, attr: name.clone(), why: "$v is not there to remove" }) }
         } else {
             if !s.attrs[a].many {
-                let one = "$e $a"
-                if ones.contains(one) { bad.push(Broken { e, attr: name.clone(), why: "gets two values" }) }
-                ones.insert(move one, true)
+                if !ones.insert((e, a)) { bad.push(Broken { e, attr: name.clone(), why: "gets two values" }) }
             }
             if !there { adds.push(Datom { e, a, v: v.clone(), add }) }
         }
@@ -360,8 +405,8 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> fails { Error } {
     // A new value of a single attribute ends the old one.
     for d in adds {
         if !s.attrs[d.a].many {
-            for f in s.facts(d.e) {
-                if f.a == d.a && !seen.contains("${d.e} ${key(f.a, f.v)}") {
+            for f in s.facts_of(d.e, .Some(d.a)) {
+                if !seen.contains(of_entity(d.e, .Some(f.a), .Some(f.v.clone()))) {
                     dels.push(Datom { e: d.e, a: f.a, v: f.v.clone(), add: false })
                 }
             }
@@ -453,13 +498,13 @@ priv fn read_frame(b: [u8], at: u64, prev: Mark) -> Option<(Tx, Mark)> {
 /// The only writer of its file. The compiler makes you `close` it.
 pub linear struct Db {
     priv fd: std.os.Fd,
-    priv state: State,
+    priv facts: Facts,
     priv log: Vec<Tx>,
     priv mark: Mark,
     priv poisoned: bool,
 }
 
-priv struct Opened { state: State, log: Vec<Tx>, mark: Mark }
+priv struct Opened { facts: Facts, log: Vec<Tx>, mark: Mark }
 
 /// Makes a database. It takes a path where there is nothing, or what a crash in `create` left.
 pub fn Db.create(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(path, true)? }
@@ -476,8 +521,8 @@ priv fn start(path: str, make: bool) -> Db needs { std.sys.Fs } fails { Error } 
         e => fail Error.Io { what: "$e" },
     }
     let o = recover(fd, path, make)?
-    let Opened { state, log, mark } = move o
-    Db { fd: move fd, state: move state, log: move log, mark, poisoned: false }
+    let Opened { facts, log, mark } = move o
+    Db { fd: move fd, facts: move facts, log: move log, mark, poisoned: false }
 }
 
 priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.Fs } fails { Error } {
@@ -504,7 +549,7 @@ priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.
         (.None, .Some(y)) => y,
         (.None, .None) => fail Error.Corrupt { at: 0, why: "not a clot file, or both of its marks are damaged" },
     }
-    let state = empty_state()
+    let facts = no_facts()
     let log: Vec<Tx> = []
     let m = genesis()
     let torn = false
@@ -518,7 +563,7 @@ priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.
             break
         }
         if next.t > best.t + 1 { fail Error.Corrupt { at, why: "the marks are older than the data" } }
-        let fits = state.replay(tx)
+        let fits = facts.replay(tx)
         if !fits { fail Error.Corrupt { at, why: "transaction ${next.t} does not follow from the ones before" } }
         log.push(move tx)
         m = next
@@ -541,20 +586,27 @@ priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.
             std.sys.Fs.sync(fd, .Stable)?
         }
     } catch { e => fail Error.Io { what: "$e" } }
-    Opened { state: move state, log: move log, mark: m }
+    Opened { facts: move facts, log: move log, mark: m }
 }
 
-priv fn State.replay(mut s: State, tx: Tx) -> bool {
-    set_attrs(mut s, tx.attrs)
-    s.times.push(tx.at)
-    for d in tx.datoms { if !s.apply(d, tx.t) { return false } }
+priv fn Facts.replay(mut s: Facts, tx: Tx) -> bool {
+    let _ = s.set_attrs(tx.attrs, tx.t)
+    let ended: Vec<Ended> = []
+    for i in 0..tx.datoms.len() { if !s.apply(tx.datoms[i], tx.t, i, mut ended) { return false } }
+    s.settle(tx.t, tx.at, ended)
     true
 }
 
-priv fn set_attrs(mut s: State, attrs: Vec<Attr>) {
+/// Adds or replaces attributes from transaction `t` on. False if they were so already.
+priv fn Facts.set_attrs(mut s: Facts, attrs: Vec<Attr>, t: u64) -> bool {
+    let old = s.schemas[s.schemas.len() - 1].1.clone()
+    let new = old.clone()
     for a in attrs {
-        if s.attr_id(a.name) is .Some(i) { s.attrs[i] = a.clone() } else { s.attrs.push(a.clone()) }
+        if (new.find_index { b => b.name == a.name }) is .Some(i) { new[i] = a.clone() } else { new.push(a.clone()) }
     }
+    if new == old { return false }
+    s.schemas.push((t, move new))
+    true
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
@@ -568,92 +620,68 @@ pub fn Db.t(db: Db) -> u64 { db.mark.t }
 /// The hash of the whole history. Keep it elsewhere to prove later that nothing was rewritten.
 pub fn Db.root(db: Db) -> [u8; 32] { db.mark.hash }
 
-pub fn Db.now(db: Db) -> view State { db.state }
+pub fn Db.now(db: Db) -> State from { db } { db.as_of(db.mark.t) }
 
 pub fn Db.log(db: Db) -> [Tx] { db.log.view_of() }
 
 /// The database as it was right after transaction `t`, with the rules of that time.
-pub fn Db.as_of(db: Db, t: u64) -> State {
-    // ponytail: replays from the start; keep a State every N transactions when that is slow.
-    let s = empty_state()
-    for tx in db.log { if tx.t <= t { let _ = s.replay(tx) } }
-    s
-}
-
-/// The attributes and the transaction times alone.
-priv fn Db.no_facts(db: Db) -> State {
-    let s = empty_state()
-    s.attrs = db.state.attrs.clone()
-    s.times = db.state.times.clone()
-    s
-}
+pub fn Db.as_of(db: Db, t: u64) -> State from { db } { view_at(db.facts, std.num.min(t, db.mark.t)) }
 
 /// The facts of now that began after transaction `t`.
-pub fn Db.since(db: Db, t: u64) -> Past {
-    let s = db.no_facts()
-    s.after = t
-    for e in db.state.entities() { for f in db.state.facts(e) { if f.t > t { s.put(e, f.clone()) } } }
-    Past { s: move s }
-}
+pub fn Db.since(db: Db, t: u64) -> Past from { db } { Past { s: State { after: t, ..db.now() } } }
 
 /// Every beginning and every end of a fact.
-pub fn Db.history(db: Db) -> Past {
-    let s = db.no_facts()
-    s.history = true
-    for tx in db.log { for d in tx.datoms { s.put(d.e, Fact { a: d.a, v: d.v.clone(), t: tx.t, add: d.add }) } }
-    Past { s: move s }
-}
+pub fn Db.history(db: Db) -> Past from { db } { Past { s: State { history: true, ..db.now() } } }
 
 /// The last transaction made at `at` (milliseconds since 1970) or before, for `as_of` and `since`.
-pub fn Db.t_at(db: Db, at: i64) -> u64 { db.state.times.count { x => x <= at } }
+pub fn Db.t_at(db: Db, at: i64) -> u64 { db.facts.times.count { x => x <= at } }
 
 /// An entity id that no fact in the history uses.
 pub fn Db.fresh(db: Db) -> u64 {
-    // ponytail: reads the whole history; keep the highest id in Db when inserts are slow.
     let top: u64 = 0
-    for tx in db.log { for d in tx.datoms { top = std.num.max(top, d.e) } }
+    for keys in [db.facts.live.by_entity.last_cloned(), db.facts.past.by_entity.last_cloned()] {
+        if keys is .Some(k) { let r = Reading { k, at: 0 }; top = std.num.max(top, next_number(mut r)) }
+    }
     top + 1
 }
 
 /// Adds attributes, or replaces the rules of ones that are there. Refused if a fact of today breaks them.
 pub fn Db.declare(mut db: Db, attrs: Vec<Attr>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
-    let old = db.state.attrs.clone()
+    let t = db.mark.t + 1
     let bad: Vec<Broken> = []
     for i in 0..attrs.len() {
         let name = attrs[i].name.clone()
         for j in 0..i { if attrs[j].name == name { bad.push(Broken { e: 0, attr: name.clone(), why: "is declared twice" }) } }
-        for o in old {
+        for o in db.now().attrs {
             if o.name == name && o.kind != attrs[i].kind { bad.push(Broken { e: 0, attr: name.clone(), why: "is ${o.kind} already" }) }
         }
     }
     if !bad.is_empty() { fail .Rejected { broken: bad } }
-    set_attrs(mut db.state, attrs)
-    let broken = db.state.check_all()
-    if !broken.is_empty() {
-        db.state.attrs = old
-        fail .Rejected { broken }
-    }
-    try { db.commit(attrs.clone(), [])? } catch { e => { db.state.attrs = old; fail e } }
+    let new = db.facts.set_attrs(attrs, t)
+    let broken = view_at(db.facts, t).check_all()
+    try {
+        if !broken.is_empty() { fail Error.Rejected { broken } }
+        db.commit(attrs.clone(), [], [])?
+    } catch { e => { if new { db.facts.schemas.truncate(db.facts.schemas.len() - 1) }; fail e } }
 }
 
 /// Makes all of `ops` true at once, or none. When it returns, they are on the disk.
 pub fn Db.transact(mut db: Db, ops: Vec<Op>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
-    let datoms = db.state.plan(ops)?
+    let datoms = db.now().plan(ops)?
     if datoms.is_empty() { return db.mark.t }
-    let was: Map<u64, Vec<Fact>> = Map.new()
-    for d in datoms { if db.state.rows.contains(d.e) && !was.contains(d.e) { was.insert(d.e, db.state.facts(d.e)) } }
-    for d in datoms { let _ = db.state.apply(d, db.mark.t + 1) }
-    let broken = db.state.check_changed(datoms)
-    if !broken.is_empty() {
-        db.state.undo(datoms, was)
-        fail .Rejected { broken }
-    }
-    try { db.commit([], datoms.clone())? } catch { e => { db.state.undo(datoms, was); fail e } }
+    let t = db.mark.t + 1
+    let ended: Vec<Ended> = []
+    for i in 0..datoms.len() { let _ = db.facts.apply(datoms[i], t, i, mut ended) }
+    let broken = view_at(db.facts, t).check_changed(datoms)
+    try {
+        if !broken.is_empty() { fail Error.Rejected { broken } }
+        db.commit([], datoms.clone(), ended)?
+    } catch { e => { db.facts.undo(datoms, t, ended); fail e } }
 }
 
-priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>) -> u64
+priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, ended: Vec<Ended>) -> u64
     needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let before: i64 = if db.log.is_empty() { 0 } else { db.log[db.log.len() - 1].at }
     let t = db.mark.t + 1
@@ -670,7 +698,7 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>) ->
         std.sys.Fs.sync(db.fd, .Stable)?
     } catch { e => fail Error.CommitUnknown { what: "$e" } }
     db.poisoned = false
-    db.state.times.push(tx.at)
+    db.facts.settle(t, tx.at, ended)
     db.log.push(move tx)
     db.mark = next
     t

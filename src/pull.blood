@@ -11,7 +11,7 @@ priv struct Pick { attr: Option<u64>, back: bool, name: str, limit: u64, default
 priv struct Pattern { all: bool, picks: Vec<Pick> }
 
 priv fn compile_pull(s: State, f: Form, line: u64) -> Pattern fails { Error } {
-    if s.list is .Some(_) { fail bad(line, "(pull) needs a database, and gets rows") }
+    if s.of is .Rows { .. } { fail bad(line, "(pull) needs a database, and gets rows") }
     if s.history { fail bad(line, "(pull) has no meaning on a history: use a pattern") }
     let .Vector { items, line: at } = f else { fail bad(line, "a pull pattern must be a [...]") }
     if items.is_empty() { fail bad(at, "a pull pattern is empty") }
@@ -104,9 +104,7 @@ priv fn pull_pick(s: State, p: Pattern, k: Pick, e: u64, facts: Vec<Fact>, here:
     let .Some(a) = k.attr else { return .None }
     let found: Vec<Cell> = []
     if k.back {
-        let es = s.index.get_cloned(key(a, .Ref { e })) ?? []
-        es.sort()
-        for x in es { found.push(.Ref { e: x }) }
+        for x in having(s, a, .Ref { e }) { found.push(.Ref { e: x }) }
     } else { for f in facts { if f.a == a { found.push(Cell.of(f.v)) } } }
     found.truncate(k.limit)
     spend(mut m, found.len())?
