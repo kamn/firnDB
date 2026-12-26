@@ -129,7 +129,7 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
 | Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order. A filter written before a division protects it |
 | nil as an input | Refused, or matches nothing | An error |
 | `?x .` or `[?x ?y]` with several answers | Takes one of them | An error |
-| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Only the outer query can set it |
+| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Each step counts the rows it finds, and then each answer, or if groups are counted on the way each row that brings a new group or a new value for `count-distinct` and the like. A rule that has to start again gets back what it spent, up to the limit once in all. Only the outer query can set it |
 | `pull` | At most 1,000 values for each attribute | All, unless you give a `:limit` |
 | The same query twice | Rows in any order | The same rows in the same order |
 
@@ -228,14 +228,15 @@ their repair from other replicas: clot **finds** damage, and mends only what it 
 `blood test` takes about half a minute. It cuts the power before and after each write and flush (also while recovering),
 fails each write, flush and read, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
-each commit writes a run. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
+each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
 that tries every value for every variable.
 
 ## Limits
 
 - One process at a time, for reading too.
-- A transaction has to fit in memory, and so do the answer of a query and its rows on the way there: counting a million
-  facts takes about 320 MB. The rest takes some 10 MB, for any number of facts.
+- A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
+  no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
+  `stddev`, the rows are kept: some 200 MB for a million. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
   longer: mostly some 10 ms, and when it merges all runs 0.6 s with 2 million facts and 2.5 s with 10 million.
 - A lookup takes 15 to 40 microseconds. In memory, as in format 1, it was 1 to 8.
