@@ -166,6 +166,8 @@ test "no fewer and no more than a count allows point to an entity" {
         assert declared(mut db, [Attr { name: "score", kind: .Int, rules: [.Count { by: "owns", min: 2, max: .Some(std.u64.MAX) }] }]).contains("e: 1, attr: score, why: breaks Count: at least 2 must point here with owns, and 1 does")
         each_said(mut db, [([add(7, "owns", entity(1))], "")])?
         assert declared(mut db, [Attr { name: "score", kind: .Int, rules: [.Count { by: "owns", min: 2, max: .Some(std.u64.MAX) }] }]) == ""
+        // Two attributes that count the same: each has its say.
+        each_said(mut db, [([add(1, "project", text("a"))], ""), ([del(7, "owns", entity(1))], "1 score breaks Count: at least 2 must point here with owns, and 1 does"), ([add(8, "owns", entity(1))], many.clone())])?
     } }
 }
 

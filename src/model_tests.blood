@@ -129,7 +129,7 @@ priv fn Model.check(s: Model, e: u64, mut out: Vec<Broken>) {
 /// What `of` adds up to for all who point to `to` with `by`, by looking at everyone.
 priv fn Model.slow_total(s: Model, to: u64, of: str, by: str) -> std.bigint.BigInt {
     let sum = big(0)
-    for e in s.entities() { if s.all(e, by).contains(.Ref { e: to }) { for v in s.all(e, of) { sum = sum.add(exact(v)) } } }
+    for e in s.entities() { if s.all(e, by).contains(.Ref { e: to }) { for v in s.all(e, of) { sum = sum.add(match v { .Decimal { d } => scaled(d, MAX_SCALE), .Int { n } => big(n), _ => big(0) }) } } }
     sum
 }
 
