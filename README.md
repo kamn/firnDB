@@ -313,7 +313,8 @@ that tries every value for every variable.
   one of 664 MB.
 - A file is two to four times as large as one of format 1 with the same facts. Unused runs are never cleared away.
 - A damaged run also stops the commits that would merge it, until `reindex`.
-- `declare` checks all facts of the attributes that change, 0.3 s for a million. It takes at most 1,000 reasons to refuse.
+- `declare` checks all facts of the attributes that change, 0.3 s for a million. A `Total` takes longer, some 9 s if a million
+  entities point to those that have one, in 8 MB of memory: declare it before the data. It takes at most 1,000 reasons to refuse.
 - Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
   doesn't know how many facts there are, so a query can be slower than it must be.
 - Nothing can be erased, which matters for personal data.
