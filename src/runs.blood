@@ -371,14 +371,27 @@ priv fn next_raw(mut m: Merged) -> Option<(str, u64)> needs { std.sys.Fs } fails
 
 // ---- Writing ----
 
-/// Writes trees of keys, which must come in order, one after the other from `at` in the file on. Nothing points to a
-/// tree until somebody keeps the link that `finish` gives. `stuck`: a write failed.
-priv struct Writer { fd: view std.os.Fd, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open>, stuck: bool }
+/// Writes trees of keys, which must come in order, one after the other into the pieces of `room`. It is at `at` in piece
+/// `i`, and the last one has no end. `used` is where blocks are. Nothing points to a tree until somebody keeps the link
+/// that `finish` gives. `stuck`: a write failed.
+priv struct Writer { fd: view std.os.Fd, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open>, stuck: bool, room: Vec<Piece>, i: u64, used: Vec<Piece> }
 
 /// The block of one level that isn't full yet. `from` is the key that it gets in the branch above.
 priv struct Open { raw: std.bytes.Bytes, n: u64, from: str, last: str }
 
-priv fn write_run(fd: std.os.Fd, at: u64, limit: u64) -> Writer from { fd } { Writer { fd, at, out: std.bytes.Bytes.new(), limit, last: "", levels: [], stuck: false } }
+priv fn write_run(fd: std.os.Fd, at: u64, limit: u64) -> Writer from { fd } { write_in(fd, [Piece { from: at, to: std.u64.MAX }], limit) }
+
+priv fn write_in(fd: std.os.Fd, room: Vec<Piece>, limit: u64) -> Writer from { fd } {
+    Writer { fd, at: room[0].from, out: std.bytes.Bytes.new(), limit, last: "", levels: [], stuck: false, room: room.clone(), i: 0, used: [] }
+}
+
+/// Makes sure that the next `len` bytes fit where `w` is, and gives their place.
+priv fn place(mut w: Writer, len: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    while w.room[w.i].to - w.at - w.out.len() < len { flush(mut w)?; w.i += 1; w.at = w.room[w.i].from }
+    let at = w.at + w.out.len()
+    add_piece(mut w.used, at, at + len)
+    at
+}
 
 priv fn put_key(mut w: Writer, k: str) needs { std.sys.Fs } fails { Error } {
     if !(w.last < k) { fail Error.Corrupt { at: w.at, why: "keys of an index are out of order: this is a mistake in clot" } }
@@ -452,7 +465,7 @@ priv fn push_varint(mut b: std.bytes.Bytes, n: u64) {
 /// Ends the open block of `level`.
 priv fn end_block(mut w: Writer, level: u64) -> Link needs { std.sys.Fs } fails { Error } {
     let raw = std.mem.replace(mut w.levels[level].raw, std.bytes.Bytes.new())
-    let l = Link { at: w.at + w.out.len(), len: raw.len(), hash: sum_of(raw.view_of()) }
+    let l = Link { at: place(mut w, raw.len())?, len: raw.len(), hash: sum_of(raw.view_of()) }
     w.out.push_bytes(raw.view_of())
     w.levels[level].n = 0
     if w.out.len() > 1_000_000 { flush(mut w)? }

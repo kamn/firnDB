@@ -331,13 +331,13 @@ priv fn raw_of(kind: u8, size: u64) -> std.bytes.Bytes {
     b
 }
 
-priv fn place(at: u64, raw: std.bytes.Bytes) -> Link { Link { at, len: raw.len(), hash: sum_of(raw.view_of()) } }
+priv fn placed(at: u64, raw: std.bytes.Bytes) -> Link { Link { at, len: raw.len(), hash: sum_of(raw.view_of()) } }
 
-priv fn keep_one(mut c: Cache, at: u64, kind: u8, size: u64) { let raw = raw_of(kind, size); let l = place(at, raw); keep(mut c, l, move raw) }
+priv fn keep_one(mut c: Cache, at: u64, kind: u8, size: u64) { let raw = raw_of(kind, size); let l = placed(at, raw); keep(mut c, l, move raw) }
 
 test "the cache drops what nobody asks for, and keeps what everybody does" {
     let one = weight(raw_of(0, 100))
-    let l = place(1, raw_of(0, 100))
+    let l = placed(1, raw_of(0, 100))
     let c = new_cache(4 * one)
     for at in 1..5u64 { keep_one(mut c, at, 0, 100) }
     assert c.sizes[0] == 4 * one && c.lines[0].len() == 4

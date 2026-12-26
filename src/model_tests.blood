@@ -360,7 +360,7 @@ priv fn trial(mut t: std.Tape, mut n: Seen, mut done: Vec<u64>) -> bool needs { 
     let log: Vec<Tx> = []
     old_file("/old.clot")?
     // Nothing is in memory for long, or all is, or something between.
-    let l = Limits { facts: [1u64, 1, 3, 3, 8, 1000][t.pick(6)], cache: [0u64, 1200, 1200, 20000][t.pick(4)], block: [1u64, 100, 300][t.pick(3)], bytes: [900u64, 1_000_000][t.pick(2)] }
+    let l = Limits { facts: [1u64, 1, 3, 3, 8, 1000][t.pick(6)], cache: [0u64, 1200, 1200, 20000][t.pick(4)], block: [1u64, 100, 300][t.pick(3)], bytes: [900u64, 1_000_000][t.pick(2)], merge: [1u64, 500, 3000, 1_000_000][t.pick(4)] }
     let round: u64 = 0
     while round < 14 {
         let db = start("/r.clot", round == 0, l)?
@@ -445,7 +445,7 @@ priv fn assert_same_as_model(seed: u64) needs { std.test.Asserts } {
     proof.assert_ok()
     // All of them have to be common.
     assert done[0] > 500 && done[1] > 500 && done[2] > 250 && done[3] > 5
-    assert n.steps > 450 && n.merges > 150 && n.apart > 25 && n.levels > 3
+    assert n.steps > 450 && n.merges > 150 && n.apart > 15 && n.levels > 3
 }
 
 test "random transactions: the same facts, refusals and past as the model has, in runs and in memory, 1 of 2" { assert_same_as_model(7) }
@@ -494,7 +494,7 @@ test "facts of one transaction can begin and end in it, and what ended is out of
 /// Values of one kind, each above the one before.
 priv fn ladder() -> Vec<Vec<Value>> {
     let ns: Vec<i64> = [std.i64.MIN, std.i64.MIN + 1, -4_611_686_018_427_387_905, -16385, -16384, -129, -128, -127, -2, -1, 0, 1, 127, 128, 129, 16383, 16384, 2_097_151, 2_097_152, 4_611_686_018_427_387_904, std.i64.MAX - 1, std.i64.MAX]
-    let es: Vec<u64> = [1, 2, 127, 128, 16383, 16384, 0x8000_0000_0000_0000, std.u64.MAX]
+    let es: Vec<u64> = [1, 2, 63, 64, 127, 128, 4095, 4096, 16383, 16384, 262_143, 262_144, (1 << 42) - 1, 1 << 42, 1 << 43, 0x8000_0000_0000_0000, std.u64.MAX]
     let texts: Vec<str> = ["", "\u{0}", "\u{0}\u{0}", "\u{0}\u{0}a", "\u{0}\u{1}", "\u{0}a", "\u{0}\u{7f}", "\u{1}", "a", "a\u{0}", "a\u{0}\u{0}", "a\u{0}b", "a\u{0}\u{7f}", "a\u{1}", "aa", "a\u{7f}", "b", "é", "日本", "🩸"]
     let hexes: Vec<str> = ["", "00", "0000", "0001", "00ff", "01", "7f", "80", "8000", "ff", "ffff"]
     let ds: Vec<str> = ["-9223372036854775808", "-1.5", "-0.000000000000000001", "0", "1", "1.5", "15", "0.15", "9.223372036854775807"]
@@ -520,7 +520,7 @@ priv fn read_all(k: str, by_entity: bool) -> (Hit, Option<(u64, u64)>) {
 test "the order of keys is the order of values, and each key is read as what was written" {
     for values in ladder() {
         for i in 0..values.len() {
-            for (e, a, t, n) in [(1u64, 0u64, 1u64, 0u64), (127, 127, 127, 63), (128, 128, 128, 64), (std.u64.MAX, 300, std.u64.MAX, 1_000_000)] {
+            for (e, a, t, n) in [(1u64, 0u64, 1u64, 0u64), (127, 127, 127, 63), (128, 128, 128, 64), (4095, 63, 4096, 64), ((1 << 42) - 1, 64, 1 << 42, 1 << 41), (std.u64.MAX, 300, std.u64.MAX, 1_000_000)] {
                 let h = fact_of(e, a, values[i], t, n)
                 let (x, y) = both_keys(h, .None)
                 assert read_all(x, true) == (h.clone(), .None) && read_all(y, false) == (h.clone(), .None)
