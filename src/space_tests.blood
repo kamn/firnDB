@@ -20,7 +20,7 @@ test "pieces are joined and taken away as sets of bytes are" {
 }
 
 /// A run before each change, and it fits in what is free, or not, or in part. Most merges take several of them.
-priv fn always() -> Limits { Limits { facts: 1, cache: 3000, block: 100, merge: 500 } }
+priv fn always() -> Limits { Limits { facts: 1, cache: 3000, block: 100, merge: 100 } }
 
 /// One more transaction, or by turns one that is refused, which leaves a run without a commit after it. Every fifth has a text that is longer than a block.
 priv fn turn(mut db: Db, i: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
@@ -45,6 +45,13 @@ test "at any time each of the marks alone leads to all facts" {
             let want = answers(db)
             let b = std.sys.Fs.read("/db/c.clot")?
             assert db.verify()?.is_empty() && b.len() == db.mark.end
+            {
+                // Both are whole, and only the count of the list tells which one is newer.
+                std.sys.Fs.write("/d.clot", b)?
+                let same = start("/d.clot", false, always())?
+                defer Db.close(move same)
+                assert same.mark.list == db.mark.list && same.slot == db.slot
+            }
             for slot in [0u64, SLOT] {
                 let c = b.clone()
                 c[slot + 60] = c[slot + 60] ^ 255
@@ -138,6 +145,8 @@ test "a power cut at any write or flush into space that is used again, 4 of 4" {
 
 test "a write, flush or read that fails while space is used again leaves nothing free that isn't" {
     let met: Vec<u64> = [0, 0, 0]
+    // How often it was a part of a large merge that failed, and the handle went on.
+    let halves: u64 = 0
     for kind in 0..3u64 { for at in 80..240u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         turns_setup()?
         let failed: u64 = 0
@@ -148,10 +157,11 @@ test "a write, flush or read that fails while space is used again leaves nothing
             std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
             acked = db.t()
             for i in 0..5u64 {
-                let (free, runs) = (free_in(db), parts_of(db.runs))
+                let (free, runs, going) = (free_in(db), parts_of(db.runs), db.merge.to > 0)
                 let said = try { turn(mut db, i)?; "" } catch { e => "$e" }
                 if said.is_empty() { acked = db.t(); continue }
                 failed += 1
+                if going && kind == 2 { halves += 1 }
                 // Reads go on after that, and find the old runs.
                 if failed == 1 { met[kind] += 1; assert (db.poisoned == (kind < 2)) && (db.mark.t == acked) }
                 if said.starts_with("Error.Io") { assert (free_in(db) == free && parts_of(db.runs) == runs) || kind == 2 }
@@ -165,7 +175,7 @@ test "a write, flush or read that fails while space is used again leaves nothing
         Db.close(move again)
         assert t >= acked && t <= acked + 1 && turns_verify()
     } } }
-    assert met.all { n => n > 50 }
+    assert met.all({ n => n > 50 }) && halves > 20
 }
 
 test "however long the work is, the file stays below the log and two and a half times the runs" {
@@ -267,5 +277,24 @@ test "no commit writes much more than its share of a large merge" {
         // A run of three times as much was made of others, over many commits.
         assert worst < 8 * l.merge && large > 3 * worst && runs < 11 && on > 50
         assert db.verify()?.is_empty()
+    }
+}
+
+test "who opens the file for one run at a time gets few runs too" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let l = Limits { facts: 6, cache: 3000, block: 200, merge: 200 }
+        { let db = start("/q.clot", true, l)?; defer Db.close(move db); let _ = db.declare(schema())? }
+        let (most, cut_short): (u64, u64) = (0, 0)
+        for i in 0..400u64 {
+            let db = start("/q.clot", false, l)?
+            defer Db.close(move db)
+            for j in 0..4u64 { let _ = db.transact([add(1 + i, "task/tag", text("$i $j"))])? }
+            most = std.num.max(most, db.runs.len())
+            if db.merge.to > 0 { cut_short += 1 }
+        }
+        assert cut_short > 100 && most > 10 && most < MANY + 3
+        let db = start("/q.clot", false, l)?
+        defer Db.close(move db)
+        assert db.verify()?.is_empty() && db.now().find("task/tag", text("7 3"))? == [8]
     }
 }

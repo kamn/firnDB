@@ -37,6 +37,9 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 @derive(Copy)
 priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 2048, merge: u64 = 4_000_000 }
 
+/// More runs than there are while a merge goes on.
+const MANY: u64 = 20
+
 // ---- Data and its rules ----
 
 @derive(std.Json, Eq, Show, Copy, Hash)
@@ -1061,8 +1064,10 @@ priv fn write_index(db: Db, room: Vec<Piece>, end: u64, last: bool, log: Option<
     try {
         let most: u64 = if log is .Some(_) { std.u64.MAX } else { db.limits.merge }
         // Its keys are read twice, and are longer than in the file. So it is over after some 50 steps, whatever its size, and
-        // few runs have come in the meantime.
-        let done = g.to == 0 || gather(db, mut g, false, std.num.max(4 * db.limits.merge, length_of(parts_of(db.runs.slice(g.from, g.to))) / 20), mut w)?
+        // few runs have come in the meantime. But who opens the file for a few commits at a time never gets there, and
+        // each run makes a lookup slower. Then it is done at once.
+        let share: u64 = if db.runs.len() > MANY { std.u64.MAX } else { std.num.max(4 * db.limits.merge, length_of(parts_of(db.runs.slice(g.from, g.to))) / 20) }
+        let done = g.to == 0 || gather(db, mut g, false, share, mut w)?
         // Each run that is taken makes it larger. So there are few runs, and a key is written again only a few times.
         let (from, gathered, bytes) = (db.runs.len(), tail_size(db), 0u64)
         while from > g.to && db.runs[from - 1].size <= gathered && length_of(db.runs[from - 1].parts) <= most - bytes {

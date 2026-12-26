@@ -176,13 +176,14 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
 
 ## A file that survives
 
-Facts never change, so the log *is* the database, and nothing that was written is written over, except two small
-marks at the start.
+Facts never change, so the log *is* the database, and it is never written over. Only two small marks at the start are, and
+indexes that nobody needs any more.
 
 Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of log) there first
 moves them to a **run**: sorted keys in the same file, by entity, by attribute and by transaction. A run takes in the ones
-before it that are no larger, so there are few, and what a run took in stays in the file unused. Reads go through a cache of
-2 MB. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
+before it that are no larger, so there are few. A large merge is spread over several commits. The space of what a run took
+in is free for later ones, but only when both marks at the start lead to the new list of runs, so after a crash the older
+one still works. Reads go through a cache of 2 MB. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
 
 - **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. A run is written the same
   way, before the frame. If that fails, the commit isn't there, and the error is `Io`.
@@ -192,12 +193,13 @@ before it that are no larger, so there are few, and what a run took in stays in 
   takes from some milliseconds to half a second, whatever the size of the file. Damage further back is an `Error.Corrupt` for
   who reads it, since each block of a run and each frame has its hash: never a wrong answer. But nobody hears of it until then.
 - **`db.verify()` reads the whole file** and lists what is wrong and where: each damaged mark, transaction and block, and each
-  difference between the log and the runs, which would be a mistake of clot. It changes nothing. Run it before you throw an
-  older backup away: that the file opens is not enough. Runs that were merged into others are not checked, since nobody reads them.
+  difference between the log and the runs, or byte that belongs to nothing or to two things, which would be a mistake of
+  clot. It changes nothing. Run it before you throw an
+  older backup away: that the file opens is not enough. What is free is not checked, since nobody reads it.
 - **`Db.reindex(path)` repairs runs.** It makes all of them again from the log, for a file that doesn't open because its list of
   runs is damaged, or where `verify` found damage in a run. Facts and `root()` stay the same, and after a crash it can be done
-  again. It can't repair the log: if a transaction is damaged it refuses, changes nothing, and you need a backup. The old runs
-  stay in the file unused, so it grows.
+  again. It can't repair the log: if a transaction is damaged it refuses, changes nothing, and you need a backup. The old
+  runs stay until the new ones are whole, so the file can grow. Then their space is free.
 
 ```rust
 fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
@@ -216,7 +218,7 @@ fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
 - **After a failed flush** the handle stops for good, and `CommitUnknown` says that the commit may be there or not.
 - **Frames hold JSON**, so the data can be read without this program.
 - **A file from before runs** (format 1) opens and works as it did: `open` reads and checks all of it, all its facts are in
-  memory, and older versions can still read it. It isn't converted. A new file is format 2, which older versions refuse.
+  memory, and older versions can still read it. It isn't converted. A new file is format 3, which older versions refuse. Format 2 was a trial, and is refused.
   `root()` is the same in both for the same facts. `verify` reads such a file once more, and `reindex` leaves it as it is.
 
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
@@ -226,7 +228,7 @@ their repair from other replicas: clot **finds** damage, and mends only what it 
 ## Tests
 
 `blood test` takes about half a minute. It cuts the power before and after each write and flush (also while recovering),
-fails each write, flush and read, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
+fails each write, flush and read, also where the space of old runs is used again, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
 that tries every value for every variable.
@@ -238,11 +240,12 @@ that tries every value for every variable.
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. The rest takes some 10 MB, for any number of facts.
 - Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes
-  longer: mostly some 10 ms, and when it merges all runs 0.6 s with 2 million facts and 2.5 s with 10 million.
+  longer: mostly some 10 ms, and when it merges large runs up to about 0.2 s. From some 13 million facts on, a large merge
+  does a twentieth in each of these commits, which takes longer.
 - A lookup takes 15 to 40 microseconds. In memory, as in format 1, it was 1 to 8.
-- With 2 million facts `verify` takes 3 s and `reindex` 11 s, in some 15 MB of memory. That `reindex` made a file of 394 MB
-  one of 664 MB.
-- A file is two to four times as large as one of format 1 with the same facts. Unused runs are never cleared away.
+- With 2 million facts `verify` takes 3 s and `reindex` 11 s, in some 15 MB of memory.
+- A file is about one and a half times as large as one of format 1 with the same facts: 177 MB for 2 million. The log is
+  111 MB of that, and the rest stays below two and a half times what is in runs. It never gets shorter.
 - A damaged run also stops the commits that would merge it, until `reindex`.
 - `declare` checks all facts of the attributes that change, 0.3 s for a million. It takes at most 1,000 reasons to refuse.
 - Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
