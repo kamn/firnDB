@@ -34,8 +34,9 @@ priv struct Unpacked { keys: Block, links: Vec<Link> }
 
 // ---- The cache ----
 
-/// A block as it is in the file, and the hash that it was checked against.
-priv struct Slot { raw: std.bytes.Bytes, hash: Sum, used: bool }
+/// A block as it is in the file, and the hash that it was checked against. A search can begin at `starts[i]`, which comes
+/// right after key `i` of `marks`. These are made when somebody asks for the block again, since most are asked for once.
+priv struct Slot { raw: std.bytes.Bytes, hash: Sum, used: bool, marks: Block, starts: Vec<u64> }
 
 /// Blocks that were checked, by their place. The lines have the next one to drop in front: `lines[0]` is of leaves, and
 /// `lines[1]` of branches. `sizes` is about how many bytes each takes, and together never more than `max`.
@@ -43,8 +44,30 @@ priv struct Cache { slots: Map<u64, Slot>, lines: Vec<std.VecDeque<u64>>, sizes:
 
 priv fn new_cache(max: u64) -> Cache { Cache { slots: Map.new(), lines: [std.VecDeque.new(), std.VecDeque.new()], sizes: [0u64; 2], max } }
 
-/// What a block takes in the cache, with its place in the map and the line. macOS adds up to a quarter to it: measured.
-priv fn weight(raw: std.bytes.Bytes) -> u64 { let n = raw.cap(); n + n / 4 + 200 }
+/// What a block takes in the cache, with its marks and its place in the map and the line. macOS adds up to a quarter to it:
+/// measured.
+priv fn weight(raw: std.bytes.Bytes) -> u64 { let n = raw.cap(); n + n / 2 + 200 }
+
+/// Every 16th key of a block and where the next one begins, as long as they take less than an eighth of it.
+priv fn marks_of(b: [u8]) -> (Block, Vec<u64>) {
+    let (text, last) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (ends, starts, at, n): (Vec<u64>, Vec<u64>, u64, u64) = ([], [], 1, 0)
+    while at < b.len {
+        let .Some(x) = entry_at(b, at) else { break }
+        if x.shared > last.len() { break }
+        last.truncate(x.shared)
+        last.push_bytes(b[x.rest..x.end])
+        at = x.end + (if b[0] == 1 { 48 } else { 0 })
+        n += 1
+        if n % 16 > 0 { continue }
+        if text.len() + last.len() + 16 * (ends.len() + 1) > b.len / 8 { break }
+        text.push_bytes(last.view_of())
+        ends.push(text.len())
+        starts.push(at)
+    }
+    let all = try { text.into_str()? } catch { std.Malformed { .. } => return (no_block(), []) }
+    (Block { text: move all, ends: move ends }, starts)
+}
 
 priv fn kind_at(raw: std.bytes.Bytes) -> u64 { if raw.is_empty() || raw.byte(0) == 0 { 0 } else { 1 } }
 
@@ -64,7 +87,7 @@ priv fn keep(mut c: Cache, l: Link, move raw: std.bytes.Bytes) {
     }
     c.sizes[kind] += w
     c.lines[kind].push_back(l.at)
-    c.slots.insert(l.at, Slot { raw: move raw, hash: l.hash, used: false })
+    c.slots.insert(l.at, Slot { raw: move raw, hash: l.hash, used: false, marks: no_block(), starts: [] })
 }
 
 /// Drops the block at a place in the file. It needn't be called when a place gets other bytes: who comes with another hash
@@ -143,6 +166,13 @@ priv fn unpack(b: [u8]) -> Option<Unpacked> {
     .Some(Unpacked { keys: Block { text: move all, ends: move ends }, links: move links })
 }
 
+/// The place of the first key that is not below `k`.
+priv fn lower(b: Block, k: str) -> u64 {
+    let (lo, hi): (u64, u64) = (0, b.ends.len())
+    while lo < hi { let mid = (lo + hi) / 2; if key_at(b, mid) < k { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
 /// What a block says to who looks for the keys from `lo` on that start with `prefix`.
 priv enum Found {
     Miss,
@@ -156,12 +186,15 @@ priv enum Found {
 
 /// Looks in a block without unpacking the keys before `lo`. `same` is how many bytes the last one has in common with `lo`.
 /// One that shares more than that with the last one is on the same side of `lo`.
-priv fn look(b: [u8], lo: str, prefix: str) -> Found {
+priv fn look(b: [u8], lo: str, prefix: str) -> Found { look_after(b, 1, "", lo, prefix) }
+
+/// The same from `start` on, where the key after `before` begins. That one must be below `lo`.
+priv fn look_after(b: [u8], start: u64, before: str, lo: str, prefix: str) -> Found {
     if b.len < 2 || b[0] > 1 { return .Bad }
     let want: [u8] = lo
     // `to` is where the link of the key before is, if there was one.
-    let (at, same, to): (u64, u64, u64) = (1, 0, 0)
     let link: u64 = if b[0] == 1 { 48 } else { 0 }
+    let (at, same, to): (u64, u64, u64) = (start, std.bytes.common_prefix_len(before, lo), if start > 1 { start - link } else { 0 })
     while at < b.len {
         // Most keys are passed here: those on the same side as the last one, and those that are lower in their first byte.
         while b.len - at > 2 && (b[at] | b[at + 1]) < 128 {
@@ -221,7 +254,13 @@ priv fn look_from(b: [u8], at: u64, x: Entry, want: [u8], prefix: str, to: u64) 
 
 priv fn look_up(mut c: Cache, l: Link, lo: str, prefix: str) -> Found {
     let out: Found = .Miss
-    let _ = c.slots.modify(l.at) { s => if s.hash == l.hash { s.used = true; out = look(s.raw.view_of(), lo, prefix) } }
+    let _ = c.slots.modify(l.at) { s =>
+        if s.hash != l.hash { return }
+        if !s.used && s.starts.is_empty() { let (marks, starts) = marks_of(s.raw.view_of()); s.marks = move marks; s.starts = move starts }
+        s.used = true
+        let i = lower(s.marks, lo)
+        out = if i == 0 { look(s.raw.view_of(), lo, prefix) } else { look_after(s.raw.view_of(), s.starts[i - 1], key_at(s.marks, i - 1), lo, prefix) }
+    }
     out
 }
 

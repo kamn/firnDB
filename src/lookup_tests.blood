@@ -53,7 +53,7 @@ priv fn write_with(fd: std.os.Fd, limit: u64, keys: Vec<str>) -> Link needs { st
 }
 
 test "to look in a block as it is in the file gives what its unpacked keys say" {
-    let (branches, leaves, hits): (u64, u64, u64) = (0, 0, 0)
+    let (branches, leaves, hits, marks): (u64, u64, u64, u64) = (0, 0, 0, 0)
     let proof = verify.check(name: "look", seed: 31, trials: 200) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs } {
             try {
@@ -76,6 +76,11 @@ test "to look in a block as it is in the file gives what its unpacked keys say" 
                         let (got, want) = (told_of(look(raw.view_of(), lo, prefix)), looked(n, lo, prefix))
                         if got != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} ${std.text.fmt_quoted(prefix)}: $got\n and not $want"); return false }
                         if !got.starts_with("[]") { hits += 1 }
+                        // The second time a cache begins further on.
+                        let c = new_cache(100_000)
+                        keep(mut c, l, raw.clone())
+                        for _j in 0..2u64 { if told_of(look_up(mut c, l, lo, prefix)) != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} from a mark"); return false } }
+                        let _ = c.slots.modify(l.at) { s => if s.starts.len() > 0 { marks += 1 } }
                     }
                 }
                 true
@@ -83,7 +88,7 @@ test "to look in a block as it is in the file gives what its unpacked keys say" 
         }
     }
     proof.assert_ok()
-    assert branches > 1000 && leaves > 1000 && hits > 5000
+    assert branches > 1000 && leaves > 1000 && hits > 5000 && marks > 2000
 }
 
 test "no bytes make who looks in a block crash" {
@@ -117,6 +122,12 @@ test "blocks are filled up to their limit, and say the same" {
         defer { let _ = Mutex.into_inner(move cache) }
         let w = walk_run(fd, cache, root, "")
         assert read_run(mut w)? == keys && is_sound(cache)
+        // One by one, through branches of so many keys that a search begins at a mark.
+        for i in 0..keys.len() / 13 {
+            let one = walk_run(fd, cache, root, keys[13 * i])
+            assert read_run(mut one)? == [keys[13 * i].clone()]
+        }
+        assert is_sound(cache)
     }
 }
 
