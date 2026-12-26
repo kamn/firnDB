@@ -283,7 +283,7 @@ test "a key that can't be read, or where nobody finds it, is reported and not re
 /// Commits a datom without a question, as a mistake in `transact` could, and puts it in the indexes if it begins a fact.
 priv fn force(mut db: Db, d: Datom) needs { std.sys.Fs } fails { std.sys.IoError } {
     let tx = Tx { t: db.mark.t + 1, at: db.at, attrs: [], datoms: [d.clone()] }
-    let f = frame(db.mark.hash, tx)
+    let f = frame(db.mark.hash, tx, false)
     let next = Mark { t: tx.t, end: db.mark.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..db.mark }
     let _ = std.sys.Fs.write_at(db.fd, db.mark.end, f.view_of())?
     let _ = std.sys.Fs.write_at(db.fd, SLOT - db.slot, bytes_of(next).view_of())?
@@ -364,7 +364,7 @@ priv fn foot_and_torn_frame(mut b: Vec<u8>) { bad_foot(mut b); torn_frame(mut b)
 priv fn foot_and_frame(mut b: Vec<u8>) {
     let best = read_mark(b.view_of(), best_at(b)) ?? genesis(false)
     bad_foot(mut b)
-    b.push_bytes(frame(best.hash, Tx { t: 8, at: 0, attrs: [], datoms: [Datom { e: 1, a: 1, v: text("t7"), add: false }, Datom { e: 1, a: 1, v: text("t8"), add: true }] }).view_of())
+    b.push_bytes(frame(best.hash, Tx { t: 8, at: 0, attrs: [], datoms: [Datom { e: 1, a: 1, v: text("t7"), add: false }, Datom { e: 1, a: 1, v: text("t8"), add: true }] }, false).view_of())
 }
 
 /// A file with seven transactions in several runs and in memory, as `change` makes it.
@@ -499,7 +499,7 @@ test "reindex refuses what it can't repair, and changes nothing" {
         let last = genesis(false)
         for t in 1..9u64 {
             let d = Datom { e: std.num.min(t, 7), a: 0, v: int(t.to_i64() / 8), add: true }
-            let f = frame(last.hash, Tx { t, at: 7, attrs: if t == 1 { percent(9) } else { [] }, datoms: [d.clone(), Datom { e: if t == 8 { 6 } else { t }, a: 0, v: int(5), add: true }] })
+            let f = frame(last.hash, Tx { t, at: 7, attrs: if t == 1 { percent(9) } else { [] }, datoms: [d.clone(), Datom { e: if t == 8 { 6 } else { t }, a: 0, v: int(5), add: true }] }, false)
             raw.push_bytes(f.view_of())
             last = Mark { t, end: last.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..last }
         }
@@ -512,8 +512,9 @@ test "reindex refuses what it can't repair, and changes nothing" {
         cut_setup(tiny(), false)?
         let was = std.sys.Fs.read("/db/c.clot")?
         let best = read_mark(was.view_of(), best_at(was)) ?? genesis(false)
-        let f = frame(hash_at(was.view_of(), was.len() - 32), Tx { t: 4, at: 0, attrs: [], datoms: [Datom { e: 5, a: 1, v: text("aa"), add: true }] })
-        let g = frame(hash_at(was.view_of(), was.len() - 32), Tx { t: 4, at: 0, attrs: [], datoms: [Datom { e: 5, a: 1, v: text("bb"), add: true }] })
+        let tx = Tx { t: 4, at: 0, attrs: [], datoms: [Datom { e: 5, a: 1, v: text("ab"), add: true }] }
+        let f = frame(hash_at(was.view_of(), was.len() - 32), tx, false)
+        let g = another(hash_at(was.view_of(), was.len() - 32), tx, f.len())
         assert was.len() == best.end && f.len() == g.len()
         let marks = bytes_of(Mark { t: 4, end: best.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..best })
         for i in 0..marks.len() { was[i] = marks.byte(i); was[SLOT + i] = marks.byte(i) }

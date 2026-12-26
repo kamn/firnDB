@@ -2,7 +2,7 @@
 /// Queries are in query.blood and pull.blood, decimals and instants in number.blood, uuids and bytes in ids.blood.
 ///
 /// File: two 4 KiB slots, then frames, and runs between them. A frame is `len:u64 | hash of the frame before |
-/// JSON of a Tx | BLAKE3 of all that`. A slot has a mark: "every frame up to here was acknowledged". A commit
+/// JSON of a Tx, as a frame of zstd | BLAKE3 of all that`. A slot has a mark: "every frame up to here was acknowledged". A commit
 /// writes the frame, flushes, writes the older mark, flushes. So a bad frame before that mark is damage (refused),
 /// and one after it is a commit nobody was told about (cut off).
 ///
@@ -13,7 +13,8 @@
 /// It goes where older runs were that nobody needs any more (space.blood), and the rest of it, or all, to the end of the
 /// file. That part begins with `len:u64 with the top bit set`, to tell a whole one from a torn one after a crash.
 ///
-/// A file of format 1 has no runs, and never gets one: all its facts are in memory, and older versions can read it.
+/// A file of format 1 has no runs, and never gets one: all its facts are in memory, and older versions can read it. The
+/// JSON in it isn't compressed.
 namespace clot
 
 const SLOT: u64 = 4096
@@ -21,12 +22,10 @@ const DATA: u64 = 8192
 const FRAME_EXTRA: u64 = 72
 const FOOT_EXTRA: u64 = 40
 const OLD_MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", format 1
-/// Runs had another form in it, and nothing in clot reads that any more.
-const TRIAL_MAGIC: u64 = 0x0000_0002_746f_6c63
-const MAGIC: u64 = 0x0000_0003_746f_6c63
+const MAGIC: u64 = 0x0000_0004_746f_6c63
 const IS_RUN: u64 = 0x8000_0000_0000_0000
 
-/// How much is in memory. After so many facts or bytes of frames, the next commit writes a run first. `cache` is for
+/// How much is in memory. After so many facts or bytes of values, the next commit writes a run first. `cache` is for
 /// blocks of runs, and `block` is about how long one is in the file. Tests set them low.
 ///
 /// Measured with 2 and 10 million facts. Fewer facts make a load a third slower, and ten times as many take 80 MB more
@@ -158,9 +157,9 @@ pub struct Past { priv s: State }
 
 /// The facts of the last transactions. A value that changed a million times must not slow down who reads the last
 /// one, so what is true now is apart from what ended.
-priv struct Tail { live: Keys, past: Keys, txs: std.BTreeSet<str> }
+priv struct Tail { live: Keys, past: Keys, txs: std.BTreeSet<str>, bytes: u64 }
 
-priv fn no_tail() -> Tail { Tail { live: no_keys(), past: no_keys(), txs: std.BTreeSet.new() } }
+priv fn no_tail() -> Tail { Tail { live: no_keys(), past: no_keys(), txs: std.BTreeSet.new(), bytes: 0 } }
 
 /// The attributes, and from which transaction on they were so.
 @derive(std.Json)
@@ -341,7 +340,11 @@ priv fn Db.undo(mut db: Db, datoms: Vec<Datom>, t: u64, ended: Vec<Ended>) {
 /// The transaction of `frame`, which `next` marks, is there to stay. So what it ended is past.
 priv fn Db.settle(mut db: Db, tx: Tx, ended: Vec<Ended>, next: Mark) {
     for x in ended { if x.was.f.t > db.covered { put_keys(mut db.tail.past, x.was, .Some((tx.t, x.i))) } }
-    for d in tx.datoms { db.top = std.num.max(db.top, d.e) }
+    for d in tx.datoms {
+        db.top = std.num.max(db.top, d.e)
+        // About as long as it is in JSON. The frame can be much shorter than what it brings into memory.
+        db.tail.bytes += 50 + (match d.v { .Text { s } => s.len(), .Bytes { b } => b.hex.len(), _ => 0 })
+    }
     db.at = tx.at
     let _ = db.tail.txs.insert(spot_key(Spot { t: tx.t, at: tx.at, from: db.mark.end, len: next.end - db.mark.end, hash: four(next.hash) }))
     db.mark = next.clone()
@@ -585,6 +588,12 @@ priv fn read_mark(b: [u8], at: u64) -> Option<Mark> {
     .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, list: if old { 0 } else { u64_at(b, at + 104) }, old })
 }
 
+/// Runs had another form in format 2, and frames in format 3. Both were trials, and nothing in clot reads them any more.
+priv fn trial_of(marks: [u8]) -> Option<u64> {
+    for at in [0u64, SLOT] { let n = u64_at(marks, at); if n & 0xffff_ffff == MAGIC & 0xffff_ffff && (n >> 32 == 2 || n >> 32 == 3) { return .Some(n >> 32) } }
+    .None
+}
+
 priv fn no_foot() -> Link { Link { at: 0, len: 0, hash: Sum { b: [0u8; 32] } } }
 
 priv fn genesis(old: bool) -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32], foot: no_foot(), list: 0, old } }
@@ -606,12 +615,13 @@ priv fn is_unborn(b: [u8], old: bool) -> bool {
     true
 }
 
-priv fn frame(prev: [u8; 32], tx: Tx) -> std.bytes.Bytes {
-    let json = std.json.encode<Tx>(tx)
+priv fn frame(prev: [u8; 32], tx: Tx, old: bool) -> std.bytes.Bytes {
+    let json = std.bytes.of_str(std.json.encode<Tx>(tx))
+    let raw = if old { json } else { std.compress.zstd.compress(json.view_of()) }
     let b = std.bytes.Bytes.new()
-    b.push_u64_le(json.len())
+    b.push_u64_le(raw.len())
     b.push_bytes(prev)
-    b.push_str(json)
+    b.push_bytes(raw.view_of())
     let h = std.hash.blake3(b.view_of())
     b.push_bytes(h)
     b
@@ -625,7 +635,9 @@ priv fn read_frame(b: [u8], prev: Mark) -> Option<(Tx, Mark)> {
     let sum = 40 + len
     let hash = hash_at(b, sum)
     if std.hash.blake3(b[0..sum]) != hash { return .None }
-    let tx = try { std.json.decode_bytes<Tx>(b[40..sum])? } catch { std.json.Bad { .. } => return .None }
+    // Only what has the right hash is unpacked.
+    let json = if prev.old { b[40..sum].to_vec() } else { let .Ok(x) = (try std.compress.zstd.decompress(b[40..sum], 1 << 40)) else { return .None }; x }
+    let tx = try { std.json.decode_bytes<Tx>(json.view_of())? } catch { std.json.Bad { .. } => return .None }
     if tx.t != prev.t + 1 { return .None }
     .Some((move tx, Mark { t: prev.t + 1, end: prev.end + sum + 32, hash, ..prev }))
 }
@@ -689,11 +701,10 @@ priv fn end_of_run(mut p: Part, fd: std.os.Fd, at: u64, size: u64) -> Option<u64
 pub linear struct Db {
     priv fd: std.os.Fd,
     priv cache: Mutex<Cache>,
-    /// The facts up to transaction `covered`, and those after it. Their frames begin at `start`.
+    /// The facts up to transaction `covered`, and those after it.
     priv runs: Vec<Run>,
     priv tail: Tail,
     priv covered: u64,
-    priv start: u64,
     /// As in the last list of runs. `lists` is which list each mark leads to.
     priv free: Vec<Piece>,
     priv reach: u64,
@@ -735,7 +746,7 @@ priv fn start(path: str, make: bool, limits: Limits) -> Db needs { std.sys.Fs } 
 priv fn start_as(path: str, make: bool, again: bool, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(path, if make { .ReadWriteCreate } else { .ReadWrite })? } catch { e => fail Error.Io { what: "$e" } }
     let db = Db {
-        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, start: DATA, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }],
+        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }],
         at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false,
     }
     errdefer Db.close(move db)
@@ -775,7 +786,7 @@ priv fn Db.recover(mut db: Db, path: str, make: bool, again: bool) needs { std.s
         (.Some(x), .Some(y)) => if x.t == y.t && x.list == y.list { (x, (x.t + 1) % 2) } else if (x.t, x.list) > (y.t, y.list) { (x, 1) } else { (y, 0) },
         (.Some(x), .None) => (x, 1),
         (.None, .Some(y)) => (y, 0),
-        (.None, .None) => fail Error.Corrupt { at: 0, why: if marks.len() == DATA && (u64_at(marks.view_of(), 0) == TRIAL_MAGIC || u64_at(marks.view_of(), SLOT) == TRIAL_MAGIC) { "the file is of format 2, which this version of clot can't read" } else { "not a clot file, or both of its marks are damaged" } },
+        (.None, .None) => fail Error.Corrupt { at: 0, why: if marks.len() == DATA && trial_of(marks.view_of()) is .Some(n) { "the file is of format $n, which this version of clot can't read" } else { "not a clot file, or both of its marks are damaged" } },
     }
     db.slot = other * SLOT
     if size < best.end { fail Error.Corrupt { at: size, why: "the file ends before transaction ${best.t} does" } }
@@ -864,7 +875,6 @@ priv fn Db.replay(mut db: Db, last: Mark, mut stuck: bool) -> Mark needs { std.s
         if done { return Mark { list: last.list + 1, ..s.mark } }
         room = join(without(room, parts_of(s.runs)), s.dead)
         db.go_to(move s)
-        db.start = db.mark.end
     }
 }
 
@@ -880,8 +890,7 @@ priv fn Db.stand_on(mut db: Db, best: Mark) needs { std.sys.Fs } fails { Error }
     let l = best.foot
     let f = read_foot(db.fd, l)?
     // The log goes on behind the list, or where it was if the list is in front of that.
-    db.start = std.num.max(f.reach, l.at + l.len + FOOT_EXTRA)
-    db.mark = Mark { t: f.t, end: db.start, hash: f.hash.b, ..best }
+    db.mark = Mark { t: f.t, end: std.num.max(f.reach, l.at + l.len + FOOT_EXTRA), hash: f.hash.b, ..best }
     let Foot { t, at, top, schemas, runs, free, reach, .. } = move f
     db.free = move free
     db.reach = reach
@@ -1016,7 +1025,7 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, en
     needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let t = db.mark.t + 1
     let tx = Tx { t, at: std.num.max(db.at, std.sys.Clock.wall().ns / 1_000_000), attrs: move attrs, datoms: move datoms }
-    let f = frame(db.mark.hash, tx)
+    let f = frame(db.mark.hash, tx, db.mark.old)
     let next = Mark { t, end: db.mark.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..db.mark }
     // After a failed flush the system may drop the bytes and report success the next time, so this
     // handle never writes again.
@@ -1047,7 +1056,6 @@ priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
     } }
     db.write_mark(s.mark)?
     db.poisoned = false
-    db.start = s.mark.end
     db.mark = s.mark.clone()
     db.go_to(move s)
 }
@@ -1071,7 +1079,7 @@ priv fn Db.go_to(mut db: Db, move s: Moved) {
 
 priv fn tail_size(db: Db) -> u64 { db.tail.live.by_entity.len() + db.tail.past.by_entity.len() + db.tail.txs.len() }
 
-priv fn is_full(db: Db) -> bool { tail_size(db) >= db.limits.facts || db.mark.end - db.start >= db.limits.bytes }
+priv fn is_full(db: Db) -> bool { tail_size(db) >= db.limits.facts || db.tail.bytes >= db.limits.bytes }
 
 priv fn ends_alone(k: str, by_entity: bool) -> bool { let r = Reading { k, at: 0 }; let _ = read_key(mut r, by_entity); r.at < k.len() }
 

@@ -345,7 +345,7 @@ test "a decimal in a file that is not in its one form is still one value" {
         let long: Value = .Decimal { d: Decimal { digits: 1500, scale: 3 } }
         let attrs: Vec<Attr> = [Attr { name: "d", kind: .Decimal, many: true }]
         let once = new_file(true)
-        once.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs: attrs.clone(), datoms: [Datom { e: 1, a: 0, v: long.clone(), add: true }] }).view_of())
+        once.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs: attrs.clone(), datoms: [Datom { e: 1, a: 0, v: long.clone(), add: true }] }, true).view_of())
         std.sys.Fs.write("/d.clot", once.view_of().to_vec())?
         {
             let db = Db.open("/d.clot")?
@@ -353,7 +353,7 @@ test "a decimal in a file that is not in its one form is still one value" {
             assert db.now().get(1, "d")? == .Some(dec("1.5")) && db.now().find("d", dec("1.5"))? == [1]
         }
         let twice = new_file(true)
-        twice.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs, datoms: [Datom { e: 1, a: 0, v: long, add: true }, Datom { e: 1, a: 0, v: dec("1.5"), add: true }] }).view_of())
+        twice.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs, datoms: [Datom { e: 1, a: 0, v: long, add: true }, Datom { e: 1, a: 0, v: dec("1.5"), add: true }] }, true).view_of())
         std.sys.Fs.write("/d.clot", twice.view_of().to_vec())?
         assert (try { let x = Db.open("/d.clot")?; Db.close(move x); "" } catch { e => "$e" }).contains("Corrupt")
         for bad in ["1.5", "\"x\"", "\"0.0000000000000000001\"", "null"] { assert (try { let _ = std.json.decode<Decimal>(bad)?; "" } catch { e => "$e" }).contains("Bad") }
@@ -373,7 +373,9 @@ test "old facts and rules are written as they always were" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let was = ""
         {
-            let db = Db.create("/a.clot")?
+            // In format 1, where the root covers the JSON as it is.
+            old_file("/a.clot")?
+            let db = Db.open("/a.clot")?
             defer Db.close(move db)
             first_version(mut db)?
             was = dump(db.now())?
@@ -533,7 +535,7 @@ priv layer Unflushed: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs }
         let b = std.sys.Fs.read("/db/c.clot")?
         let best = read_mark(b.view_of(), SLOT) ?? genesis(true)
         let v: Vec<Datom> = [Datom { e: 1, a: 1, v: text("t3"), add: false }, Datom { e: 1, a: 1, v: text("t4"), add: true }]
-        let f = frame(best.hash, Tx { t: 4, at: 0, attrs: [], datoms: v })
+        let f = frame(best.hash, Tx { t: 4, at: 0, attrs: [], datoms: v }, false)
         let fd = std.sys.Fs.open("/db/c.clot", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         let _ = std.sys.Fs.write_at(fd, best.end, f.view_of())?
@@ -665,12 +667,14 @@ test "damage to any byte, and any cut, is repaired or reported: never other data
         two[good.len() - 1] = two[good.len() - 1] ^ 1
         assert damaged(two, want, "a mark and its frame")?
         assert damaged(std.bytes.of_str("Dear diary"), want, "another file")?
-        // Runs were of another form in it.
-        let trial = good.clone()
-        trial[4] = 2
-        trial[SLOT + 4] = 2
-        std.sys.Fs.write("/d.clot", trial)?
-        assert (try { let db = Db.open("/d.clot")?; Db.close(move db); "" } catch { e => "$e" }).contains("format 2, which this version")
-        assert reindex_said("/d.clot", Limits {}).contains("format 2, which this version") && std.sys.Fs.read("/d.clot")? == trial
+        // Runs or frames were of another form in them.
+        for n in [2u8, 3] {
+            let trial = good.clone()
+            trial[4] = n
+            trial[SLOT + 4] = n
+            std.sys.Fs.write("/d.clot", trial)?
+            assert (try { let db = Db.open("/d.clot")?; Db.close(move db); "" } catch { e => "$e" }).contains("format $n, which this version")
+            assert reindex_said("/d.clot", Limits {}).contains("format $n, which this version") && std.sys.Fs.read("/d.clot")? == trial
+        }
     } }
 }

@@ -179,7 +179,7 @@ test "transactions between two times" {
         let frames = std.bytes.Bytes.new()
         let last = genesis(false).hash
         for i in 0..4u64 {
-            let f = frame(last, Tx { t: i + 1, at: [10i64, 20, 20, 30][i], attrs: if i == 0 { [Attr { name: "n", kind: .Int }] } else { [] }, datoms: [Datom { e: i + 1, a: 0, v: int(1), add: true }] })
+            let f = frame(last, Tx { t: i + 1, at: [10i64, 20, 20, 30][i], attrs: if i == 0 { [Attr { name: "n", kind: .Int }] } else { [] }, datoms: [Datom { e: i + 1, a: 0, v: int(1), add: true }] }, false)
             last = hash_at(f.view_of(), f.len() - 32)
             frames.push_bytes(f.view_of())
             if i < 2 { continue }

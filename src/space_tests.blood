@@ -299,3 +299,22 @@ test "who opens the file for one run at a time gets few runs too" {
         assert db.verify()?.is_empty() && db.now().find("task/tag", text("7 3"))? == [8]
     }
 }
+
+test "the log is JSON in frames of zstd, and what is in memory counts as long as it is unpacked" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/z.clot", true, Limits { bytes: 100_000 })?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "note", kind: .Text }])?
+        let many: Vec<Op> = []
+        for e in 1..201u64 { many.push(add(e, "note", text("the same words for number $e"))) }
+        let t = db.transact(many)?
+        let spot = spot_of(db, t)?
+        let raw = std.sys.Fs.read("/z.clot")?
+        let json = std.compress.zstd.decompress(raw.slice(spot.from + 40, spot.from + spot.len - 32), 1_000_000)?
+        let .Some(tx) = db.tx(t)? else { fail Error.Exists }
+        assert std.json.decode_bytes<Tx>(json)? == tx && tx.datoms.len() == 200 && spot.len * 10 < json.len()
+        // A text of 40 KB that packs into a few bytes: after three of them they go to a run.
+        for e in 1..5u64 { let _ = db.transact([add(300 + e, "note", text("$e".repeat(40_000)))])?; assert db.tail.bytes < 150_000 }
+        assert !db.runs.is_empty() && db.verify()?.is_empty()
+    }
+}

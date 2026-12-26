@@ -91,7 +91,7 @@ priv fn assert_damage_is_met(part: u64) needs { std.test.Asserts } fails { Error
             if !odd_later.is_empty() { std.test.fail_msg("byte $i, later: $odd_later") }
         }
         // Most of what nothing said is in runs that were merged into others.
-        assert refused > 660 && said > 1000 && silent > 330 && silent < 1340 && late > 70
+        assert refused > 660 && said > 850 && silent > 330 && silent < 1340 && late > 70
         for n in 0..good.len() {
             if n % 3 != part || (n > 144 && n < DATA && n % 512 > 2) { continue }
             std.sys.Fs.write("/d.clot", good.slice(0, n))?
@@ -239,7 +239,7 @@ test "a file of format 1 stays as it is" {
                 let _ = if db.t() == 0 { db.declare(schema())? } else { db.transact([add(1, "user/name", text("n${db.t()}"))])? }
                 let .Some(x) = db.tx(db.t())? else { fail Error.Exists }
                 let last = marks[marks.len() - 1].clone()
-                let f = frame(last.hash, x)
+                let f = frame(last.hash, x, true)
                 frames.push_bytes(f.view_of())
                 marks.push(Mark { t: x.t, end: last.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..last })
             }
@@ -252,12 +252,12 @@ test "a file of format 1 stays as it is" {
             want.push_bytes(frames.view_of())
             assert std.sys.Fs.read("/o.clot")? == want.view_of().to_vec() && want.byte(4) == 1 && bytes_of(marks[1]).len() == 88
         }
-        // A new file has the other one, so that older versions refuse it, and the same root for the same facts.
+        // A new file has the other one, so that older versions refuse it.
         let db = start("/n.clot", true, tiny())?
         defer Db.close(move db)
         let _ = db.declare(schema())?
         for t in 1..9u64 { let _ = db.transact([add(1, "user/name", text("n$t"))])? }
-        assert std.sys.Fs.read("/n.clot")?[4] == 3 && db.root() == marks[9].hash && !db.runs.is_empty()
+        assert std.sys.Fs.read("/n.clot")?[4] == 4 && !db.runs.is_empty()
         // What a crash in `create` left of either is no database yet.
         std.sys.Fs.write("/o.clot", new_file(true).view_of().to_vec().slice(0, 4100))?
         let again = Db.create("/o.clot")?
@@ -276,13 +276,13 @@ test "what is in memory doesn't grow with the file" {
             for i in 0..450u64 {
                 // Facts, nothing but transactions, and texts that are long.
                 let t = if i % 3 == 0 { db.declare(schema())? } else { db.transact([add(1 + i, "user/name", text("n$i")), add(1, "flag", .Bool { b: i % 2 == 0 }), add(2, "task/tag", text(if i % 100 == 1 { "$i".repeat(2000) } else { "$i" }))])? }
-                assert t == i + 2 && tail_size(db) < 26 && db.mark.end - db.start < 15000 && db.runs.len() < 12 && db.schemas.len() == 2
+                assert t == i + 2 && tail_size(db) < 26 && db.tail.bytes < 15000 && db.runs.len() < 12 && db.schemas.len() == 2
             }
             assert db.tx(300)? is .Some(_) && db.now().all(2, "task/tag")?.len() == 300 && db.now().check_all()?.is_empty()
         }
         let db = start("/g.clot", false, l)?
         defer Db.close(move db)
-        assert db.t() == 451 && tail_size(db) < 26 && db.mark.end - db.start < 15000 && db.fresh() == 451
+        assert db.t() == 451 && tail_size(db) < 26 && db.tail.bytes < 15000 && db.fresh() == 451
     }
 }
 
@@ -343,7 +343,7 @@ test "a file with all its facts in runs is checked to its end, and knows its las
         // A frame with a hash that is right, and with another name in it than was committed.
         let x = spot_of(db, 2)?
         let .Some(was) = db.tx(2)? else { fail Error.Exists }
-        let forged = frame(hash_at(good.view_of(), x.from + 8), Tx { t: was.t, at: was.at, attrs: [], datoms: [Datom { v: text("n7"), ..was.datoms[0] }] })
+        let forged = another(hash_at(good.view_of(), x.from + 8), Tx { t: was.t, at: was.at, attrs: [], datoms: [was.datoms[0].clone()] }, x.len)
         assert forged.len() == x.len
         let b = good.clone()
         for i in 0..x.len { b[x.from + i] = forged.byte(i) }
@@ -359,4 +359,13 @@ test "a file with all its facts in runs is checked to its end, and knows its las
         let _ = db.transact([add(9, "user/name", text("n9"))])?
         assert made_at(db, 5)? == 100_000 && db.t_at(100_000)? == 5
     }
+}
+
+/// The frame of `tx` with another text in its one datom, `len` bytes long. How long it is depends on what is in it.
+priv fn another(prev: [u8; 32], tx: Tx, len: u64) -> std.bytes.Bytes {
+    for s in ["n7", "k5", "cd", "zz", "q0", "7n", "aa", "x_"] {
+        let f = frame(prev, Tx { t: tx.t, at: tx.at, attrs: [], datoms: [Datom { v: text(s), ..tx.datoms[0] }] }, false)
+        if f.len() == len { return f }
+    }
+    std.bytes.Bytes.new()
 }

@@ -286,7 +286,7 @@ Blood 0.0.23 has no functions with captures in a struct, so what it needs has to
 Facts never change, so the log *is* the database, and it is never written over. Only two small marks at the start are, and
 indexes that nobody needs any more.
 
-Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of log) there first
+Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of values) there first
 moves them to a **run**: sorted keys in the same file, by entity, by attribute and by transaction. A run takes in the ones
 before it that are no larger, so there are few. A large merge is spread over several commits. The space of what a run took
 in is free for later ones, but only when both marks at the start lead to the new list of runs, so after a crash the older
@@ -324,10 +324,11 @@ fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
 - **Each frame has the BLAKE3 hash of the one before.** `db.root()` stands for the whole history. By default SQLite
   has [no checksums on its pages](https://www.sqlite.org/cksumvfs.html).
 - **After a failed flush** the handle stops for good, and `CommitUnknown` says that the commit may be there or not.
-- **Frames hold JSON**, so the data can be read without this program.
+- **Frames hold JSON, compressed with zstd**, so the data can be read without this program: a frame is its length (8 bytes), the
+  hash of the one before (32), a file of zstd, and its own hash (32). That hash is checked before anything is unpacked.
 - **A file from before runs** (format 1) opens and works as it did: `open` reads and checks all of it, all its facts are in
-  memory, and older versions can still read it. It isn't converted. A new file is format 3, which older versions refuse. Format 2 was a trial, and is refused.
-  `root()` is the same in both for the same facts. `verify` reads such a file once more, and `reindex` leaves it as it is.
+  memory, and older versions can still read it. It isn't converted. A new file is format 4, which older versions refuse. Formats 2 and 3 were trials, and are refused.
+  The JSON in it isn't compressed, so `root()` isn't the same as in a new file with the same facts. `verify` reads such a file once more, and `reindex` leaves it as it is.
 
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
 ([how they do it](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)). What can't be had in one file is
@@ -351,9 +352,10 @@ that tries every value for every variable.
   longer: mostly some 10 ms, and when it merges large runs up to about 0.2 s. From some 13 million facts on, a large merge
   does a twentieth in each of these commits, which takes longer.
 - A lookup takes 5 to 25 microseconds with 2 million facts. In memory, as in format 1, it was 1 to 8.
-- With 2 million facts `verify` takes 3 s and `reindex` 11 s, in some 15 MB of memory.
-- A file is about one and a half times as large as one of format 1 with the same facts: 177 MB for 2 million. The log is
-  111 MB of that, and the rest stays below two and a half times what is in runs. It never gets shorter.
+- With 2 million facts `verify` takes 2 s and `reindex` 11 s, in some 15 MB of memory.
+- 2 million small and regular facts take 68 MB, half as much as in format 1. The log is 3 MB of that, and more if the facts
+  are less alike. The rest stays below two and a half times what is in runs. A file never gets shorter.
+- A commit of one fact has little to compress: it takes some 160 bytes in the log.
 - A damaged run also stops the commits that would merge it, until `reindex`.
 - `declare` checks all facts of the attributes that change, 0.3 s for a million. A `Total` takes longer, some 9 s if a million
   entities point to those that have one, in 8 MB of memory: declare it before the data. It takes at most 1,000 reasons to refuse.

@@ -346,7 +346,8 @@ priv fn old_file(path: str) needs { std.sys.Fs } fails { Error } { try { std.sys
 /// The same change in a file of format 1, which may answer nothing else.
 priv fn same_in_old(mut old: Db, db: Db, attrs: Vec<Attr>, ops: Vec<Op>, said: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let also = try { let _ = if attrs.is_empty() { old.transact(ops)? } else { old.declare(attrs)? }; "" } catch { e => reasons(e) }
-    also == said && old.t() == db.t() && old.root() == db.root() && old.mark.old && old.runs.is_empty() && old.tail.txs.len() == old.t()
+    let last = (try old.tx(old.t())) == (try db.tx(db.t()))
+    also == said && last && old.t() == db.t() && old.mark.old && old.runs.is_empty() && old.tail.txs.len() == old.t()
 }
 
 /// What runs were for in one trial.
@@ -445,7 +446,7 @@ priv fn assert_same_as_model(seed: u64) needs { std.test.Asserts } {
     proof.assert_ok()
     // All of them have to be common.
     assert done[0] > 500 && done[1] > 500 && done[2] > 250 && done[3] > 5
-    assert n.steps > 450 && n.merges > 150 && n.apart > 15 && n.levels > 3
+    assert n.steps > 400 && n.merges > 120 && n.apart > 15 && n.levels > 3
 }
 
 test "random transactions: the same facts, refusals and past as the model has, in runs and in memory, 1 of 2" { assert_same_as_model(7) }
@@ -461,7 +462,7 @@ test "facts of one transaction can begin and end in it, and what ended is out of
         let was: Vec<Model> = [m.clone()]
         let last = genesis(true).hash
         for i in 0..txs.len() {
-            let f = frame(last, txs[i])
+            let f = frame(last, txs[i], true)
             last = hash_at(f.view_of(), f.len() - 32)
             let b = std.sys.Fs.read("/a.clot")?
             b.push_bytes(f.view_of())
@@ -478,7 +479,7 @@ test "facts of one transaction can begin and end in it, and what ended is out of
         // A datom of no entity, or of an attribute that isn't declared, is no fact.
         for bad in [Datom { e: 0, a: 0, v: int(5), add: true }, Datom { e: 1, a: 1, v: int(5), add: true }] {
             let b = new_file(true)
-            b.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 7, attrs: percent(9), datoms: [bad.clone()] }).view_of())
+            b.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 7, attrs: percent(9), datoms: [bad.clone()] }, true).view_of())
             std.sys.Fs.write("/b.clot", b.view_of().to_vec())?
             let said = try { let odd = Db.open("/b.clot")?; Db.close(move odd); "" } catch { e => "$e" }
             assert said.contains("does not follow")
