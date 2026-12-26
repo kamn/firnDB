@@ -163,26 +163,30 @@ priv fn walk(keys: Keys, by_entity: bool, prefix: str) -> Walk from { keys } {
 @derive(Copy)
 priv struct Stop {}
 
-/// The next key, or nothing after the last one. `BTreeSet` can only call back, so this copies some keys at a
-/// time: few at first, since most who ask want one or two.
+/// Whether there is a key at `w.i`. `BTreeSet` can only call back, so this copies some keys at a time:
+/// few at first, since most who ask want one or two.
+priv fn has_key(mut w: Walk) -> bool {
+    if w.i < w.block.ends.len() { return true }
+    if !w.more { return false }
+    let set: view std.BTreeSet<str> = if w.by_entity { w.keys.by_entity } else { w.keys.by_attr }
+    let n = w.block.ends.len()
+    let from: std.Bound<str> = if n == 0 { .Included { value: w.prefix.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
+    let size: u64 = if n == 0 { 4 } else { std.num.min(4 * n, 256) }
+    let b = no_block()
+    w.more = try { set.for_each_range(from, .Unbounded, { k =>
+        if !k.starts_with(w.prefix) { fail Stop {} }
+        b.text.push(k)
+        b.ends.push(b.text.len())
+        if b.ends.len() == size { fail Stop {} }
+    }); false } catch { Stop {} => b.ends.len() == size }
+    w.block = move b
+    w.i = 0
+    !w.block.ends.is_empty()
+}
+
+/// The next key, or nothing after the last one.
 priv fn next_key(mut w: Walk) -> Option<view str> {
-    if w.i == w.block.ends.len() {
-        let set: view std.BTreeSet<str> = if w.by_entity { w.keys.by_entity } else { w.keys.by_attr }
-        if !w.more { return .None }
-        let n = w.block.ends.len()
-        let from: std.Bound<str> = if n == 0 { .Included { value: w.prefix.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
-        let size: u64 = if n == 0 { 4 } else { std.num.min(4 * n, 256) }
-        let b = no_block()
-        w.more = try { set.for_each_range(from, .Unbounded, { k =>
-            if !k.starts_with(w.prefix) { fail Stop {} }
-            b.text.push(k)
-            b.ends.push(b.text.len())
-            if b.ends.len() == size { fail Stop {} }
-        }); false } catch { Stop {} => b.ends.len() == size }
-        w.block = move b
-        w.i = 0
-        if w.block.ends.is_empty() { return .None }
-    }
+    if !has_key(mut w) { return .None }
     w.i += 1
     .Some(key_at(w.block, w.i - 1))
 }

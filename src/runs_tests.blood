@@ -1,0 +1,332 @@
+namespace clot
+
+const FILE: str = "/runs"
+
+/// About four blocks of the size that these tests write.
+const SMALL: u64 = 3000
+
+priv fn open_file() -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.open(FILE, .ReadWriteCreate)? } catch { e => fail Error.Io { what: "$e" } }
+}
+
+priv fn write_all_keys(fd: std.os.Fd, mut at: u64, keys: Vec<str>) -> Option<Link> needs { std.sys.Fs } fails { Error } {
+    let w = write_run(fd, at, 100)
+    for k in keys { put_key(mut w, k)? }
+    let root = finish(mut w)?
+    at = w.at
+    root
+}
+
+priv fn read_run(mut w: RunWalk) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    while has_run_key(mut w)? { out.push(key_at(w.block, w.i).to_owned()); w.i += 1 }
+    out
+}
+
+priv fn starting(keys: Vec<str>, prefix: str) -> Vec<str> { keys.filter { k => k.starts_with(prefix) } }
+
+priv fn at_of(c: Cache, i: u64) -> u64 { if c.line.get(i) is .Some(at) { at.to_owned() } else { 0 } }
+
+/// Whether the cache keeps to its limit and knows what it holds.
+priv fn is_sound(c: Mutex<Cache>) -> bool {
+    c.with({ mut x =>
+        let sum: u64 = 0
+        let here = x.line.len() == x.slots.len()
+        for i in 0..x.line.len() { if x.slots.get_view(at_of(x, i)) is .Some(s) { sum += weight(s.node) } else { here = false } }
+        here && sum == x.size && sum <= x.max
+    })
+}
+
+priv fn random_value(mut t: std.Tape) -> Value {
+    match t.pick(7) {
+        0 => int(t.pick(5).to_i64() - 2),
+        1 => .Ref { e: 1 + t.pick(200) },
+        2 => .Bool { b: t.bool() },
+        3 => dec(["-0.5", "1.5", "10"][t.pick(3)]),
+        // Longer than a block, and alike until the end.
+        4 => text("${"é".repeat(100 + t.pick(3))}${t.pick(3)}"),
+        _ => text(["", "a", "ab", "é", "ê", "日本", "日木", "a\u{0}b"][t.pick(8)]),
+    }
+}
+
+test "a run gives the keys that were written, for any prefix, through a cache of a few blocks" {
+    let deep: u64 = 0
+    let proof = verify.check(name: "run", seed: 21, trials: 150) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            try {
+                let set: Set<str> = Set.new()
+                for _i in 0..t.pick(400) {
+                    let (e, a) = both_keys(fact_of(1 + t.pick(300), t.pick(3), random_value(mut t), 1 + t.pick(200), t.pick(3)), .None)
+                    let _ = set.insert(if t.bool() { e } else { a })
+                }
+                let keys: Vec<str> = set.items()
+                keys.sort()
+                let fd = open_file()?
+                defer std.sys.Fs.close_quiet(move fd)
+                // Another run before it, so that its place is not the start of the file.
+                let at: u64 = 0
+                let _ = write_all_keys(fd, mut at, ["x", "y"])?
+                let root = write_all_keys(fd, mut at, keys)?
+                if keys.is_empty() { return root is .None }
+                let .Some(r) = root else { return false }
+                let cache = Mutex.new(new_cache(SMALL))
+                defer { let _ = Mutex.into_inner(move cache) }
+                let d = Disk { fd, cache }
+                let asks: Vec<str> = ["", "\u{7f}", "\u{1}", "\u{1}\u{1}"]
+                for _i in 0..30u64 {
+                    let k = keys[t.pick(keys.len())].clone()
+                    let n = t.pick(k.len() + 1)
+                    while !k.is_char_boundary(n) { n += 1 }
+                    asks.push(k[0..n].clone())
+                    asks.push("${k[0..n]}\u{1}")
+                    asks.push(k)
+                }
+                for p in asks {
+                    let w = walk_run(d, r, p)
+                    if read_run(mut w)? != starting(keys, p) { std.test.fail_msg("other keys for ${std.text.fmt_quoted(p)}"); return false }
+                    if !is_sound(cache) { std.test.fail_msg("the cache is wrong about itself"); return false }
+                }
+                if keys.len() > 300 { deep += 1 }
+                true
+            } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+        }
+    }
+    proof.assert_ok()
+    assert deep > 10
+}
+
+// ---- Facts that end after they were written ----
+
+/// What a fact is worth to a question: one of the present, of a moment, or all.
+priv fn seen(found: (Hit, Option<(u64, u64)>), at: Option<u64>) -> bool {
+    let .Some(t) = at else { return true }
+    found.0.f.t <= t && (if found.1 is .Some(end) { end.0 > t } else { true })
+}
+
+/// How the end of `h` has to be recorded. `covered` is the last transaction that is in a run. A fact from after it
+/// is only in memory, so it and its end are past now. One from before it stays in its run, and its end stays with what
+/// is live until a merge of runs brings the two together.
+priv fn end_fact(mut live: Keys, mut past: Keys, h: Hit, end: (u64, u64), covered: u64) {
+    if h.f.t <= covered { put_keys(mut live, h, .Some(end)); return }
+    take_keys(mut live, h)
+    put_keys(mut past, h, .Some(end))
+}
+
+test "runs and memory are one set of facts, also when a fact ends after its run was written" {
+    let (apart, twice, runs): (u64, u64, u64) = (0, 0, 0)
+    let proof = verify.check(name: "merged", seed: 22, trials: 120) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            try {
+                let fd = open_file()?
+                defer std.sys.Fs.close_quiet(move fd)
+                let cache = Mutex.new(new_cache(SMALL))
+                defer { let _ = Mutex.into_inner(move cache) }
+                let d = Disk { fd, cache }
+                let all: Vec<(Hit, Option<(u64, u64)>)> = []
+                let (live, past) = (no_keys(), no_keys())
+                // The roots of each order, of what is live and of what is past.
+                let roots: Vec<Vec<Link>> = [[], [], [], []]
+                let (at, covered): (u64, u64) = (0, 0)
+                let last = 10 + t.pick(30)
+                for n in 1..last + 1 {
+                    for i in 0..1 + t.pick(4) {
+                        let h = fact_of(1 + t.pick(5), t.pick(2), random_value(mut t), n, i)
+                        let on = all.find_index { x => x.1 is .None && x.0.e == h.e && x.0.f.a == h.f.a && x.0.f.v == h.f.v }
+                        if on is .Some(j) {
+                            if all[j].0.f.t == n { continue }
+                            let was = all[j].0.clone()
+                            end_fact(mut live, mut past, was, (n, i), covered)
+                            if was.f.t <= covered { apart += 1 }
+                            all[j] = (was, .Some((n, i)))
+                        } else {
+                            put_keys(mut live, h, .None)
+                            all.push((h, .None))
+                        }
+                    }
+                    if t.pick(5) > 0 || n == last { continue }
+                    for x in 0..4u64 {
+                        let half: view Keys = if x < 2 { live } else { past }
+                        let keys = if x % 2 == 0 { half.by_entity.to_vec_cloned() } else { half.by_attr.to_vec_cloned() }
+                        if write_all_keys(fd, mut at, keys)? is .Some(r) { roots[x].push(r); runs += 1 }
+                    }
+                    covered = n
+                    // Sometimes a run is written and the keys are still in memory too, or in the next run.
+                    if t.pick(3) == 0 { twice += 1 } else { live = no_keys(); past = no_keys() }
+                }
+                for by_entity in [true, false] {
+                    let order: Vec<(str, u64)> = []
+                    for j in 0..all.len() { let (e, a) = both_keys(all[j].0, .None); order.push((if by_entity { e } else { a }, j)) }
+                    order.sort()
+                    let o: u64 = if by_entity { 0 } else { 1 }
+                    let asks: Vec<str> = ["", "\u{7f}"]
+                    for _i in 0..8u64 { let x = all[t.pick(all.len())].clone(); asks.push(if by_entity { of_entity(x.0.e, if t.bool() { .Some(x.0.f.a) } else { .None }, .None) } else { of_attr(x.0.f.a, if t.bool() { .Some(x.0.f.v.clone()) } else { .None }) }) }
+                    for p in asks {
+                        for time in [last, last + 1, t.pick(last), t.pick(last), t.pick(last)] {
+                            let when: Option<u64> = if time > last { .None } else { .Some(time) }
+                            let got: Vec<(Hit, Option<(u64, u64)>)> = []
+                            for part in 0..2u64 {
+                                // Who asks for the present doesn't read the past.
+                                if part == 1 && time == last { continue }
+                                let m = merge(d, roots[2 * part + o], if part == 0 { live } else { past }, by_entity, p)
+                                while next_fact(mut m)? is .Some(f) { if seen(f, when) { got.push(f.clone()) } }
+                            }
+                            got.sort_by { x, y => std.Ord.cmp(both_keys(x.0, .None).0, both_keys(y.0, .None).0) }
+                            let want: Vec<(Hit, Option<(u64, u64)>)> = []
+                            for x in order { if x.0.starts_with(p) && seen(all[x.1], when) { want.push(all[x.1].clone()) } }
+                            want.sort_by { x, y => std.Ord.cmp(both_keys(x.0, .None).0, both_keys(y.0, .None).0) }
+                            if got != want { std.test.fail_msg("$when of ${std.text.fmt_quoted(p)}: $got\n and not $want"); return false }
+                        }
+                    }
+                }
+                is_sound(cache)
+            } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+        }
+    }
+    proof.assert_ok()
+    // All of them have to be common.
+    assert apart > 300 && twice > 100 && runs > 1000
+}
+
+// ---- Damage ----
+
+priv fn some_keys(n: u64) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..n { keys.push(both_keys(fact_of(i + 1, i % 3, if i % 20 == 7 { text("é".repeat(80)) } else { int(i.to_i64()) }, 7, i), .None).0.clone()) }
+    keys
+}
+
+/// What a walk says: its keys, or its error.
+priv fn told(d: Disk, r: Link, p: str) -> str needs { std.sys.Fs } { try { let w = walk_run(d, r, p); "${read_run(mut w)?}" } catch { e => "$e" } }
+
+test "each damaged byte of a run is an error for who reads it, and never another answer" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let keys = some_keys(60)
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size: u64 = 0
+        let .Some(r) = write_all_keys(fd, mut size, keys)? else { fail Error.Exists }
+        let one = of_entity(30, .None, .None)
+        let (all, few) = ("$keys", "${starting(keys, one)}")
+        let hurt: u64 = 0
+        for i in 0..size {
+            let cache = Mutex.new(new_cache(SMALL))
+            defer { let _ = Mutex.into_inner(move cache) }
+            let d = Disk { fd, cache }
+            let b = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, i, 1, mut b)?
+            for x in [1u8, 128u8] {
+                let _ = std.sys.Fs.write_at(fd, i, [b.byte(0) ^ x])?
+                assert told(d, r, "").starts_with("Error.Corrupt")
+                let said = told(d, r, one)
+                if said != few { assert said.starts_with("Error.Corrupt"); hurt += 1 }
+                // The damaged block was not kept.
+                let _ = std.sys.Fs.write_at(fd, i, b.view_of())?
+                assert told(d, r, one) == few && told(d, r, "") == all
+                cache.with({ mut c => c = new_cache(SMALL) })
+            }
+        }
+        assert hurt > 0 && hurt < size
+        // A file that was cut, and a link to something else.
+        let cache = Mutex.new(new_cache(SMALL))
+        defer { let _ = Mutex.into_inner(move cache) }
+        let d = Disk { fd, cache }
+        assert told(d, Link { len: r.len + 1, ..r }, "").starts_with("Error.Corrupt") && told(d, Link { at: 0, ..r }, "").starts_with("Error.Corrupt")
+        std.sys.Fs.truncate(fd, size - 1)?
+        assert told(d, r, "").starts_with("Error.Corrupt")
+    }
+}
+
+test "each failed read of a run is an error, and the same walk goes on after it" {
+    let met: u64 = 0
+    for at in 1..200u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let keys = some_keys(60)
+            let fd = open_file()?
+            defer std.sys.Fs.close_quiet(move fd)
+            let size: u64 = 0
+            let .Some(r) = write_all_keys(fd, mut size, keys)? else { fail Error.Exists }
+            let cache = Mutex.new(new_cache(SMALL))
+            defer { let _ = Mutex.into_inner(move cache) }
+            let d = Disk { fd, cache }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+            let w = walk_run(d, r, "")
+            let got: Vec<str> = []
+            let failed: u64 = 0
+            loop {
+                let more = try { has_run_key(mut w)? } catch { Error.Io { .. } => { failed += 1; continue }, e => fail e }
+                if !more { break }
+                got.push(key_at(w.block, w.i).to_owned())
+                w.i += 1
+            }
+            assert got == keys && failed < 2
+            // Through several of them at once: an error, and then all is there for the next one.
+            let .Some(more) = write_all_keys(fd, mut size, [both_keys(fact_of(1000, 0, int(0), 9, 0), .None).0.clone()])? else { fail Error.Exists }
+            let tail = no_keys()
+            put_keys(mut tail, fact_of(2000, 0, int(0), 9, 0), .None)
+            cache.with({ mut c => c = new_cache(SMALL) })
+            let counted: Vec<u64> = []
+            while counted.len() < 2 {
+                let m = merge(d, [r, more], tail, true, "")
+                let n: u64 = 0
+                try { while next_fact(mut m)? is .Some(_) { n += 1 }; counted.push(n) } catch { Error.Io { .. } => { failed += 1 }, e => fail e }
+            }
+            assert counted == [62, 62] && failed < 2
+            met += failed
+        }
+    }
+    assert met > 40 && met < 199
+}
+
+test "a run is written in order, or not at all" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let fd = open_file()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let at: u64 = 5
+        assert write_all_keys(fd, mut at, [])? == .None && at == 5
+        let wrong: Vec<Vec<str>> = [["b", "a"], ["a", "a"], ["ab", "a"]]
+        for keys in wrong {
+            assert (try { let _ = write_all_keys(fd, mut at, keys)?; "" } catch { e => "$e" }).contains("out of order")
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+        assert (try { let _ = write_all_keys(fd, mut at, ["a"])?; "" } catch { e => "$e" }).starts_with("Error.Io")
+    }
+}
+
+test "no bytes make the reader of blocks crash" {
+    let proof = verify.check(name: "unpack", seed: 23, trials: 3000) { mut t =>
+        let b: Vec<u8> = [t.pick(3).to_u8()]
+        for _i in 0..t.pick(120) { b.push(if t.bool() { t.pick(8).to_u8() } else { t.pick(256).to_u8() }) }
+        // What it takes is whole: a key for each end, in the text, and a link for each key of a branch.
+        if unpack(b.view_of()) is .Some(n) {
+            for i in 0..n.keys.ends.len() { let _ = key_at(n.keys, i).len() }
+            return !n.keys.ends.is_empty() && n.links.len() == (if b[0] == 1 { n.keys.ends.len() } else { 0 })
+        }
+        true
+    }
+    proof.assert_ok()
+    // The first key shares nothing, and no key more than there is.
+    assert unpack([0, 1, 1, 97]) is .None && unpack([0, 0, 1, 97, 2, 1, 98]) is .None && unpack([0, 0, 1, 97, 1, 1, 98]) is .Some(_)
+}
+
+// ---- The cache ----
+
+priv fn node_of(size: u64) -> Unpacked { Unpacked { keys: Block { text: "x".repeat(size), ends: [size] }, links: [] } }
+
+test "the cache drops what nobody asks for, and keeps what everybody does" {
+    let one = weight(node_of(100))
+    let c = new_cache(4 * one)
+    for at in 1..5u64 { keep(mut c, at, node_of(100)) }
+    assert c.size == 4 * one && c.line.len() == 4
+    for at in 5..200u64 {
+        assert !(look_up(mut c, 1, "", "") is .Miss)
+        keep(mut c, at, node_of(100))
+        assert c.size == 4 * one && c.slots.contains(1) && c.slots.contains(at)
+    }
+    // The same block again changes nothing, and one that is too large isn't kept.
+    keep(mut c, 1, node_of(50))
+    keep(mut c, 999, node_of(9000))
+    assert c.size == 4 * one && !c.slots.contains(999) && c.slots.contains(1)
+    // A larger one takes the place of several.
+    keep(mut c, 1000, node_of(900))
+    assert c.size == weight(node_of(900)) && c.line.len() == 1 && c.slots.contains(1000)
+}

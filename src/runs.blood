@@ -1,0 +1,296 @@
+/// Sorted runs of keys on the disk, which never change. A run is a tree of blocks:
+///
+///   leaf      0 | for each key: shared, rest: varint | the rest
+///   branch    1 | the same, and for each key: at u64 | len u64 | BLAKE3 of the block of the keys from this one on
+///
+/// `shared` is how many bytes a key has in common with the one before it. The keys of a branch are the
+/// shortest that part its blocks. Who has the link to the root can check every block before it reads a key in
+/// it: the keys of a damaged one could be read as anything.
+namespace clot
+
+/// Where a block is, and the hash that it must have.
+@derive(Copy, Eq, Show)
+priv struct Link { at: u64, len: u64, hash: [u8; 32] }
+
+/// A block, unpacked. A branch has a link for each key, and a leaf has none.
+priv struct Unpacked { keys: Block, links: Vec<Link> }
+
+// ---- The cache ----
+
+priv struct Slot { node: Unpacked, used: bool }
+
+/// Blocks that were checked, by their place. `line` has the next one to drop in front. `size` is about how many
+/// bytes they take, unpacked, and never more than `max`.
+priv struct Cache { slots: Map<u64, Slot>, line: std.VecDeque<u64>, size: u64, max: u64 }
+
+priv fn new_cache(max: u64) -> Cache { Cache { slots: Map.new(), line: std.VecDeque.new(), size: 0, max } }
+
+/// What a block takes in the cache, with its place in the map and the line. Blood asks for memory in powers of two.
+// ponytail: macOS adds a third to larger pieces, so 64 MB of blocks were measured as 91 MB. Lower `max` if it matters.
+priv fn weight(n: Unpacked) -> u64 { room(n.keys.text.len()) + room(8 * n.keys.ends.len()) + room(48 * n.links.len()) + 200 }
+
+priv fn room(bytes: u64) -> u64 { let x: u64 = 32; while x < bytes + 8 { x *= 2 }; if bytes == 0 { 0 } else { x } }
+
+/// Keeps a block. Those in front of the line make room for it, and who was asked for since goes to its end instead.
+priv fn keep(mut c: Cache, at: u64, move n: Unpacked) {
+    let w = weight(n)
+    if w > c.max || c.slots.contains(at) { return }
+    while c.size + w > c.max {
+        let .Some(old) = c.line.pop_front() else { return }
+        let used = false
+        let _ = c.slots.modify(old) { s => used = s.used; s.used = false }
+        if used { c.line.push_back(old); continue }
+        if c.slots.remove(old) is .Some(s) { c.size -= weight(s.node) }
+    }
+    c.size += w
+    c.line.push_back(at)
+    c.slots.insert(at, Slot { node: move n, used: false })
+}
+
+// ---- Reading ----
+
+/// The file that has the runs, and the cache for it.
+@derive(Copy)
+priv struct Disk { fd: view std.os.Fd, cache: view Mutex<Cache> }
+
+priv fn load(d: Disk, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    try { let _ = std.sys.Fs.read_at(d.fd, l.at, l.len, mut raw)? } catch { e => fail Error.Io { what: "$e" } }
+    if raw.len() == l.len && std.hash.blake3(raw.view_of()) == l.hash && unpack(raw.view_of()) is .Some(n) { return n.clone() }
+    fail Error.Corrupt { at: l.at, why: "a block of an index is damaged" }
+}
+
+priv fn unpack(b: [u8]) -> Option<Unpacked> {
+    if b.is_empty() || b[0] > 1 { return .None }
+    let text = std.bytes.Bytes.with_capacity(2 * b.len)
+    let last = std.bytes.Bytes.new()
+    let (ends, links): (Vec<u64>, Vec<Link>) = ([], [])
+    let at: u64 = 1
+    while at < b.len {
+        let .Ok { value: shared, next } = bind.read_uleb128(b, at) else { return .None }
+        let .Ok { value: rest, next: from } = bind.read_uleb128(b, next) else { return .None }
+        if shared > last.len() || rest > b.len - from { return .None }
+        last.truncate(shared)
+        last.push_bytes(b[from..from + rest])
+        text.push_bytes(last.view_of())
+        ends.push(text.len())
+        at = from + rest
+        if b[0] == 1 {
+            if b.len - at < 48 { return .None }
+            links.push(Link { at: u64_at(b, at), len: u64_at(b, at + 8), hash: hash_at(b, at + 16) })
+            at += 48
+        }
+    }
+    if ends.is_empty() { return .None }
+    // Without the space that `text` grew into, so that its weight in the cache is true.
+    let all = try { std.bytes.to_str(text.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(Unpacked { keys: Block { text: move all, ends: move ends }, links: move links })
+}
+
+/// The place of the first key that is not below `k`.
+priv fn lower(b: Block, k: str) -> u64 {
+    let (lo, hi): (u64, u64) = (0, b.ends.len())
+    while lo < hi { let mid = (lo + hi) / 2; if key_at(b, mid) < k { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// What a block says to who looks for the keys from `lo` on that start with `prefix`.
+priv enum Found {
+    Miss,
+    /// Look in this block. `then` is the first key of the one after it.
+    Down { to: Link, then: Option<str> },
+    /// These are in this leaf, and whether the next leaf can have more.
+    Leaf { keys: Block, more: bool },
+}
+
+priv fn look(n: Unpacked, lo: str, prefix: str) -> Found {
+    let i = lower(n.keys, lo)
+    let count = n.keys.ends.len()
+    if !n.links.is_empty() {
+        // The last block that starts at `lo` or before it.
+        let j = if i < count && key_at(n.keys, i) == lo { i } else if i == 0 { 0 } else { i - 1 }
+        return .Down { to: n.links[j], then: if j + 1 < count { .Some(key_at(n.keys, j + 1).to_owned()) } else { .None } }
+    }
+    let j = i
+    if prefix.is_empty() { j = count } else { while j < count && key_at(n.keys, j).starts_with(prefix) { j += 1 } }
+    let out = no_block()
+    if j > i {
+        let from: u64 = if i == 0 { 0 } else { n.keys.ends[i - 1] }
+        let part: view str = n.keys.text[from..n.keys.ends[j - 1]]
+        out.text.push(part)
+        for k in i..j { out.ends.push(n.keys.ends[k] - from) }
+    }
+    .Leaf { keys: out, more: j == count }
+}
+
+priv fn look_up(mut c: Cache, at: u64, lo: str, prefix: str) -> Found {
+    let out: Found = .Miss
+    let _ = c.slots.modify(at) { s => s.used = true; out = look(s.node, lo, prefix) }
+    out
+}
+
+/// Goes through the keys of one run that start with `prefix`, in order. It holds one leaf at a time, and goes down
+/// from the root again for the next one, which begins with `lo`.
+priv struct RunWalk { disk: Disk, root: Link, prefix: str, lo: Option<str>, block: Block, i: u64 }
+
+priv fn walk_run(disk: Disk, root: Link, prefix: str) -> RunWalk from { disk } {
+    RunWalk { disk, root, prefix: prefix.clone(), lo: .Some(prefix.clone()), block: no_block(), i: 0 }
+}
+
+/// Whether there is a key at `w.i`. If it fails nothing has changed, so it can be asked again.
+priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error } {
+    while w.i == w.block.ends.len() {
+        let .Some(lo) = w.lo else { return false }
+        let l = w.root
+        let then: Option<str> = .None
+        loop {
+            let s: Found = w.disk.cache.with({ mut c => look_up(mut c, l.at, lo, w.prefix) })
+            if s is .Miss {
+                // Without the lock, so that nobody waits for the disk of another one.
+                let n = load(w.disk, l)?
+                s = look(n, lo, w.prefix)
+                w.disk.cache.with({ mut c => keep(mut c, l.at, n.clone()) })
+            }
+            if s is .Down { to, then: next } { l = to; if next is .Some(_) { then = next.clone() } }
+            if s is .Leaf { keys, more } {
+                w.block = keys.clone()
+                w.i = 0
+                w.lo = if more && then is .Some(x) && x.starts_with(w.prefix) { then.clone() } else { .None }
+                break
+            }
+        }
+    }
+    true
+}
+
+/// Goes through the facts of several runs and of the keys in memory as if they were one set.
+///
+/// A run can't be changed, so a fact in it that ends later stays there, and its end is a key by itself in a newer
+/// run or in memory. That key starts with the one of the fact, so it is the next one in the order of all.
+priv struct Merged { runs: Vec<RunWalk>, tail: Walk }
+
+priv fn merge(disk: Disk, roots: Vec<Link>, tail: Keys, by_entity: bool, prefix: str) -> Merged from { disk, tail } {
+    let runs: Vec<RunWalk> = []
+    for r in roots { runs.push(walk_run(disk, r, prefix)) }
+    Merged { runs, tail: walk(tail, by_entity, prefix) }
+}
+
+/// The lowest key that is left. Equal ones are one key.
+priv fn lowest(mut m: Merged) -> Option<view str> needs { std.sys.Fs } fails { Error } {
+    let n = m.runs.len()
+    let best: Option<u64> = if has_key(mut m.tail) { .Some(n) } else { .None }
+    for i in 0..n {
+        if !has_run_key(mut m.runs[i])? { continue }
+        if best is .Some(j) && !(head(m, i) < head(m, j)) { continue }
+        best = .Some(i)
+    }
+    if best is .Some(i) { .Some(head(m, i)) } else { .None }
+}
+
+priv fn head(m: Merged, i: u64) -> view str { if i < m.runs.len() { key_at(m.runs[i].block, m.runs[i].i) } else { key_at(m.tail.block, m.tail.i) } }
+
+/// Goes on from `k`, wherever it is.
+priv fn pass(mut m: Merged, k: str) {
+    for i in 0..m.runs.len() { if m.runs[i].i < m.runs[i].block.ends.len() && head(m, i) == k { m.runs[i].i += 1 } }
+    if m.tail.i < m.tail.block.ends.len() && head(m, m.runs.len()) == k { m.tail.i += 1 }
+}
+
+/// The next fact, and the `t` and `i` of its end if it has one. After an error the walk is over: make another.
+priv fn next_fact(mut m: Merged) -> Option<(Hit, Option<(u64, u64)>)> needs { std.sys.Fs } fails { Error } {
+    let by_entity = m.tail.by_entity
+    let .Some(low) = lowest(mut m)? else { return .None }
+    let k: str = low.to_owned()
+    pass(mut m, k)
+    let r = Reading { k, at: 0 }
+    let h = read_key(mut r, by_entity)
+    if r.at < k.len() { return .Some((h, .Some((next_number(mut r), next_number(mut r))))) }
+    let .Some(after) = lowest(mut m)? else { return .Some((h, .None)) }
+    if !after.starts_with(k) { return .Some((h, .None)) }
+    let both: str = after.to_owned()
+    pass(mut m, both)
+    let e = Reading { k: both, at: k.len() }
+    .Some((h, .Some((next_number(mut e), next_number(mut e)))))
+}
+
+// ---- Writing ----
+
+/// Writes keys, which must come in order, as one run from `at` in the file on. Nothing points to it until
+/// somebody keeps the link that `finish` gives.
+priv struct Writer { fd: view std.os.Fd, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open> }
+
+/// The block of one level that isn't full yet. `from` is the key that it gets in the branch above.
+priv struct Open { raw: std.bytes.Bytes, n: u64, from: str, last: str }
+
+priv fn write_run(fd: std.os.Fd, at: u64, limit: u64) -> Writer from { fd } { Writer { fd, at, out: std.bytes.Bytes.new(), limit, last: "", levels: [] } }
+
+priv fn put_key(mut w: Writer, k: str) needs { std.sys.Fs } fails { Error } {
+    if !(w.last < k) { fail Error.Corrupt { at: w.at, why: "keys of an index are out of order: this is a mistake in clot" } }
+    // What is enough to tell it from the key before. Not half a character, since a key is a text.
+    let n = std.bytes.common_prefix_len(w.last, k) + 1
+    while !k.is_char_boundary(n) { n += 1 }
+    put_in(mut w, 0, k, n, .None)?
+    w.last = k.clone()
+}
+
+/// Adds a key to the open block of `level`. Its first `n` bytes part it from all keys before it.
+priv fn put_in(mut w: Writer, level: u64, k: str, n: u64, to: Option<Link>) needs { std.sys.Fs } fails { Error } {
+    if level == w.levels.len() { w.levels.push(Open { raw: std.bytes.Bytes.new(), n: 0, from: "", last: "" }) }
+    // A branch with one block would be as long as what it stands for, and the tree would never end.
+    let least: u64 = if level == 0 { 1 } else { 2 }
+    if w.levels[level].n >= least && w.levels[level].raw.len() + k.len() + 60 > w.limit { shut(mut w, level)? }
+    if w.levels[level].n == 0 {
+        w.levels[level].raw.push_byte(if level == 0 { 0 } else { 1 })
+        w.levels[level].from = k[0..n].clone()
+        w.levels[level].last = ""
+    }
+    let shared = std.bytes.common_prefix_len(w.levels[level].last, k)
+    push_varint(mut w.levels[level].raw, shared)
+    push_varint(mut w.levels[level].raw, k.len() - shared)
+    w.levels[level].raw.push_str_range(k, shared, k.len() - shared)
+    if to is .Some(l) {
+        w.levels[level].raw.push_u64_le(l.at)
+        w.levels[level].raw.push_u64_le(l.len)
+        w.levels[level].raw.push_bytes(l.hash)
+    }
+    w.levels[level].last = k.clone()
+    w.levels[level].n += 1
+}
+
+priv fn push_varint(mut b: std.bytes.Bytes, n: u64) {
+    let x = n
+    while x > 127 { b.push_byte((x & 127).to_u8() | 128); x = x >> 7 }
+    b.push_byte(x.to_u8())
+}
+
+/// Ends the open block of `level`.
+priv fn end_block(mut w: Writer, level: u64) -> Link needs { std.sys.Fs } fails { Error } {
+    let raw = std.mem.replace(mut w.levels[level].raw, std.bytes.Bytes.new())
+    let l = Link { at: w.at + w.out.len(), len: raw.len(), hash: std.hash.blake3(raw.view_of()) }
+    w.out.push_bytes(raw.view_of())
+    w.levels[level].n = 0
+    if w.out.len() > 1_000_000 { flush(mut w)? }
+    l
+}
+
+priv fn flush(mut w: Writer) needs { std.sys.Fs } fails { Error } {
+    try { let _ = std.sys.Fs.write_at(w.fd, w.at, w.out.view_of())? } catch { e => fail Error.Io { what: "$e" } }
+    w.at += w.out.len()
+    w.out.clear()
+}
+
+/// Ends the open block of `level`, and puts a link to it in the level above.
+priv fn shut(mut w: Writer, level: u64) needs { std.sys.Fs } fails { Error } {
+    let l = end_block(mut w, level)?
+    let from = w.levels[level].from.clone()
+    put_in(mut w, level + 1, from, from.len(), .Some(l))?
+}
+
+/// The root of the run, or nothing if there were no keys. The run ends at `w.at`.
+priv fn finish(mut w: Writer) -> Option<Link> needs { std.sys.Fs } fails { Error } {
+    if w.levels.is_empty() { return .None }
+    let level: u64 = 0
+    while level + 1 < w.levels.len() { shut(mut w, level)?; level += 1 }
+    let root = end_block(mut w, level)?
+    flush(mut w)?
+    .Some(root)
+}
