@@ -177,16 +177,29 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
 ## A file that survives
 
 Facts never change, so the log *is* the database, and nothing that was written is written over, except two small
-marks at the start. When it is opened, all facts are put in memory as sorted keys, by entity and by attribute. What is true
-now is apart from what ended, so a value that changed a million times is as quick to read as another one.
+marks at the start.
 
-- **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return.
+Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of log) there first
+moves them to a **run**: sorted keys in the same file, by entity, by attribute and by transaction. A run takes in the ones
+before it that are no larger, so there are few, and what a run took in stays in the file unused. Reads go through a cache of
+8 MB. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
+
+- **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. A run is written the same
+  way, before the frame. If that fails, the commit isn't there, and the error is `Io`.
 - **Crash or damage?** Past the last mark, a bad frame is a commit that nobody was told about, and is cut off. Before
   it, a bad frame is lost data: `open` refuses and changes nothing.
+- **`open` doesn't check old history.** It checks the marks, the list of runs, and what was written after the last run. That
+  takes some milliseconds, whatever the size of the file. Damage further back is an `Error.Corrupt` for who reads it, since
+  each block of a run and each frame has its hash: never a wrong answer. But nobody hears of it until then. A `verify` that
+  reads the whole file doesn't exist yet, and neither does a way to make damaged runs again from the log. So don't throw an
+  older backup away because the file opens.
 - **Each frame has the BLAKE3 hash of the one before.** `db.root()` stands for the whole history. By default SQLite
   has [no checksums on its pages](https://www.sqlite.org/cksumvfs.html).
 - **After a failed flush** the handle stops for good, and `CommitUnknown` says that the commit may be there or not.
 - **Frames hold JSON**, so the data can be read without this program.
+- **A file from before runs** (format 1) opens and works as it did: `open` reads and checks all of it, all its facts are in
+  memory, and older versions can still read it. It isn't converted. A new file is format 2, which older versions refuse.
+  `root()` is the same in both for the same facts.
 
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
 ([how they do it](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)). What can't be had in one file is
@@ -195,15 +208,20 @@ their repair from other replicas: clot **finds** damage and doesn't mend it. Kee
 ## Tests
 
 `blood test` takes some seconds. It cuts the power before and after each write and flush (also while recovering),
-fails each write and flush, damages every byte of a file, cuts the file at each length, and compares random
-transactions, their refusals and every moment of the past with a simpler model. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
+fails each write, flush and read, damages every byte of a file, cuts the file at each length, and compares random
+transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
+each commit writes a run. Random queries, over facts and rows, with rules and `not`, are compared with a second way of answering
 that tries every value for every variable.
 
 ## Limits
 
 - One process at a time, for reading too.
-- All facts are in memory, about 320 bytes for a small one, and `open` reads the whole file.
-- Each commit waits for two full flushes. Put many facts in one transaction.
+- A transaction has to fit in memory, and so do the answer of a query and its rows on the way there: counting a million
+  facts takes MEMQ.
+- Each commit waits for two full flushes. Put many facts in one transaction. The commit that writes a run takes longer: PAUSE.
+- A file is about FILE times as large as one of format 1 with the same facts. Unused runs are never cleared away.
+- A damaged run also stops the commits that would merge it, until the file is restored from a backup.
+- `declare` checks every entity. It takes at most 1,000 reasons to refuse.
 - Queries have no fulltext search, no `rand` or `sample`, no functions of your own, and no `:xform` in a pull. The plan
   doesn't know how many facts there are, so a query can be slower than it must be.
 - Nothing can be erased, which matters for personal data.

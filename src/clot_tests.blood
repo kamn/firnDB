@@ -270,16 +270,17 @@ test "a transaction is read from the file, and a failed or damaged read is an er
 
 test "a clock that goes back doesn't take the times of transactions with it" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
-        let db = Db.create("/c.clot")?
-        defer Db.close(move db)
         let want: Vec<i64> = []
-        for s in [100u64, 200, 50, 201, 7] {
+        // Each time it is opened again, and all but the last transaction or two are in a run.
+        for s in [100u64, 200, 50, 201, 7, 6, 5] {
+            let db = start("/c.clot", want.is_empty(), tiny())?
+            defer Db.close(move db)
             std.sys.Clock.Test.reset()
             std.sys.Clock.Test.advance(std.time.nanos(s * 1_000_000_000))
             let t = if want.is_empty() { db.declare(schema())? } else { db.transact(user(want.len(), "u${want.len()}"))?; db.t() }
             want.push(made_at(db, t)?)
         }
-        assert want == [100_000, 200_000, 200_000, 201_000, 201_000]
+        assert want == [100_000, 200_000, 200_000, 201_000, 201_000, 201_000, 201_000]
     }
 }
 

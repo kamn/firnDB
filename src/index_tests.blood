@@ -140,6 +140,19 @@ test "what is after the last mark is cut off, or shows that a mark was lost" {
             let said = try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }
             if !said.starts_with("Error.Corrupt") || std.sys.Fs.read("/d.clot")? != b { std.test.fail_msg("${c.name}: $said") }
         }
+        // A frame without its mark, and then a run: the mark of the frame was there once.
+        {
+            let db = start("/db/c.clot", false, Limits {})?
+            defer Db.close(move db)
+            let _ = more(mut db, 0)?
+        }
+        let b = std.sys.Fs.read("/db/c.clot")?
+        for i in 0..DATA { b[i] = good[i] }
+        std.sys.Fs.write("/d.clot", b)?
+        assert opened_answers("/d.clot", 0)?.len() > want.len()
+        whole_run(mut b)
+        std.sys.Fs.write("/d.clot", b)?
+        assert (try { let _ = opened_answers("/d.clot", 0)?; "" } catch { e => "$e" }).contains("older than the data")
     }
 }
 
@@ -275,5 +288,17 @@ test "what is in memory doesn't grow with the file" {
         let db = start("/g.clot", false, l)?
         defer Db.close(move db)
         assert db.t() == 451 && tail_size(db) < 26 && db.fresh() == 451
+    }
+}
+
+test "the end of a fact that never began is not written" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/e.clot", true, Limits {})?
+        defer Db.close(move db)
+        busy(mut db)?
+        put_keys(mut db.tail.live, fact_of(7, 1, text("x"), 2, 9), .Some((3, 0)))
+        db.limits = tiny()
+        let size = std.sys.Fs.size(db.fd)?
+        assert (try { make_ready(mut db)?; "" } catch { e => "$e" }).contains("never began") && std.sys.Fs.size(db.fd)? == size && db.runs.is_empty() && !db.poisoned
     }
 }
