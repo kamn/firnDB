@@ -1376,8 +1376,10 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 
 /// How many rows were made so far, in all, and the indexes of the lists that are asked: for a source and
 /// some of its places, the rows by what they have there. `batch` is how many rows go through the steps at a time.
-/// `ways` is for tests: how often groups were counted while the rows were read, and rows kept that can't come twice.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
+/// `back` is what was given back: see `Engine.share`.
+/// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
+/// table went on to more goals.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 3] = [0u64; 3] }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1388,13 +1390,15 @@ priv fn spend(mut m: Meter, n: u64) fails { Error } {
 @derive(Eq, Hash)
 priv struct Goal { rule: u64, args: Vec<Cell>, wants: Vec<Ty> }
 
-/// All answers to one goal so far, and who waits for more.
-priv struct Table { plan: u64, wants: Vec<Ty>, rows: Set<Vec<Cell>>, waiting: Vec<u64> }
+/// All answers to one goal so far, and who waits for more. While it is the only one of its plan, `alone`, it can go on to other
+/// goals, `reached`: see `pass_on`. After that it starts again, which makes `turn` 1, and what is left of turn 0 is dropped.
+/// `mark` is what was spent before it.
+priv struct Table { plan: u64, args: Vec<Cell>, wants: Vec<Ty>, alone: bool, reached: Set<Vec<Cell>>, turn: u64, mark: u64, rows: Set<Vec<Cell>>, waiting: Vec<u64> }
 
 /// A body that stopped at a call: the step it is at, the rows it had, and how many answers it has read.
-priv struct Waiter { on: u64, read: u64, table: u64, body: u64, at: u64, rows: Vec<Vec<Cell>> }
+priv struct Waiter { on: u64, read: u64, table: u64, turn: u64, body: u64, at: u64, rows: Vec<Vec<Cell>> }
 
-priv enum Job { Start { table: u64, body: u64, row: Vec<Cell> }, Feed { waiter: u64 } }
+priv enum Job { Start { table: u64, turn: u64, body: u64, row: Vec<Cell> }, Feed { waiter: u64 } }
 
 priv struct Engine {
     tables: Vec<Table>,
@@ -1403,6 +1407,8 @@ priv struct Engine {
     /// The goals being solved, and those that are solved to the end.
     open: Map<Goal, u64>,
     done: Map<Goal, u64>,
+    /// For each plan its first table.
+    first: Vec<Option<u64>>,
     /// The patterns that are not written in the query.
     regexes: Map<str, Regex>,
     /// The rows of the query itself, if none comes twice. Else they are in the first table.
@@ -1543,19 +1549,68 @@ priv fn match_rows(s: State, step: Step, row: Vec<Cell>, mut m: Meter, mut out: 
 priv fn Engine.table(mut e: Engine, p: Program, goal: Goal, mut m: Meter) -> u64 fails { Error } {
     if e.done.lookup(goal) is .Some(i) { return i }
     if e.open.lookup(goal) is .Some(i) { return i }
-    spend(mut m, 1)?
     let bound: Vec<bool> = goal.args.map { c => c != Cell.Nil }
     let .Some(plan) = p.shapes.lookup(Shape { rule: goal.rule, bound }) else { fail bad(0, "a call has no plan: this is a mistake in clot") }
     let at = e.tables.len()
-    e.tables.push(Table { plan, wants: goal.wants.clone(), rows: Set.new(), waiting: [] })
+    if e.first[plan] is .Some(f) { e.share(p, goal.rule, f, mut m) } else { e.first[plan] = .Some(at) }
+    let mark = m.used
+    spend(mut m, 1)?
+    e.tables.push(Table { plan, args: goal.args.clone(), wants: goal.wants.clone(), alone: e.first[plan] == .Some(at), reached: Set.new(), turn: 0, mark, rows: Set.new(), waiting: [] })
     e.open.insert(goal.clone(), at)
+    e.start(p, goal, at)
+    at
+}
+
+/// Another goal has a table of the plan of table `f`, so `f` must not go on to others any more: with tables of their own,
+/// both can use them. If it did, it starts again, and what was spent since it was made is given back, so that no query needs
+/// a higher limit than without this. That is `max` in all at most, so none makes more than twice that.
+priv fn Engine.share(mut e: Engine, p: Program, rule: u64, f: u64, mut m: Meter) {
+    if !e.tables[f].alone { return }
+    let goal = Goal { rule, args: e.tables[f].args.clone(), wants: e.tables[f].wants.clone() }
+    let open = e.open.contains(goal)
+    // It waits for the end of a `not` in which this goal is, and they share no tables.
+    if !open && !e.done.contains(goal) { return }
+    e.tables[f].alone = false
+    if e.tables[f].reached.is_empty() { return }
+    e.tables[f].reached.clear()
+    let n = std.num.min(m.used.saturating_sub(e.tables[f].mark), m.max - m.back)
+    m.used -= n
+    m.back += n
+    if open { e.tables[f].turn = 1; e.start(p, goal, f) }
+}
+
+/// Starts the bodies of the rule of `goal` for table `at`.
+priv fn Engine.start(mut e: Engine, p: Program, goal: Goal, at: u64) {
     let bodies: view Vec<Body> = p.rules[goal.rule].bodies
     for i in 0..bodies.len() {
         let row: Vec<Cell> = Vec.filled(bodies[i].vars.len(), Cell.Nil)
         for j in 0..goal.args.len() { row[bodies[i].head[j]] = goal.args[j].clone() }
-        e.jobs.push(.Start { table: at, body: i, row })
+        e.jobs.push(.Start { table: at, turn: e.tables[at].turn, body: i, row })
     }
-    at
+}
+
+/// For the last step of body `b`, a call with `args` that comes to `goal`. If the rule calls itself there, and hands on what
+/// it finds as it is, then each answer to `goal` is one to the goal of `table`. So the table finds them itself, and a chain
+/// of calls needs one table and not one for each link. False if it can't be done.
+priv fn Engine.pass_on(mut e: Engine, p: Program, b: Body, table: u64, goal: Goal, args: Vec<Term>, mut m: Meter) -> bool fails { Error } {
+    let t: view Table = e.tables[table]
+    let rule: view Pred = p.rules[goal.rule]
+    // An error must not depend on the order of the work.
+    if !t.alone || p.plans[t.plan].rule != goal.rule || e.done.contains(goal) || rule.fails || rule.computed.any({ x => x }) { return false }
+    for j in 0..args.len() {
+        let open = goal.args[j] is .Nil
+        if open != (t.args[j] is .Nil) || (open && !(args[j] is .Var { i } && i == b.head[j])) { return false }
+    }
+    if t.reached.is_empty() {
+        m.ways[2] += 1
+        let first = t.args.clone()
+        e.tables[table].reached.insert(first)
+    }
+    if e.tables[table].reached.insert(goal.args.clone()) {
+        spend(mut m, 1)?
+        e.start(p, goal, table)
+    }
+    true
 }
 
 /// Whether `goal` has an answer, for a `not`. It is solved to its end apart from what is going on now:
@@ -1578,10 +1633,11 @@ priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal
 priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
     while e.jobs.try_pop() is .Some(job) {
         match job {
-            .Start { table, body, row } => e.run(p, dbs, table, body, 0, [row], mut m)?,
+            .Start { table, turn, body, row } => if turn == e.tables[table].turn { e.run(p, dbs, table, body, 0, [row], mut m)? },
             .Feed { waiter } => {
                 let w: view Waiter = e.waiters[waiter]
                 let (table, body, at) = (w.table, w.body, w.at)
+                if w.turn != e.tables[table].turn { continue }
                 let rule: view Pred = p.rules[p.plans[e.tables[table].plan].rule]
                 let c = p.plans[e.tables[table].plan].orders[body][at]
                 let answers = e.tables[w.on].rows.items_view()
@@ -1694,8 +1750,10 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                         if !e.holds(p, dbs, g, mut m)? { next.append_move(move mine) }
                         continue
                     }
+                    if at + 1 == order.len() && e.pass_on(p, b, table, g, args, mut m)? { continue }
+                    let turn = e.tables[table].turn
                     let on = e.table(p, g, mut m)?
-                    e.waiters.push(Waiter { on, read: 0, table, body, at, rows: mine })
+                    e.waiters.push(Waiter { on, read: 0, table, turn, body, at, rows: mine })
                     let id = e.waiters.len() - 1
                     e.tables[on].waiting.push(id)
                     e.jobs.push(.Feed { waiter: id })
@@ -1715,6 +1773,9 @@ priv fn col_of(x: Elem) -> u64 { match x { .Var { col } => col, .Agg { col, .. }
 priv fn Engine.land(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cell>, mut m: Meter) -> bool fails { Error } {
     if table == 0 && e.keep == .Groups { e.count(p, b, row, mut m)?; return false }
     let answer: Vec<Cell> = b.head.map { i => row[i].clone() }
+    // The row may be of a goal that the table went on to.
+    let own: view Vec<Cell> = e.tables[table].args
+    for j in 0..own.len() { if !(own[j] is .Nil) { answer[j] = own[j].clone() } }
     if table == 0 && e.keep == .Once { e.once.push(answer) } else if !e.tables[table].rows.insert(answer) { return false }
     spend(mut m, 1)?
     true
@@ -2036,7 +2097,7 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     let keep: Keep = if counts { .Groups } else if once { .Once } else { .Table }
     if counts { m.ways[0] += 1 } else if once { m.ways[1] += 1 }
     let cols: Vec<u64> = [col_of(x) for x in p.elems if !(x is .Agg { .. })]
-    let e = Engine { tables: [Table { plan: 0, wants: [], rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, key: [], last: 0, by: [main.head[c] for c in cols] }
+    let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, key: [], last: 0, by: [main.head[c] for c in cols] }
     e.run(p, dbs, 0, 0, 0, rows, mut m)?
     e.drain(p, dbs, mut m)?
 

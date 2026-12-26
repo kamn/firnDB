@@ -658,6 +658,13 @@ test "rows are counted while they are read, unless one could come twice" {
             let _ = answer("${c.0} :max-rows ${c.1}]", [.Now { s }], [], mut m)?
             if m.used != c.1 || !ask(s, "${c.0} :max-rows ${c.1 - 1}]", []).contains("more than ${c.1 - 1} rows") { std.test.fail_msg("${c.0} used ${m.used}") }
         }
+        // One boss at a time, but both friends of 1 were it. So 1 comes twice, though a boss is one of its kind today.
+        let _ = db.transact([add(1, "p/boss", .Ref { e: 2 })])?
+        let _ = db.transact([add(1, "p/boss", .Ref { e: 3 })])?
+        for c in [("[:find (count ?e) . :in $ $$h :where [?e :p/friend ?f] [$$h ?e :p/boss ?f]]", "2"), ("[:find (count ?e) . :with ?f :in $ $$h :where [?e :p/friend ?f] [$$h ?e :p/boss ?f]]", "3")] {
+            let got = "${q(c.0, [.Now { s: db.now() }, .Past { p: db.history() }], [])?}"
+            if got != c.1 { std.test.fail_msg("${c.0} gave $got") }
+        }
     }
 }
 
@@ -678,6 +685,85 @@ test "sums leave 64 bits and come back" {
             ("[:find (sum ?d) (min ?d) (max ?d) (count ?d) :with ?e :where [?e :d ?d] [?e :g 0]]", "[[1.750000000000000001M -9223372036854775807M 9223372036854775807M 5]]"),
             ("[:find (sum ?d) . :with ?e :where [?e :d ?d]]", "error (sum) does not fit in 64 bits"),
         ])
+    }
+}
+
+test "a rule that ends in its own call goes on in one table" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/n.clot", true, Limits {})?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "next", kind: .Ref, many: true }, Attr { name: "n", kind: .Int }, Attr { name: "stop", kind: .Bool }, Attr { name: "root", kind: .Bool }, Attr { name: "far", kind: .Bool }])?
+        let ops: Vec<Op> = []
+        // A chain of 1000 and a ring of 5, from which 1 leads into the chain at 990.
+        for i in 1..1000u64 { ops.push(add(i, "next", .Ref { e: i + 1 })); ops.push(add(i, "n", int((i % 7).to_i64()))) }
+        for i in 0..5u64 { ops.push(add(2001 + i, "next", .Ref { e: 2001 + (i + 1) % 5 })) }
+        ops.push(add(2003, "next", .Ref { e: 990 }))
+        ops.push(add(995, "stop", .Bool { b: true }))
+        ops.push(add(1000, "n", int(0)))
+        for i in [5u64, 999] { ops.push(add(i, "far", .Bool { b: true })) }
+        for i in [990u64, 995, 2001] { ops.push(add(i, "root", .Bool { b: true })) }
+        let _ = db.transact(ops)?
+        let s = db.now()
+        let path = "[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (path ?c ?b)]]"
+        // The rules, or those of `path`, how often a table went on, if anything was given back, and what the query answers. All with few rows.
+        let cases: Vec<(str, str, u64, bool, str)> = [
+            ("", "[:find (count ?b) . :in $ % :where (path 1 ?b) :max-rows 6000]", 1, false, "999"),
+            ("", "[:find (count ?b) . :in $ % :where (path 2001 ?b)]", 1, false, "16"),
+            ("", "[:find ?b :in $ % :where (path 2001 ?b) (path ?b 2001)]", 2, true, "[[2001] [2002] [2003] [2004] [2005]]"),
+            ("", "[:find ?n . :in $ % :where [1 :n ?n] (path 1 1000) :max-rows 6000]", 1, false, "1"), ("", "[:find ?n . :in $ % :where [1000 :n ?n] (path 1000 1)]", 0, false, "nil"),
+            ("", "[:find ?n . :in $ % :where [5 :n ?n] (path 5 1000)]", 1, false, "5"), ("", "[:find ?n . :in $ % :where [5 :n ?n] (path 5 4)]", 1, false, "nil"), ("", "[:find ?a . :in $ % :where [?a :stop] (not (path ?a 4))]", 1, false, "995"), ("", "[:find ?a . :in $ % :where [?a :stop] (not (path ?a 999))]", 1, false, "nil"),
+            // With several starts at once each has its table. One that comes later stops the first from going on.
+            ("", "[:find ?a (count ?b) :in $ % :where [?a :root] (path ?a ?b)]", 0, false, "[[990 10] [995 5] [2001 16]]"),
+            ("", "[:find (count ?b) . :with ?a :in $ % :where (path 995 ?a) (path ?a ?b)]", 1, true, "10"),
+            // Rules with more in them.
+            ("[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (not [?c :stop true]) (path ?c ?b)]]", "[:find (max ?b) (count ?b) :in $ % :where (path 2001 ?b)]", 1, false, "[[2005 11]]"),
+            ("[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (path ?c ?b)] [(path ?a ?b) [?b :next ?c] [?c :next ?a] (not [?a :stop])]]", "[:find (count ?b) . :in $ % :where (path 996 ?b)]", 1, false, "7"),
+            ("[[(edge ?a ?b) [?a :next ?b]] [(path ?a ?b) (edge ?a ?b)] [(path ?a ?b) (edge ?a ?c) (path ?c ?b)]]", "[:find (count ?b) . :in $ % :where (path 1 ?b) :max-rows 15000]", 1, false, "999"),
+            ("[[(from ?s ?a ?b) [?a :next ?b] [?s :next]] [(from ?s ?a ?b) [?a :next ?c] (from ?s ?c ?b)]]", "[:find (count ?b) (min ?s) :in $ % :where [?s :stop] (from ?s 2004 ?b)]", 1, false, "[[16 995]]"),
+            // What it is not for: the answers of the call are read by more, or another place is asked, or it goes through a second rule.
+            ("[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) (path ?a ?c) [?c :next ?b]]]", "[:find (count ?b) . :in $ % :where (path 1 ?b)]", 0, false, "999"),
+            ("[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (path ?c ?b) [(!= ?b ?c)] (not [?b :stop])]]", "[:find (count ?b) . :in $ % :where (path 2001 ?b)]", 0, false, "15"),
+            ("[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] [?b :next ?a] (path ?c ?d)]]", "[:find ?b :in $ % :where (path 2001 ?b)]", 0, false, "[[2002] [2005]]"),
+            ("[[(odd ?a ?b) [?a :next ?b]] [(odd ?a ?b) [?a :next ?c] (even ?c ?b)] [(even ?a ?b) [?a :next ?c] (odd ?c ?b)]]", "[:find (count ?b) . :in $ % :where (odd 2001 ?b)]", 0, false, "16"),
+            ("[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (path ?c _) [?c :next ?b]]]", "[:find (count ?b) . :in $ % :where (path 990 ?b)]", 0, false, "2"),
+            ("[[(far ?a ?n) [?a :stop] [(ground 0) ?n]] [(far ?a ?n) [?a :next ?c] (far ?c ?m) [(+ ?m 1) ?n]]]", "[:find ?n . :in $ % :where (far 985 ?n)]", 0, false, "10"),
+        ]
+        let wrong = ""
+        for c in cases {
+            let m = Meter {}
+            let got = try { "${answer(c.1, [.Now { s }], [word(if c.0.is_empty() { path } else { c.0 })], mut m)?}" } catch { Error.Query { why, .. } => "error $why", e => "$e" }
+            if m.ways[2] != c.2 || (m.back > 0) != c.3 || got != c.4 { wrong.push("\n${c.1}\n with ${c.0}\n   gave   ${m.ways[2]} ${m.back} $got\n   wanted ${c.2} ${c.3} ${c.4}") }
+        }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        // What is spent, what is given back, and the limit that each needed when every goal had a table: never less.
+        let mix = "[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (path ?c ?b)] [(path ?a ?b) (path ?a ?c) (path ?c ?b)]]"
+        let two = "[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (via ?c ?b)] [(path ?a ?b) [?a :next ?c] (path ?c ?b)] [(via ?a ?b) [?a :next ?c] (path ?c ?b)]]"
+        let limits: Vec<(str, str, u64, u64, u64)> = [
+            (path.clone(), "(path 2001 ?b)", 96, 0, 350), (path.clone(), "(path 980 ?a) (path ?a ?b)", 687, 44, 690), (path.clone(), "(path 2001 ?b) (path ?b 2001)", 126, 39, 387), (mix, "(path 985 ?b)", 980, 3, 981), (two, "(path 980 ?b)", 1066, 50, 1073),
+            (path.clone(), "[?b :root] (not (path ?b 4))", 30, 22, 41), (path.clone(), "(path 980 ?b) (not-join [?b] (path ?b ?z) [?z :stop])", 764, 0, 1144),
+        ]
+        for c in limits {
+            let m = Meter {}
+            let _ = answer("[:find ?b :in $ % :where ${c.1}]", [.Now { s }], [word(c.0)], mut m)?
+            if m.used != c.2 || m.back != c.3 || m.used > c.4 { wrong.push("\n${c.1} spent ${m.used}, gave back ${m.back}, and the limit was ${c.4}") }
+        }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        // What is given back ends too: seven rules that each go down the chain, and then again from 999.
+        let rules = "["
+        let asked = ""
+        for i in 1..8u64 {
+            rules.push("[(p$i ?a ?b) [?a :next ?b]] [(p$i ?a ?b) [?a :next ?c] (p$i ?c ?b)] ")
+            asked.push(" (not (p$i ?a 4))")
+        }
+        let m = Meter { max: 5000 }
+        let got = try { "${answer("[:find ?a :in $ % :where [?a :far]$asked :max-rows 5000]", [.Now { s }], [word("$rules]")], mut m)?}" } catch { Error.Query { why, .. } => why, e => "$e" }
+        if m.back != 5000 || !got.starts_with("the query made more than 5000 rows") { std.test.fail_msg("gave back ${m.back}: $got") }
+        // One that never ends is still stopped, also after something was given back.
+        for q in ["(path 1 ?b) (path ?x ?y) (path ?z ?w)", "(path 1 ?b)"] {
+            let m = Meter { max: 3000 }
+            let got = try { "${answer("[:find ?b :in $ % :where $q :max-rows 3000]", [.Now { s }], [word(path)], mut m)?}" } catch { Error.Query { why, .. } => why, e => "$e" }
+            assert got.starts_with("the query made more than 3000 rows") && m.back <= 3000
+        }
     }
 }
 
@@ -1232,16 +1318,24 @@ priv fn pat(e: str, a: str, v: str) -> Atom { .Pat { e: e.clone(), a: a.clone(),
 priv fn row(src: str, at: Vec<str>) -> Atom { .Row { src: src.clone(), at: at.clone() } }
 priv fn call(name: str, x: str, y: str) -> Atom { .Call { name: name.clone(), args: [x.clone(), y.clone()] } }
 
-/// The rules of one trial. `u` comes last, since it needs the others complete.
+/// The rules of one trial. `u`, `way` and `back` come last, since they need the others complete.
 priv fn random_rules(mut t: std.Tape) -> Vec<(str, Vec<str>, Vec<Atom>)> {
     let ab: Vec<str> = ["?a", "?b"]
     let step = pat("?a", "e", "?b")
     let more: Vec<Vec<Atom>> = [[pat("?a", "e", "?c"), call("r", "?c", "?b")], [call("r", "?a", "?c"), pat("?c", "e", "?b")],
         [call("r", "?a", "?c"), call("r", "?c", "?b")], [pat("?a", "e", "?c"), call("s", "?c", "?b")], [pat("?c", "e", "?a"), call("r", "?c", "?b"), pat("?a", "n", "?i")],
         [row("$$r", ["?a", "_", "?c"]), call("r", "?c", "?b")], [call("r", "?a", "?c"), call("$$r link", "?c", "?b")]]
-    [("r", ab.clone(), [step.clone()]), ("r", ab.clone(), more[t.pick(7)].clone()), ("s", ab.clone(), [call("r", "?a", "?b")]), ("s", ab.clone(), [call("r", "?b", "?a"), pat("?a", "n", "1")]),
+    // `way` hands on what it finds behind some steps as it is, and behind others not, or not only.
+    let ways: Vec<Vec<Atom>> = [[pat("?a", "e", "?c"), call("way", "?c", "?b")], [pat("?a", "e", "?c"), call("way", "?c", "?b")], [pat("?c", "e", "?a"), call("way", "?c", "?b")], [pat("?a", "e", "?c"), .Not { of: [call("r", "?c", "?a")] }, call("way", "?c", "?b")],
+        [pat("?a", "e", "?c"), .Not { of: [pat("?c", "n", "1")] }, call("way", "?c", "?b")], [row("$$r", ["?a", "_", "?c"]), call("way", "?c", "?b")], [call("r", "?a", "?c"), call("way", "?c", "?b")],
+        [pat("?a", "e", "?c"), pat("?b", "e", "?a"), call("way", "?c", "?b")], [pat("?a", "e", "?c"), call("way", "?c", "?b"), .Cmp { op: "!=", x: "?b", y: "?c" }], [pat("?a", "e", "?c"), pat("?b", "e", "?a"), call("way", "?c", "?l")], [pat("?a", "e", "?c"), call("way", "2", "?b")], [pat("?a", "e", "?c"), call("back", "?c", "?b")],
+        [pat("?a", "e", "?c"), call("way", "?b", "?c")], [pat("?a", "e", "?b"), call("way", "?b", "_")], [pat("?b", "e", "?c"), call("way", "?a", "?c")], [call("way", "?a", "?c"), call("way", "?c", "?b")]]
+    let ends: Vec<Vec<Atom>> = [[step.clone()], [step.clone()], [pat("?b", "e", "?a")], [step.clone(), .Not { of: [pat("?b", "n", "1")] }], [pat("?a", "n", "2"), pat("?b", "o", "1")]]
+    let out: Vec<(str, Vec<str>, Vec<Atom>)> = [("r", ab.clone(), [step.clone()]), ("r", ab.clone(), more[t.pick(7)].clone()), ("s", ab.clone(), [call("r", "?a", "?b")]), ("s", ab.clone(), [call("r", "?b", "?a"), pat("?a", "n", "1")]),
         ("$$r link", ab.clone(), [row("", ["?a", "_", "?b"])]), ("$$r link", ab.clone(), [row("", ["?a", "?i", "?c"]), call("link", "?c", "?b"), row("", ["_", "?i"])]),
-        ("u", ["?a"], [pat("?a", "n", "?i"), .Not { of: [call("r", "?a", "?a")] }])]
+        ("u", ["?a"], [pat("?a", "n", "?i"), .Not { of: [call("r", "?a", "?a")] }]), ("back", ab.clone(), [pat("?a", "e", "?c"), call("way", "?c", "?b")]), ("way", ab.clone(), ends[t.pick(5)].clone())]
+    for _i in 0..1 + t.pick(2) { out.push(("way", ab.clone(), ways[t.pick(if t.bool() { 8 } else { ways.len() })].clone())) }
+    out
 }
 
 priv fn pick_of(mut t: std.Tape, xs: Vec<str>) -> str { xs[t.pick(xs.len())].clone() }
@@ -1353,7 +1447,7 @@ test "random queries agree with brute force, in any order of clauses" {
                     while grew {
                         grew = false
                         for r in rules {
-                            if (r.0 == "u") != last { continue }
+                            if ["u", "way", "back"].any({ x => x == r.0 }) != last { continue }
                             let added: Vec<(str, Vec<i64>)> = []
                             for w in all_ways(r.1, r.2, facts, list, rels) { if !rels.any({ x => x.0 == r.0 && x.1 == w }) { added.push((r.0.clone(), w.clone())) } }
                             if !added.is_empty() { grew = true; rels.append_move(move added) }
@@ -1365,7 +1459,11 @@ test "random queries agree with brute force, in any order of clauses" {
                     let v = pick_of(mut t, ["?i", "?y", "?m"])
                     body = [pat("_", match v { "?i" => "n", "?y" => "e", _ => "m" }, v), pat(pick_of(mut t, ["?x", "?x", "_", "2"]), "?q", v)]
                 }
-                for _i in 0..1 + t.pick(4) { body.push(random_atom(mut t)) }
+                if t.pick(3) == 0 {
+                    body = [call("way", pick_of(mut t, ["1", "2", "3", "?x"]), pick_of(mut t, ["?y", "?y", "?x", "3"]))]
+                    if t.pick(3) == 0 { body.push(call("way", pick_of(mut t, ["1", "?y"]), pick_of(mut t, ["?y", "?x", "2"]))) }
+                }
+                for _i in 0..(if body.is_empty() { 1u64 } else { 0 }) + t.pick(4) { body.push(random_atom(mut t)) }
                 // An input.
                 let given: Option<(str, Cell)> = .None
                 if t.pick(4) == 0 {
@@ -1426,5 +1524,5 @@ test "random queries agree with brute force, in any order of clauses" {
     proof.assert_ok()
     // Most trials have to be real ones.
     assert full * 4 > asked && refused * 2 < asked
-    assert ways[0] * 5 > asked && ways[1] * 20 > asked
+    assert ways[0] * 5 > asked && ways[1] * 20 > asked && ways[2] * 20 > asked
 }

@@ -129,7 +129,7 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
 | Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order. A filter written before a division protects it |
 | nil as an input | Refused, or matches nothing | An error |
 | `?x .` or `[?x ?y]` with several answers | Takes one of them | An error |
-| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Each step counts the rows it finds, and then each answer, or if groups are counted on the way each row that brings a new group or a new value for `count-distinct` and the like. Only the outer query can set it |
+| A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Each step counts the rows it finds, and then each answer, or if groups are counted on the way each row that brings a new group or a new value for `count-distinct` and the like. A rule that has to start again gets back what it spent, up to the limit once in all. Only the outer query can set it |
 | `pull` | At most 1,000 values for each attribute | All, unless you give a `:limit` |
 | The same query twice | Rows in any order | The same rows in the same order |
 
