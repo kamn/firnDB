@@ -24,6 +24,7 @@ priv fn answers(db: Db) -> Vec<str> needs { std.sys.Fs } {
     out.push(try { insides(db.history().s)? } catch { e => "$e" })
     out.push(try { "${db.t_at(0)?} ${db.t_at(std.i64.MAX)?}" } catch { e => "$e" })
     out.push(try { "${db.now().q("[:find ?n ?p :where [?e :task/owner ?u] [?u :user/name ?n] [?e :task/percent ?p]]", [])?}" } catch { e => "$e" })
+    out.push(try { "${db.now().q("[:find ?u (count ?e) :where [?e :task/owner ?u]]", [])?}" } catch { e => "$e" })
     out.push(try { "${db.history().q("[:find ?tx ?at :where [?tx :db/txInstant ?at]]", [])?}" } catch { e => "$e" })
     for t in 1..db.t() + 1 {
         out.push(try { "${db.tx(t)?}" } catch { e => "$e" })

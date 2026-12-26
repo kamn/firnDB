@@ -653,7 +653,8 @@ test "rows are counted while they are read, unless one could come twice" {
         }
         if !wrong.is_empty() { std.test.fail_msg(wrong) }
         // What counts for the budget: the rows of each step, and then each row that is kept, or that brings a new group or value.
-        for c in [("[:find ?a (count ?e) :where [?e :p/age ?a]", 5u64), ("[:find (count-distinct ?a) . :where [?e :p/age ?a]", 5), ("[:find ?a ?e :where [?e :p/age ?a]", 6), ("[:find ?a :where [?e :p/age ?a]", 5), ("[:find (count ?n) . :where [?e :p/age ?a] [?e :p/name ?n]", 7)] {
+        // Not those of a single pattern if nobody keeps them.
+        for c in [("[:find ?a (count ?e) :where [?e :p/age ?a]", 2u64), ("[:find ?a (count ?e) :where [?e :p/age ?a] [(> ?a 0)]", 8), ("[:find (count-distinct ?a) . :where [?e :p/age ?a]", 2), ("[:find ?a ?e :where [?e :p/age ?a]", 6), ("[:find ?a :where [?e :p/age ?a]", 5), ("[:find (count ?n) . :where [?e :p/age ?a] [?e :p/name ?n]", 7)] {
             let m = Meter {}
             let _ = answer("${c.0} :max-rows ${c.1}]", [.Now { s }], [], mut m)?
             if m.used != c.1 || !ask(s, "${c.0} :max-rows ${c.1 - 1}]", []).contains("more than ${c.1 - 1} rows") { std.test.fail_msg("${c.0} used ${m.used}") }

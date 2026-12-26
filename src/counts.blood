@@ -1,0 +1,215 @@
+/// How many facts there are, for each value or in all, without making a row of any of them.
+///
+/// Each run is counted by itself, and so is what is in memory. The end of a fact that is in an older run is a key of its
+/// own among those that are live, so it takes one away, and the sum is right though the two never meet.
+namespace clot
+
+/// What the keys of all facts of `a` start with, by attribute, if they are of the kind `k`.
+priv fn of_kind(a: u64, k: Kind) -> str {
+    let out: Vec<u8> = []
+    push_number(mut out, a)
+    out.push(match k { .Int => 0, .Instant => 1, .Ref => 2, .Bool => 3, .Text => 4, .Decimal => 5, .Uuid => 6, .Bytes => 7 })
+    text_of(out)
+}
+
+/// One of the runs or sets of a `Merged`, and the leaf of it that is being read, as it is in the file. `key` is the one that
+/// comes next, if it isn't `over`. Its value ends at `from`, and it starts with `group`.
+priv struct Counter { raw: std.bytes.Bytes, at: u64, key: std.bytes.Bytes, from: u64, group: str, over: bool }
+
+/// Goes through the facts in view whose key by attribute starts with `prefix`, one group after the other: those with the
+/// same value if `each`, or else all of them.
+priv struct Groups { s: State, m: Merged, counters: Vec<Counter>, prefix: str, each: bool }
+
+priv fn groups_of(s: State, prefix: str, each: bool) -> Groups from { s } needs { std.sys.Fs } fails { Error } {
+    let c = scan(s, false, prefix)
+    let g = Groups { s, m: move c.keys, counters: [], prefix: prefix.clone(), each }
+    for i in 0..g.m.runs.len() + g.m.sets.len() {
+        let r = Counter { raw: std.bytes.Bytes.new(), at: 0, key: std.bytes.Bytes.new(), from: 0, group: "", over: false }
+        // From the first leaf only the keys with the prefix, and as they are read elsewhere: there may be only one.
+        if i >= g.m.runs.len() || has_run_key(mut g.m.runs[i])? { pass(mut g.m, i, mut r, prefix)? } else { r.over = true }
+        if !r.over { r.group = group_of(g, r) }
+        g.counters.push(move r)
+    }
+    g
+}
+
+/// The part of the key of `r` that makes its group.
+priv fn group_of(g: Groups, r: Counter) -> str { if g.each { std.bytes.to_str(r.key.view_range(0, r.from)) ?? "" } else { g.prefix.clone() } }
+
+/// The value in a key by attribute.
+priv fn value_in_key(k: str) -> Value { let r = Reading { k, at: 0 }; let _ = next_number(mut r); next_value(mut r) }
+
+/// The next group that has facts: how many, and the start of their keys.
+priv fn next_group(mut g: Groups) -> Option<(str, i64)> needs { std.sys.Fs } fails { Error } {
+    loop {
+        let low: Option<u64> = .None
+        for i in 0..g.counters.len() {
+            if !g.counters[i].over && !(low is .Some(j) && !(g.counters[i].group < g.counters[j].group)) { low = .Some(i) }
+        }
+        let .Some(first) = low else { return .None }
+        let group = g.counters[first].group.clone()
+        let n: i64 = 0
+        for i in first..g.counters.len() { if !g.counters[i].over && g.counters[i].group == group { n += tally(mut g, i, group)? } }
+        // All that a run or the memory has of a value can have ended.
+        if n > 0 { return .Some((group, n)) }
+    }
+}
+
+/// Adds up the keys of counter `i` that are of `group`, and leaves it at the first one that isn't.
+priv fn tally(mut g: Groups, i: u64, group: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let runs = g.m.runs.len()
+    let past = if i < runs { i >= g.m.live } else { i > runs }
+    let n: i64 = 0
+    loop {
+        n += worth(g.counters[i].key.view_of(), entity_end(g.counters[i]), past, g.s.after, g.s.t)
+        n += worth_of_like(mut g.counters[i], past, g.s.after, g.s.t)
+        pass(mut g.m, i, mut g.counters[i], g.prefix)?
+        if g.counters[i].over { break }
+        if !g.counters[i].key.view_of().starts_with(group) { g.counters[i].group = group_of(g, g.counters[i]); break }
+    }
+    n
+}
+
+/// Adds up the keys after `r.key` in its leaf that differ from it only after the first byte of their entity, as most do. Then
+/// the entity is as long, and all that counts is in what the key doesn't share. The last of them is `r.key` then, if
+/// the leaf has more.
+priv fn worth_of_like(mut r: Counter, past: bool, after: u64, t: u64) -> i64 {
+    let b = r.raw.view_of()
+    let (at, n): (u64, i64) = (r.at, 0)
+    let times = r.from
+    if r.key.byte(times) == 127 { return 0 }
+    skip_number(r.key.view_of(), mut times)
+    while b.len - at > 2 && (b[at] | b[at + 1]) < 128 {
+        let (shared, i) = (b[at].to_u64(), at + 2)
+        if shared <= r.from || shared > times { break }
+        let end = i + b[at + 1].to_u64()
+        if end > b.len { break }
+        n += worth(b[i..end], times - shared, past, after, t)
+        at = end
+    }
+    // The key itself is only needed for one that shares some of it, and in the next leaf none does.
+    let i = r.at
+    while i < at && at < b.len {
+        let .Some(x) = entry_at(b, i) else { break }
+        r.key.truncate(x.shared)
+        r.key.push_bytes(b[x.rest..x.end])
+        i = x.end
+    }
+    r.at = at
+    n
+}
+
+/// What a key counts for facts from after `after` up to `t`. What begins and ends in one key counts if it isn't over by
+/// then. An end by itself takes back what the key of its fact gives.
+priv fn worth(k: [u8], at: u64, past: bool, after: u64, t: u64) -> i64 {
+    let i = at
+    let from = number_at(k, mut i)
+    skip_number(k, mut i)
+    if from <= after || from > t { return 0 }
+    if i == k.len { return 1 }
+    let over = number_at(k, mut i) <= t
+    if past { if over { 0 } else { 1 } } else if over { -1 } else { 0 }
+}
+
+priv fn entity_end(r: Counter) -> u64 { let i = r.from; skip_number(r.key.view_of(), mut i); i }
+
+priv fn skip_number(k: [u8], mut at: u64) { let h = k[at].to_u64(); at += if h == 127 { 2 + k[at + 1].to_u64() } else { 1 + more_after(h) } }
+
+/// Where the value ends in a key by attribute.
+priv fn value_end(k: [u8]) -> u64 {
+    let at: u64 = 0
+    skip_number(k, mut at)
+    let head = k[at]
+    at += 1
+    match head {
+        2 => skip_number(k, mut at),
+        3 => at += 1,
+        4 | 7 => { while k[at] != 0 || k[at + 1] != 0 { at += 1 }; at += 2 },
+        6 => at += 20,
+        _ => { let size = k[at].to_u64(); at += (if size >= 16 { size - 15 } else { 16 - size }) + (if head == 5 { 1 } else { 0 }) },
+    }
+    at
+}
+
+/// The same as `next_number`, in bytes.
+priv fn number_at(k: [u8], mut at: u64) -> u64 {
+    let h = k[at].to_u64()
+    at += 1
+    let (n, more): (u64, u64) = (0, 0)
+    if h == 127 { more = k[at].to_u64(); at += 1 } else { more = more_after(h); n = h & (63 >> more) }
+    for _i in 0..more { n = (n << 7) | k[at].to_u64(); at += 1 }
+    n
+}
+
+/// Goes on to the next key of counter `i`.
+priv fn pass(mut m: Merged, i: u64, mut r: Counter, prefix: str) needs { std.sys.Fs } fails { Error } {
+    if r.at == r.raw.len() {
+        let n = m.runs.len()
+        let next: Option<std.bytes.Bytes> = .None
+        if i < n && m.runs[i].i == m.runs[i].block.ends.len() { next = next_leaf(mut m.runs[i])? }
+        else if i < n { next = .Some(leaf_of(m.runs[i].block)); m.runs[i].i = m.runs[i].block.ends.len() }
+        else if has_key(mut m.sets[i - n]) { next = .Some(leaf_of(m.sets[i - n].block)); m.sets[i - n].i = m.sets[i - n].block.ends.len() }
+        let .Some(raw) = move next else { r.over = true; return }
+        r.raw = move raw
+        r.at = 1
+        r.key.clear()
+        r.from = 0
+    }
+    let b = r.raw.view_of()
+    let .Some(x) = entry_at(b, r.at) else { fail Error.Corrupt { at: 0, why: "a block of an index can't be read" } }
+    if x.shared > r.key.len() { fail Error.Corrupt { at: 0, why: "a block of an index can't be read" } }
+    r.key.truncate(x.shared)
+    r.key.push_bytes(b[x.rest..x.end])
+    r.at = x.end
+    if r.from > 0 && x.shared >= r.from { return }
+    if r.key.view_of().starts_with(prefix) { r.from = value_end(r.key.view_of()) } else { r.over = true }
+}
+
+/// What a block says to who wants the whole leaf.
+priv enum Reached { Nothing, Leaf { raw: std.bytes.Bytes }, Branch { f: Found } }
+
+priv fn see(b: std.bytes.Bytes, lo: str, prefix: str) -> Reached {
+    if b.byte(0) == 0 { .Leaf { raw: b.clone() } } else { .Branch { f: look(b.view_of(), lo, prefix) } }
+}
+
+priv fn see_cached(mut c: Cache, l: Link, lo: str, prefix: str) -> Reached {
+    let out: Reached = .Nothing
+    let _ = c.slots.modify(l.at) { s => if s.hash == l.hash { s.used = true; out = see(s.raw, lo, prefix) } }
+    out
+}
+
+/// The next leaf of a run, as it is in the file.
+priv fn next_leaf(mut w: RunWalk) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let .Some(lo) = std.mem.take(mut w.lo) else { return .None }
+    let l = w.root
+    loop {
+        let s: Reached = w.cache.with({ mut c => see_cached(mut c, l, lo, w.prefix) })
+        if s is .Nothing {
+            let raw = read_block(w.fd, l)?
+            s = see(raw, lo, w.prefix)
+            let rest: Option<std.bytes.Bytes> = .Some(move raw)
+            w.cache.with({ mut c => let .Some(x) = std.mem.take(mut rest) else { return }; keep(mut c, l, move x) })
+        }
+        match move s {
+            .Leaf { raw } => return .Some(move raw),
+            .Branch { f: .Down { to, then } } => {
+                l = to
+                if then is .Some(k) { w.lo = if k.starts_with(w.prefix) { .Some(k.clone()) } else { .None } }
+            },
+            _ => fail bad_block(l),
+        }
+    }
+}
+
+/// The keys of `b` as they are in a leaf.
+priv fn leaf_of(b: Block) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.text.len() + 3 * b.ends.len())
+    out.push_byte(0)
+    for i in 0..b.ends.len() {
+        let k: view str = key_at(b, i)
+        push_varint(mut out, 0)
+        push_varint(mut out, k.len())
+        out.push_str(k)
+    }
+    out
+}

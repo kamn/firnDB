@@ -1,0 +1,306 @@
+/// Counts that need no rows, next to the same counts from rows and to a list of what there is.
+namespace clot
+
+/// A fact of the model: value `v` of attribute `a` has a place in `pool(a)`. It was there from after `from` up to `to`.
+@derive(Copy)
+priv struct Held1 { e: u64, a: u64, v: u64, from: u64, to: u64 }
+
+priv const LONG: str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+
+priv fn counted_schema() -> Vec<Attr> {
+    [
+        Attr { name: "one", kind: .Int }, Attr { name: "many", kind: .Int, many: true }, Attr { name: "text", kind: .Text }, Attr { name: "texts", kind: .Text, many: true },
+        Attr { name: "ref", kind: .Ref }, Attr { name: "refs", kind: .Ref, many: true }, Attr { name: "bool", kind: .Bool }, Attr { name: "dec", kind: .Decimal, many: true },
+        Attr { name: "at", kind: .Instant }, Attr { name: "uuid", kind: .Uuid, many: true }, Attr { name: "bytes", kind: .Bytes }, Attr { name: "key", kind: .Int, unique: true }, Attr { name: "keys", kind: .Text, unique: true, many: true },
+    ]
+}
+
+/// Some values of attribute `a`. The entities 1, 2 and 70 are always there.
+priv fn pool(a: u64) -> Vec<Value> {
+    match a {
+        0 | 1 => [int(-300), int(-1), int(0), int(5), int(std.i64.MAX)],
+        2 | 3 | 12 => [text(""), text("a"), text("a\u{0}"), text("a\u{0}b"), text("ab"), text("${LONG}x"), text("${LONG}y")],
+        4 | 5 => [ref_to(1), ref_to(2), ref_to(70)],
+        6 => [.Bool { b: false }, .Bool { b: true }],
+        7 => [dec("-1.5"), dec("0"), dec("1.5"), dec("15"), dec("0.15")],
+        8 => [at(-70), at(0), at(70), at(1_800_000_000_000)],
+        9 => [uuid_of(0), uuid_of(1), uuid_of(2)],
+        10 => [bytes_of_n(0), bytes_of_n(1), bytes_of_n(2)],
+        _ => [int(1), int(2), int(3), int(400), int(500), int(-600)],
+    }
+}
+
+/// An entity, whose number takes one byte in a key, or two, three, or all.
+priv fn some_entity(mut t: std.Tape) -> u64 { match t.pick(5) { 0 | 1 => 1 + t.pick(8), 2 => 58 + t.pick(12), 3 => 4090 + t.pick(12), _ => (1 << 42) - 3 + t.pick(6) } }
+
+/// The facts that `n` changes make at `t`, as what is added to `ops`. Each fact changes once at most.
+priv fn change(mut t: std.Tape, mut facts: Vec<Held1>, tx: u64, n: u64) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    let schema = counted_schema()
+    let touched: Vec<(u64, u64)> = []
+    // Most changes are of a few attributes, so that a value has facts in several blocks.
+    let some: Vec<u64> = [t.pick(13), t.pick(13)]
+    // All facts of a value end.
+    if t.pick(6) == 0 {
+        let (a, v) = (some[0], t.pick(3))
+        for i in 0..facts.len() { let f = facts[i]; if f.a == a && f.v == v && f.to == std.u64.MAX { facts[i].to = tx; touched.push((f.e, a)); ops.push(del(f.e, schema[a].name, pool(a)[v])) } }
+    }
+    for _i in 0..n {
+        let a = if t.pick(5) == 0 { t.pick(13) } else { some[t.pick(2)] }
+        let (e, v) = (some_entity(mut t), t.pick(pool(a).len()))
+        if touched.contains((e, a)) { continue }
+        let there: Option<u64> = .None
+        let taken = false
+        for i in 0..facts.len() {
+            let f = facts[i]
+            if f.to < std.u64.MAX || f.a != a { continue }
+            if f.e == e && (f.v == v || !schema[a].many) { there = .Some(i) } else if f.v == v && schema[a].unique { taken = true }
+        }
+        if there is .Some(i) && (facts[i].v == v || t.bool()) {
+            facts[i].to = tx
+            ops.push(del(e, schema[a].name, pool(a)[facts[i].v]))
+        } else {
+            if taken || (schema[a].unique && touched.any({ x => x.1 == a })) { continue }
+            if there is .Some(i) { facts[i].to = tx }
+            facts.push(Held1 { e, a, v, from: tx, to: std.u64.MAX })
+            ops.push(add(e, schema[a].name, pool(a)[v]))
+        }
+        touched.push((e, a))
+    }
+    ops
+}
+
+/// The entity and the value of each fact of `a` that is in view, once.
+priv fn pairs_in(facts: Vec<Held1>, a: u64, after: u64, upto: u64, history: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for f in facts { if f.a == a && f.from > after && f.from <= upto && (history || f.to > upto) { out.push((f.e, f.v)) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// How many different ones there are.
+priv fn unlike_ones(xs: Vec<u64>) -> u64 { let ys = xs.clone(); ys.sort(); ys.dedup(); ys.len() }
+
+priv fn none_or(k: u64) -> str { if k == 0 { "nil" } else { "$k" } }
+
+/// The rows of each value that has some.
+priv fn by_value(vs: Vec<Value>, all: Vec<u64>, f: |u64| -> Vec<Cell>) -> str {
+    let rows: Vec<Vec<Cell>> = []
+    for v in 0..vs.len() {
+        let k = all.count { x => x == v }
+        if k == 0 { continue }
+        let r: Vec<Cell> = [Cell.of(vs[v])]
+        r.append_move(f(k))
+        rows.push(r)
+    }
+    rows.sort()
+    "${rows_of(rows)}"
+}
+
+/// Asks for all kinds of counts of attribute `a` in a view, and says what is wrong. `n` is how often it was without rows.
+priv fn wrong_counts(src: Source, facts: Vec<Held1>, a: u64, after: u64, upto: u64, history: bool, mut n: Vec<u64>) -> str needs { std.sys.Fs } {
+    let at = counted_schema()[a].clone()
+    let vs = pool(a)
+    let pairs = pairs_in(facts, a, after, upto, history)
+    let es: Vec<u64> = pairs.map { p => p.0 }
+    let all: Vec<u64> = pairs.map { p => p.1 }
+    let one = (upto + a) % vs.len()
+    let of_one = all.count { x => x == one }
+    // What is asked, the pattern, whether it needs no rows, and the answer.
+    let single = !at.many
+    let asked: Vec<(str, str, bool, str)> = [
+        (":find ?v (count ?e)", "?e :A ?v", true, by_value(vs, all) { k => [num(k.to_i64())] }),
+        (":find (count-distinct ?e) ?v (count ?v) ?v :with ?e", "?e :A ?v", true, ""),
+        (":find (count ?e) .", "?e :A ?v", single, none_or(unlike_ones(es))),
+        (":find (count ?e) .", "?e :A _", single, none_or(unlike_ones(es))),
+        (":find (count ?e) . :with ?v", "?e :A ?v", true, none_or(pairs.len())),
+        (":find (count-distinct ?e) .", "?e :A ?v", single, none_or(unlike_ones(es))),
+        (":find [(count-distinct ?e) (count ?v)] :with ?v", "?e :A ?v", single, if pairs.is_empty() { "nil" } else { "[${unlike_ones(es)} ${pairs.len()}]" }),
+        (":find ?v (count ?v)", "?e :A ?v", at.unique, by_value(vs, all) { _k => [num(1)] }),
+        (":find (count ?v) .", "_ :A ?v", at.unique, none_or(unlike_ones(all))),
+        (":find ?v (count-distinct ?v) :with ?e", "?e :A ?v", false, by_value(vs, all) { _k => [num(1)] }),
+        (":find ?v (count ?e) (min ?v)", "?e :A ?v", false, ""),
+        (":find (count ?e) . :in $ ?v", "?e :A ?v", true, none_or(of_one)),
+        (":find ?v (count ?e) (count-distinct ?e) :in $ ?v", "?e :A ?v", true, if of_one == 0 { "[]" } else { "${rows_of([[Cell.of(vs[one]), num(of_one.to_i64()), num(of_one.to_i64())]])}" }),
+        (":find (count ?v) . :in $ ?v", "_ :A ?v", false, if of_one == 0 { "nil" } else { "1" }),
+        (":find (count ?e) . :in $ ?e", "?e :A ?v", false, ""),
+        (":find (count ?e) .", "?e :A ?e", false, none_or(pairs.count { p => at.kind == .Ref && vs[p.1] == ref_to(p.0) })),
+    ]
+    for (what, pattern, short, want) in asked {
+        if pattern == "?e :A ?e" && at.kind != .Ref { continue }
+        let inputs: Vec<Cell> = if what.contains("$ ?v") { [Cell.of(vs[one])] } else if what.contains("$ ?e") { [ent(1)] } else { [] }
+        let clause = pattern.replace(":A", ":${at.name}")
+        let m = Meter {}
+        let got = try { "${answer("[$what :where [$clause]]", [src], inputs, mut m)?}" } catch { e => "$e" }
+        // What the answer costs is what is kept.
+        n[if m.counted > 0 { 0 } else { 1 }] += 1
+        if m.counted != (if short && !history { 1 } else { 0 }) { return "$what [$clause] took ${m.counted}" }
+        if !want.is_empty() && got != want { return "$what [$clause]\n gave   $got\n wanted $want" }
+        if history { continue }
+        // The same with rows: it asks for the operation too.
+        let slow = Meter {}
+        let same = try { "${answer("[$what :where [$clause _ true]]", [src], inputs, mut slow)?}" } catch { e => "$e" }
+        if slow.counted > 0 || got != same { return "$what [$clause]\n gave      $got\n from rows $same" }
+    }
+    ""
+}
+
+/// Puts the changes of transaction `tx` in effect as `transact` does before it writes them. Gives each key that came, and
+/// each that went.
+priv fn half_way(mut db: Db, facts: Vec<Held1>, tx: u64) -> Vec<(Hit, Option<(u64, u64)>, bool)> needs { std.sys.Fs } fails { Error } {
+    let done: Vec<(Hit, Option<(u64, u64)>, bool)> = []
+    for f in facts {
+        let v = pool(f.a)[f.v].clone()
+        let i = done.len()
+        if f.to == tx {
+            let was: Vec<Hit> = []
+            { let c = scan(db.now(), true, of_entity(f.e, .Some(f.a), .Some(v.clone()))); while next_hit(mut c)? is .Some(h) { was.push(h.clone()) } }
+            done.push(if was[0].f.t > db.covered { (was[0].clone(), .None, false) } else { (was[0].clone(), .Some((tx, i)), true) })
+        }
+        if f.from == tx { done.push((Hit { e: f.e, i, f: Fact { a: f.a, v, t: tx, add: true } }, .None, true)) }
+    }
+    for x in done { if x.2 { put_keys(mut db.tail.live, x.0, x.1) } else { take_keys(mut db.tail.live, x.0, x.1) } }
+    done
+}
+
+/// What there was to count over in the trials.
+@derive(Copy)
+priv struct Fields { runs: u64, merging: u64, apart: u64, moments: u64 }
+
+priv fn counts_trial(mut t: std.Tape, mut n: Vec<u64>, mut seen: Fields) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let old = t.pick(8) == 0
+    if old { old_file("/n.clot")? }
+    let l = Limits { facts: [4u64, 20, 60, 1000][t.pick(4)], cache: [0u64, 1200, 20000][t.pick(3)], block: [60u64, 200, 1000, 4096][t.pick(4)], merge: [1u64, 800, 1_000_000][t.pick(3)] }
+    let facts: Vec<Held1> = []
+    let long = t.pick(6) == 0
+    for round in 0..3u64 {
+        let db = start("/n.clot", round == 0 && !old, l)?
+        defer Db.close(move db)
+        if round == 0 {
+            let attrs = counted_schema()
+            attrs.push(Attr { name: "here", kind: .Bool })
+            let _ = db.declare(attrs)?
+            let _ = db.transact([add(1, "here", .Bool { b: true }), add(2, "here", .Bool { b: true }), add(70, "here", .Bool { b: true })])?
+        }
+        for _k in 0..(if long { 30u64 } else { 1 + t.pick(8) }) {
+            let tx = db.t() + 1
+            let before = facts.clone()
+            let ops = change(mut t, mut facts, tx, if long { 2 } else { t.pick(60) })
+            if ops.is_empty() { facts = before; continue }
+            let a = t.pick(13)
+            if t.pick(4) == 0 {
+                let done = half_way(mut db, facts, tx)?
+                let odd = wrong_counts(.Now { s: view_at(db, tx) }, facts, a, 0, tx, false, mut n)
+                if !odd.is_empty() { return "in a transaction: $odd" }
+                for x in done { if x.2 { take_keys(mut db.tail.live, x.0, x.1) } else { put_keys(mut db.tail.live, x.0, x.1) } }
+                seen.moments += 1
+            }
+            let got = db.transact(ops)?
+            if got != tx { return "no transaction for ${ops.len()} changes" }
+            if db.runs.len() > 1 { seen.runs += 1 }
+            if db.merge.to > 0 { seen.merging += 1 }
+            if db.runs.len() > 0 && facts.any({ f => f.to == tx && f.from <= db.covered }) { seen.apart += 1 }
+            if long && t.pick(8) > 0 { continue }
+            for b in [a, t.pick(13)] {
+                let odd = wrong_counts(.Now { s: db.now() }, facts, b, 0, tx, false, mut n)
+                if !odd.is_empty() { return "now: $odd" }
+                let at = t.pick(tx + 1)
+                let was = db.as_of(at)
+                // Before the attributes there is nothing to ask.
+                if at > 0 { odd = wrong_counts(.Now { s: was }, facts, b, 0, at, false, mut n) }
+                if !odd.is_empty() { return "as of $at: $odd" }
+                let (later, ever) = (db.since(at), db.history())
+                odd = wrong_counts(.Past { p: later }, facts, b, at, tx, false, mut n)
+                if !odd.is_empty() { return "since $at: $odd" }
+                odd = wrong_counts(.Past { p: ever }, facts, b, 0, tx, true, mut n)
+                if !odd.is_empty() { return "history: $odd" }
+            }
+        }
+        if !is_sound(db.cache) { return "the cache is wrong about itself" }
+    }
+    ""
+}
+
+priv fn assert_counts(seed: u64) needs { std.test.Asserts } {
+    let n: Vec<u64> = [0, 0]
+    let seen = Fields { runs: 0, merging: 0, apart: 0, moments: 0 }
+    let proof = verify.check(name: "counts", seed: seed, trials: 120) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let wrong = try { counts_trial(mut t, mut n, mut seen)? } catch { e => "$e" }
+            if !wrong.is_empty() { std.test.fail_msg(wrong) }
+            wrong.is_empty()
+        }
+    }
+    proof.assert_ok()
+    // Most kinds of files and both ways have to be common.
+    if n[0] < 15000 || n[1] < 15000 || seen.runs < 300 || seen.merging < 60 || seen.apart < 300 || seen.moments < 100 { std.test.fail_msg("too few of some: $n ${seen.runs} ${seen.merging} ${seen.apart} ${seen.moments}") }
+}
+
+test "random counts: the same without rows, with rows and by a list of all facts, 1 of 2" { assert_counts(21) }
+test "random counts: the same without rows, with rows and by a list of all facts, 2 of 2" { assert_counts(22) }
+
+/// Used rows or an error, for `query` with a limit.
+priv fn cost_of(s: State, query: str, inputs: Vec<Cell>, max: u64) -> str needs { std.sys.Fs } {
+    let m = Meter {}
+    try { let c = answer(query.replace("MAX", "$max"), [.Now { s }], inputs, mut m)?; "$c for ${m.used}" } catch { Error.Query { why, .. } => why, e => "$e" }
+}
+
+test "what is only counted costs its groups, unless it can be asked again and again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/n.clot", true, Limits { facts: 30, block: 200 })?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "g", kind: .Int }, Attr { name: "all", kind: .Int, many: true }])?
+        for k in 0..4u64 { let _ = db.transact([add(k * 25 + i + 1, "g", int(i.to_i64() % 3)) for i in 0..25u64])? }
+        let s = db.now()
+        let wrong = ""
+        let twice: Cell = .List { items: [num(7), num(8)] }
+        let none: Vec<Cell> = []
+        for (query, inputs, max, want) in [
+            ("[:find ?g (count ?e) :where [?e :g ?g] :max-rows MAX]", none.clone(), 3u64, "[[0 36] [1 32] [2 32]] for 3"),
+            ("[:find ?g (count ?e) :where [?e :g ?g] :max-rows MAX]", none.clone(), 2, "the query made more than 2 rows: it may never end, or needs a higher :max-rows"),
+            ("[:find (count ?e) . :where [?e :g] :max-rows MAX]", none.clone(), 1, "100 for 1"),
+            ("[:find (count ?e) . :where [?e :g 1] :max-rows MAX]", none.clone(), 1, "32 for 1"),
+            // Other aggregates that keep no rows. Different values are kept.
+            ("[:find (sum ?g) . :with ?e :where [?e :g ?g] :max-rows MAX]", none.clone(), 1, "96 for 1"),
+            ("[:find ?g (max ?e) :where [?e :g ?g] :max-rows MAX]", none.clone(), 3, "[[0 100] [1 98] [2 99]] for 3"),
+            ("[:find (count-distinct ?g) . :where [?e :g ?g] :max-rows MAX]", none.clone(), 3, "3 for 3"),
+            ("[:find (distinct ?e) . :where [?e :g ?g] :max-rows MAX]", none.clone(), 99, "the query made more than 99 rows: it may never end, or needs a higher :max-rows"),
+            // Rows that are kept, or that were made from others.
+            ("[:find (median ?g) . :with ?e :where [?e :g ?g] :max-rows MAX]", none.clone(), 199, "the query made more than 199 rows: it may never end, or needs a higher :max-rows"),
+            ("[:find (count ?e) . :where [?e :g ?g] [(> ?g 0)] :max-rows MAX]", none.clone(), 163, "the query made more than 163 rows: it may never end, or needs a higher :max-rows"),
+            ("[:find (count ?e) . :with ?f :where [?e :g] [?f :g] :max-rows MAX]", none.clone(), 9999, "the query made more than 9999 rows: it may never end, or needs a higher :max-rows"),
+            // The same facts for each input, and for each row of an outer query.
+            ("[:find (count ?e) . :with ?x :in $ [?x ...] :where [?e :g ?g] :max-rows MAX]", [twice.clone()], 199, "the query made more than 199 rows: it may never end, or needs a higher :max-rows"),
+            ("[:find ?g ?n :where [?e :g ?g] [(q [:find (count ?e) . :in $ ?g :where [?e :g ?g]] $$ ?g) ?n] :max-rows MAX]", none.clone(), 400, "[[0 36] [1 32] [2 32]] for 312"),
+            ("[:find ?x ?n :in $ [?x ...] :where [(q [:find (count ?e) . :in $ ?x :where [?e :g]] $$ ?x) ?n] :max-rows MAX]", [twice], 200, "the query made more than 200 rows: it may never end, or needs a higher :max-rows"),
+        ] {
+            let got = cost_of(s, query, inputs, max)
+            if got != want { wrong.push("\n$query $max\n gave   $got\n wanted $want") }
+        }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+    }
+}
+
+test "a value with thousands of facts, in blocks of the usual size" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/n.clot", true, Limits { facts: 3000 })?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "g", kind: .Int }])?
+        let want: Vec<i64> = [0, 0, 0]
+        // All sizes of a number, close to where one more byte is needed.
+        for from in [1u64, 3000, 262_000, (1 << 42) - 500, 1 << 50] {
+            let _ = db.transact([add(from + i, "g", int(i.to_i64() % 3)) for i in 0..1500u64])?
+            for v in 0..3u64 { want[v] += 500 }
+        }
+        // One of them ends and comes back, one goes on, and one ends.
+        let _ = db.transact([del(3000, "g", int(0)), add(3001, "g", int(2)), del(262_002, "g", int(2))])?
+        let _ = db.transact([add(3000, "g", int(0))])?
+        want[1] -= 1
+        assert db.runs.len() > 0
+        for v in 0..3i64 { assert want[v.to_u64()].to_u64() == db.now().find("g", int(v))?.len() }
+        assert "${db.now().q("[:find ?g (count ?e) :where [?e :g ?g]]", [])?}" == "[[0 ${want[0]}] [1 ${want[1]}] [2 ${want[2]}]]"
+        assert "${db.as_of(6).q("[:find ?g (count ?e) :where [?e :g ?g]]", [])?}" == "[[0 2500] [1 2500] [2 2500]]"
+        assert "${db.since(6).q("[:find ?g (count ?e) :where [?e :g ?g]]", [])?}" == "[[0 1] [2 1]]"
+    }
+}
