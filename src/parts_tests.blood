@@ -1,0 +1,280 @@
+/// Functions, aggregates, the schema and transactions as data, and functions of the caller, in queries.
+namespace clot
+
+test "split gives what Java gives" {
+    // Made with `String.split` of Java 21, with the limits 0, 1, 2, 3 and -1. Each part ends with a point, and a new line is ~.
+    let cases: Vec<(str, str, str, str)> = [
+        ("a,b,c", ",", "both", "a.|b.|c. / a,b,c. / a.|b,c. / a.|b.|c. / a.|b.|c."),
+        ("a,b,,", ",", "both", "a.|b. / a,b,,. / a.|b,,. / a.|b.|,. / a.|b.|.|."),
+        (",a", ",", "both", ".|a. / ,a. / .|a. / .|a. / .|a."),
+        (",,", ",", "both", " / ,,. / .|,. / .|.|. / .|.|."),
+        ("", ",", "both", ". / . / . / . / ."),
+        ("abc", ",", "both", "abc. / abc. / abc. / abc. / abc."),
+        ("abc", "", "both", "a.|b.|c. / abc. / a.|bc. / a.|b.|c. / a.|b.|c.|."),
+        ("", "", "both", ". / . / . / . / ."),
+        ("a1b22c", "\\d", "pattern", "a.|b.|.|c. / a1b22c. / a.|b22c. / a.|b.|2c. / a.|b.|.|c."),
+        ("a1b22c", "\\d", "text", "a1b22c. / a1b22c. / a1b22c. / a1b22c. / a1b22c."),
+        ("a1b22c", "\\d+", "pattern", "a.|b.|c. / a1b22c. / a.|b22c. / a.|b.|c. / a.|b.|c."),
+        ("a1b22c", "\\d+", "text", "a1b22c. / a1b22c. / a1b22c. / a1b22c. / a1b22c."),
+        ("aab", "a*", "pattern", ".|.|b. / aab. / .|b. / .|.|b. / .|.|b.|."),
+        ("aab", "a*", "text", "aab. / aab. / aab. / aab. / aab."),
+        ("baac", "a*", "pattern", "b.|.|c. / baac. / b.|c. / b.|.|c. / b.|.|c.|."),
+        ("baac", "a*", "text", "baac. / baac. / baac. / baac. / baac."),
+        ("  a b ", "\\s+", "pattern", ".|a.|b. /   a b . / .|a b . / .|a.|b . / .|a.|b.|."),
+        ("  a b ", "\\s+", "text", "  a b . /   a b . /   a b . /   a b . /   a b ."),
+        ("a.b.c", ".", "pattern", " / a.b.c. / .|.b.c. / .|.|b.c. / .|.|.|.|.|."),
+        ("a.b.c", ".", "text", "a.|b.|c. / a.b.c. / a.|b.c. / a.|b.|c. / a.|b.|c."),
+        ("boo:and:foo", "o", "both", "b.|.|:and:f. / boo:and:foo. / b.|o:and:foo. / b.|.|:and:foo. / b.|.|:and:f.|.|."),
+        ("é日,ü", ",", "both", "é日.|ü. / é日,ü. / é日.|ü. / é日.|ü. / é日.|ü."),
+        ("é日ü", "", "both", "é.|日.|ü. / é日ü. / é.|日ü. / é.|日.|ü. / é.|日.|ü.|."),
+        ("x", "x", "both", " / x. / .|. / .|. / .|."),
+        ("xx", "x|", "pattern", " / xx. / .|x. / .|.|. / .|.|.|."),
+        ("xx", "x|", "text", "xx. / xx. / xx. / xx. / xx."),
+        ("one  two", " ", "both", "one.|.|two. / one  two. / one.| two. / one.|.|two. / one.|.|two."),
+        ("a,b;c", "[,;]", "pattern", "a.|b.|c. / a,b;c. / a.|b;c. / a.|b.|c. / a.|b.|c."),
+        ("a,b;c", "[,;]", "text", "a,b;c. / a,b;c. / a,b;c. / a,b;c. / a,b;c."),
+        ("ab12", "(?i)B|$", "pattern", "a.|12. / ab12. / a.|12. / a.|12.|. / a.|12.|."),
+        ("ab12", "(?i)B|$", "text", "ab12. / ab12. / ab12. / ab12. / ab12."),
+        ("a\nb\n", "\n", "both", "a.|b. / a~b~. / a.|b~. / a.|b.|. / a.|b.|."),
+        ("aXbxc", "(?i)x", "pattern", "a.|b.|c. / aXbxc. / a.|bxc. / a.|b.|c. / a.|b.|c."),
+        ("aXbxc", "(?i)x", "text", "aXbxc. / aXbxc. / aXbxc. / aXbxc. / aXbxc."),
+        ("a(b)c", "(b)", "pattern", "a(.|)c. / a(b)c. / a(.|)c. / a(.|)c. / a(.|)c."),
+        ("a(b)c", "(b)", "text", "a.|c. / a(b)c. / a.|c. / a.|c. / a.|c."),
+        ("a b", "\\b", "pattern", "a.| .|b. / a b. / a.| b. / a.| .|b. / a.| .|b.|."),
+        ("a b", "\\b", "text", "a b. / a b. / a b. / a b. / a b."),
+        ("a b", "^", "both", "a b. / a b. / a b. / a b. / a b."),
+    ]
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let wrong = ""
+        for c in cases { for pattern in [true, false] {
+            if c.2 == (if pattern { "text" } else { "pattern" }) { continue }
+            let sep = if pattern { "#\"${c.1}\"" } else { std.text.fmt_quoted(c.1) }
+            let got: Vec<str> = []
+            for limit in ["0", "1", "2", "3", "-1"] {
+                let x = try { db.now().q("[:find ?p . :where [(split ${std.text.fmt_quoted(c.0)} $sep $limit) ?p]]", [])? } catch { e => word("$e") }
+                got.push(std.text.join(x.items().map({ p => "${text_in(p).replace("\n", "~")}." }), "|"))
+            }
+            if std.text.join(got, " / ") != c.3 { wrong.push("\n${c.0} by $sep\n   gave   ${std.text.join(got, " / ")}\n   wanted ${c.3}") }
+        } }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        each(db.now(), [
+            ("[:find ?p . :where [(split \"a,b,,\" \",\") ?p]]", "[\"a\" \"b\"]"), ("[:find ?p . :where [(clojure.string/split \",,\" #\",\") ?p]]", "[]"), ("[:find [?n ...] :where [?e :p/name ?n] [(split ?n \"a\") [?x ?y]] [(= ?y \"y\")]]", "error 1 parts, and the binding has 2"),
+            ("[:find ?n ?p :where [?e :p/name ?n] [(split ?n #\"[ao]\") [?p ...]] [(> ?n \"C\")] [(< ?n \"Ed\")]]", "[[\"Cy\" \"Cy\"] [\"Di\" \"Di\"]]"),
+            ("[:find ?p . :where [(split 5 \",\") ?p]]", "error is not a text"), ("[:find ?p . :where [(split \"a\" 5) ?p]]", "error is not a text"), ("[:find ?p . :where [(split \"a\" \",\" \"1\") ?p]]", "error is not a whole number"), ("[:find ?p . :where [(split \"a\" #\"(\") ?p]]", "error the pattern"),
+            ("[:find ?p . :where [(split \"a\") ?p]]", "error takes 2 to 3 arguments"), ("[:find ?p . :where [?e :p/age ?n] [(split ?n \",\") ?p]]", "error never equal"), ("[:find ?p . :where [?e ?a ?n] [(split ?n \"a\") ?p]]", "error takes texts, and got"), ("[:find ?p . :where [(split \"a\" \",\") ?p] [(split \"b\" \",\")]]", "error goes nowhere"),
+        ])
+        // It costs what it reads and makes.
+        let long = "a,".repeat(3000)
+        assert ask(db.now(), "[:find (count ?x) . :in $ ?t :where [(split ?t \"\") [?x ...]] :max-rows 3000]", [word(long)]).contains("more than 3000 rows")
+        for sep in ["\"\"", "#\"\"", "\"x\"", "#\"x\""] { assert ask(db.now(), "[:find (count ?x) . :in $ ?t :where [(split ?t $sep) ?x]]", [word("x".repeat(1_100_000))]).contains("too large") }
+    }
+}
+
+test "functions that people of Clojure expect" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let all: Vec<(str, str)> = []
+        for c in [("(first [3 4])", "3"), ("(last [3 4])", "4"), ("(first [])", "nil"), ("(last [])", "nil"), ("(nth [3 4] 1)", "4"), ("(nth [3 4] 2)", "error part 2 of a list of 2"), ("(nth [3 4] -1)", "error part -1"), ("(first \"ab\")", "error takes a list"), ("(nth \"ab\" 0)", "error takes a list"), ("(nth [1] \"0\")", "error is not a whole number"),
+            ("(index-of \"é日ab\" \"a\")", "2"), ("(index-of \"ab\" \"c\")", "nil"), ("(index-of \"ab\" \"\")", "0"), ("(index-of \"ab\" 1)", "error is not a text"),
+            ("(parse-long \"-12\")", "-12"), ("(parse-long \"+12\")", "12"), ("(parse-long \"9223372036854775808\")", "nil"), ("(parse-long \"1 \")", "nil"), ("(parse-long \"\")", "nil"), ("(parse-long \"1_0\")", "nil"), ("(parse-long 5)", "error is not a text"),
+            ("(parse-uuid \"$ID\")", "#uuid \"$ID\""), ("(parse-uuid \"x\")", "nil"), ("(name :a/b)", "\"b\""), ("(name \"b\")", "\"b\""), ("(namespace :a/b)", "\"a\""), ("(namespace :b)", "nil"), ("(name \"/\")", "\"/\""), ("(namespace \"/\")", "nil"), ("(name 5)", "error is not a text"),
+            ("(uuid? #uuid \"$ID\")", "true"), ("(uuid? \"$ID\")", "false"), ("(inst? #inst \"2026-01-01\")", "true"), ("(inst? 5)", "false"), ("(bytes? #bytes \"00\")", "true"), ("(bytes? 0)", "false"), ("(str nil 1)", "\"1\"")] { all.push(("[:find ?r . :where [${c.0} ?r]]", c.1.clone())) }
+        each(db.now(), all)
+        each(db.now(), [
+            ("[:find [?s ...] :where [_ ?a] [(namespace ?a) ?s]]", "[\"p\"]"), ("[:find [?n ...] :where [1 ?a] [(name ?a) ?n]]", "[\"age\" \"friend\" \"name\" \"ok\" \"tag\"]"),
+            // What gives no value drops the row, and what gives one of another kind is an error.
+            ("[:find ?e :where [?e :p/name ?n] [(index-of ?n \"a\") ?i] [(= ?i 1)]]", "[[6]]"), ("[:find ?e :where [?e :p/name ?n] [(parse-uuid ?n) ?i]]", "[]"), ("[:find ?e :where [?e :p/age ?n] [(parse-long ?n) ?i]]", "error never equal"), ("[:find ?e :where [?e :p/name ?n] [(index-of ?n \"a\") ?i] [?e :p/tag ?i]]", "error never equal"),
+            ("[:find ?e :where [?e :p/age ?n] [(first ?n) ?i]]", "error takes a list"),
+        ])
+    }
+}
+
+test "rand and sample take from the values of a group, and the same each time" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let seen: Set<str> = Set.new()
+        let counts: [u64; 4] = [0u64; 4]
+        for seed in 0..400u64 {
+            let r = "$seed"
+            let one = ask(s, "[:find (rand ?x) . :where [(ground [0 1 2 3]) [?x ...]] :seed $r]", [])
+            assert one == ask(s, "[:seed $r :find (rand ?x) . :where [(ground [3 2 1 0]) [?x ...]]]", [])
+            counts[std.text.parse_u64(one)?] += 1
+            let two = s.q("[:find (sample 3 ?x) . :where [(ground [3 0 2 1]) [?x ...]] :seed $r]", [])?.items()
+            let _ = seen.insert("$two")
+            assert two == s.q("[:find (sample 3 ?x) . :where [(ground [1 2 0 3 0]) [?x ...]] :seed $r]", [])?.items()
+            assert two.len() == 3 && two[0] != two[1] && two[1] != two[2] && two[0] != two[2]
+        }
+        // Each is taken about as often, and in each order.
+        for n in counts { assert n > 60 && n < 140 }
+        assert seen.len() == 24
+        each(s, [
+            ("[:find (count ?y) . :where [(q [:find (rand 50 ?x) . :where [(ground [1 2]) [?x ...]]] $) [?y ...]]]", "2"), ("[:find (sample 9 ?a) . :where [_ :p/age ?a]]", "[41 30]"), ("[:find (sample 9 ?a) . :with ?e :where [?e :p/age ?a] [(= ?a 30)]]", "[30]"), ("[:find (rand 3 ?a) . :with ?e :where [?e :p/age ?a] [(= ?a 30)]]", "[30 30 30]"),
+            ("[:find ?t (rand ?e) :where [?e :p/tag ?t] [(= ?t \"blue\")]]", "[[\"blue\" 1]]"), ("[:find (rand ?a) . :where [_ :p/age ?a] [(< ?a 0)]]", "nil"),
+            ("[:find (sample ?a) . :where [_ :p/age ?a]]", "error needs a number"), ("[:find (rand 0 ?a) . :where [_ :p/age ?a]]", "error can't take"), ("[:find (sample -1 ?a) . :where [_ :p/age ?a]]", "error can't take"), ("[:find (rand 100000000000 ?a) . :where [_ :p/age ?a]]", "error more than 5000000 rows"), ("[:find ?a :where [_ :p/age ?a] :seed -1]", "error :seed needs a number"),
+        ])
+        // Groups and columns don't take from the same place.
+        let rows: Vec<Vec<Cell>> = []
+        for g in 0..40i64 { for x in 0..5i64 { rows.push([num(g), num(x)]) } }
+        let got = s.q("[:find ?g (rand ?x) (rand ?x) :in $ $$r :where [$$r ?g ?x]]", [rows_of(rows)])?
+        let (same, picks): (u64, Set<str>) = (0, Set.new())
+        for r in got.items() { if r.items()[1] == r.items()[2] { same += 1 }; let _ = picks.insert("${r.items()[1]}") }
+        assert same < 20 && picks.len() == 5
+        // Whole numbers and decimals stay what they are.
+        assert ask(s, "[:find (sample 5 ?x) . :where [(ground [1 1.5]) [?x ...]]]", []).contains("1.5M") && !ask(s, "[:find (sample 5 ?x) . :where [(ground [1 1.5]) [?x ...]]]", []).contains("1M")
+    }
+}
+
+test "the schema as data" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        each(db.now(), [
+            ("[:find [?n ...] :where [?a :db/ident ?n]]", "[\"p/age\" \"p/boss\" \"p/friend\" \"p/name\" \"p/ok\" \"p/tag\"]"), ("[:find [?a ...] :where [?a :db/valueType :db.type/ref]]", "[\"p/boss\" \"p/friend\"]"), ("[:find ?t . :where [:p/age :db/valueType ?t]]", "\"db.type/long\""), ("[:find [?a ...] :where [?a :db/cardinality :db.cardinality/many]]", "[\"p/friend\" \"p/tag\"]"), ("[:find ?a . :where [?a :db/unique]]", "\"p/name\""), ("[:find ?a . :where [?a :db/unique :db.unique/value]]", "\"p/name\""), ("[:find ?a ?u :where [?a :db/unique ?u]]", "[[\"p/name\" \"db.unique/value\"]]"),
+            // An attribute is its name, also where it is a variable in a pattern.
+            ("[:find ?a ?v :where [1 ?a ?v] [?a :db/valueType :db.type/boolean]]", "[[\"p/ok\" true]]"), ("[:find ?a (count ?v) :where [?e ?a ?v] [?a :db/cardinality :db.cardinality/many]]", "[[\"p/friend\" 3] [\"p/tag\" 2]]"), ("[:find ?a :where [?a :db/ident] (not [_ ?a])]", "[]"), ("[:find ?a :where [?a :db/ident ?a] [?a :db/unique]]", "[[\"p/name\"]]"), ("[:find ?e :where [:p/age :db/ident :p/age] [?e :p/age 41]]", "[[3]]"), ("[:find ?e :where [:p/age :db/ident :p/name] [?e :p/age 41]]", "[]"),
+            ("[:find ?a :where [?a :db/valueType :db.type/strin]]", "error is no value of :db/valueType"), ("[:find ?a :where [?a :db/unique :db.unique/identity]]", "error is no value"), ("[:find ?a :where [?a :db/valueType 5]]", "error keywords"), ("[:find ?t :where [:p/agee :db/valueType ?t]]", "error :p/agee is not in the schema"), ("[:find ?t :where [?t :db/ident :p/agee]]", "error not in the schema"), ("[:find ?t :where [5 :db/valueType ?t]]", "error must be named"), ("[:find ?a :where [?a :db/valuetype ?t]]", "error not in the schema"),
+            ("[:find ?a :where [?a :db/ident ?n] [?a :p/name ?x]]", "error never equal"), ("[:find ?a :where [?a :db/ident ?n] [_ :p/age ?n]]", "error never equal"), ("[:find ?a :where [?a :db/ident ?n ?t]]", "error only an attribute and a value"),
+            ("[:find ?a . :in $ $$r :where [$$r ?a]]", "error"),
+        ])
+        assert ask(db.now(), "[:find ?t :in $ ?a :where [?a :db/valueType ?t]]", [word("p/agee")]).contains("not in the schema") && ask(db.now(), "[:find ?a :in $ ?n :where [?a :db/ident ?n]]", [word("p/agee")]).contains("not in the schema")
+        assert ask(db.now(), "[:find ?a :in $ ?t :where [?a :db/unique ?t]]", [word("db.unique/value")]) == "[[\"p/name\"]]" && ask(db.now(), "[:find ?a :in $ ?t :where [?a :db/unique ?t]]", [num(5)]).contains("must be a text")
+        assert past(db.history(), "[:find (count ?n) . :where [?a :db/ident ?n]]") == "6" && ask(db.as_of(0), "[:find ?n :where [?a :db/ident ?n]]", []) == "[]"
+        // Kinds and words for all of them. An attribute of that name of your own comes first.
+        let _ = db.declare([Attr { name: "u", kind: .Uuid }, Attr { name: "b", kind: .Bytes }, Attr { name: "d", kind: .Decimal }, Attr { name: "i", kind: .Instant }, Attr { name: "db/ident", kind: .Int }])?
+        assert ask(db.now(), "[:find [?t ...] :where [_ :db/valueType ?t]]", []) == "[\"db.type/bigdec\" \"db.type/boolean\" \"db.type/bytes\" \"db.type/instant\" \"db.type/long\" \"db.type/ref\" \"db.type/string\" \"db.type/uuid\"]"
+        assert ask(db.now(), "[:find ?n :where [?a :db/ident ?n]]", []) == "[]"
+    }
+}
+
+test "transactions as data" {
+    // The time of each transaction is that of the one before, or a second later.
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let _ = db.transact([add(3, "p/age", int(42)), del(2, "p/tag", text("red"))])?
+        let _ = db.transact([add(4, "p/age", int(7))])?
+        let changed = "[[2 \"p/tag\" \"red\" false] [3 \"p/age\" 41 false] [3 \"p/age\" 42 true]]"
+        each(db.now(), [
+            ("[:find [?t ...] :where [(tx-ids $ 2 4) [?t ...]]]", "[2 3]"), ("[:find [?t ...] :where [(tx-ids $ nil nil) [?t ...]]]", "[1 2 3 4]"), ("[:find [?t ...] :where [(tx-ids $ 3 nil) [?t ...]]]", "[3 4]"), ("[:find [?t ...] :where [(tx-ids $ -5 2) [?t ...]]]", "[1]"), ("[:find [?t ...] :where [(tx-ids $ 4 2) [?t ...]]]", "[]"), ("[:find ?t . :where [(tx-ids $ 3 99) ?t]]", "[3 4]"),
+            ("[:find ?e ?a ?v ?op :where [(tx-data $ 3) [[?e ?a ?v _ ?op]]]]", "$changed"), ("[:find ?t ?e :where [(tx-ids $ 3 nil) [?t ...]] [(tx-data $ ?t) [[?e :p/age]]]]", "error a variable or _"), ("[:find ?t ?e :where [(tx-ids $ 3 nil) [?t ...]] [(tx-data $ ?t) [[?e ?a _ _ true]]]]", "error a variable or _"), ("[:find ?t (count ?e) :where [(tx-ids $ 3 nil) [?t ...]] [(tx-data $ ?t) [[?e _ _ ?tx _]]] [(= ?t ?tx)]]", "[[3 2] [4 1]]"),
+            ("[:find ?n :where [(tx-data $ 3) [[?e ?a ?v _ ?op]]] [?e ?a ?v] [?e :p/name ?n]]", "[[\"Cy\"]]"), ("[:find ?e :where [(tx-data $ 9) [[?e _ _ _ _]]]]", "[]"), ("[:find ?e :where [(tx-data $ 0) [[?e _ _ _ _]]]]", "[]"), ("[:find ?d . :where [(tx-data $ 4) ?d]]", "[[4 \"p/age\" 7 4 true]]"),
+            ("[:find ?e :where [(tx-data $ 3) [[?e ?a ?v]]]]", "error rows of 5 parts"), ("[:find ?e :where [(tx-data $ 3) [[?e ?a ?v ?t ?op]]] [_ :p/age ?e]]", "error never equal"), ("[:find ?e ?v :where [(tx-data $ 3) [[?e _ ?v _ _]]] [_ :p/name ?v]]", "[]"), ("[:find ?e ?v :where [(tx-data $ 3) [[?e _ ?v _ _]]] [_ :p/tag ?v]]", "[[2 \"red\"]]"), ("[:find ?e :where [(tx-data $ \"3\") [[?e _ _ _ _]]]]", "error is not a number of a transaction"), ("[:find ?e :where [(tx-data $ nil) [[?e _ _ _ _]]]]", "error is not a number of a transaction"), ("[:find ?t :where [(tx-ids $ 1.5 nil) [?t ...]]]", "error is not a number"), ("[:find ?t :where [(tx-ids $ 1) [?t ...]]]", "error takes a database and the first"), ("[:find ?t :where [(tx-ids 1 2 3) [?t ...]]]", "error takes a database"),
+            ("[:find ?t :where [?e :p/name ?n] [(tx-ids $ ?n nil) [?t ...]]]", "error never equal"), ("[:find ?x :where [?x :p/name] [(tx-data $ ?x) [[?e _ _ _ _]]]]", "error never equal"), ("[:find ?t :where [(tx-ids $ 1 2) [?t ...]] [?e :p/name ?t]]", "error never equal"),
+        ])
+        assert ask(db.as_of(3), "[:find (count ?t) . :where [(tx-ids $ nil nil) [?t ...]]]", []) == "3" && ask(db.as_of(2), "[:find ?e :where [(tx-data $ 3) [[?e _ _ _ _]]]]", []) == "[]"
+        assert past(db.since(3), "[:find ?t . :where [(tx-ids $ nil nil) ?t]]") == "[4]" && past(db.since(3), "[:find ?e :where [(tx-data $ 3) [[?e _ _ _ _]]]]") == "[]" && past(db.history(), "[:find ?e ?a ?v ?op :where [(tx-data $ 3) [[?e ?a ?v _ ?op]]]]") == changed
+        assert ask(db.now(), "[:find ?t :in $ $$r :where [(tx-ids $$r nil nil) [?t ...]]]", [rows_of([[num(1)]])]).contains("rows have no transactions")
+        assert ask(db.now(), "[:find ?t :where [(tx-ids $ nil nil) [?t ...]] :max-rows 3]", []).contains("more than 3 rows") && ask(db.now(), "[:find (count ?d) . :where [(tx-data $ 2) ?d] :max-rows 15]", []).contains("more than 15 rows")
+    }
+}
+
+test "transactions between two times" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let old = std.bytes.Bytes.new()
+        let frames = std.bytes.Bytes.new()
+        let last = genesis(false).hash
+        for i in 0..4u64 {
+            let f = frame(last, Tx { t: i + 1, at: [10i64, 20, 20, 30][i], attrs: if i == 0 { [Attr { name: "n", kind: .Int }] } else { [] }, datoms: [Datom { e: i + 1, a: 0, v: int(1), add: true }] })
+            last = hash_at(f.view_of(), f.len() - 32)
+            frames.push_bytes(f.view_of())
+            if i < 2 { continue }
+            old.push_bytes(bytes_of(Mark { t: i + 1, end: DATA + frames.len(), hash: last, ..genesis(false) }).view_of())
+            old.resize((i - 1) * SLOT, 0)
+        }
+        old.push_bytes(frames.view_of())
+        std.sys.Fs.write("/t.clot", old.view_of().to_vec())?
+        let db = Db.open("/t.clot")?
+        defer Db.close(move db)
+        for (from, to, want) in [(std.i64.MIN, 10i64, "[]"), (std.i64.MIN, 11, "[1]"), (10, 20, "[1]"), (11, 21, "[2 3]"), (20, 30, "[2 3]"), (21, std.i64.MAX, "[4]"), (31, 99, "[]"), (0, std.i64.MIN, "[]")] {
+            let got = ask(db.now(), "[:find ?t . :in $ ?a ?b :where [(tx-ids $ ?a ?b) ?t]]", [.Instant { ms: from }, .Instant { ms: to }])
+            if got != want { std.test.fail_msg("$from to $to gave $got") }
+        }
+        assert ask(db.now(), "[:find ?t . :in $ ?a :where [(tx-ids $ ?a 4) ?t]]", [.Instant { ms: 20 }]) == "[2 3]"
+        assert ask(db.now(), "[:find ?t . :in $ ?a :where [(tx-ids $ ?a 4) ?t]]", [.Decimal { d: whole(1) }]).contains("takes numbers of transactions")
+    }
+}
+
+priv fn half_of(xs: [Cell]) -> std.Result<Cell, str> {
+    if xs.len != 1 { return .Err { error: "takes one number" } }
+    let .Int { n } = xs[0] else { return .Err { error: "takes a whole number, and got ${xs[0]}" } }
+    .Ok { value: if n % 2 == 0 { .Int { n: n / 2 } } else { .Nil } }
+}
+
+priv fn mine() -> Vec<Func> {
+    [
+        Func { name: "my/half", run: half_of },
+        Func { name: "adult?", run: { xs => .Ok { value: .Bool { b: xs[0] >= Cell.Int { n: 40 } } } } },
+        Func { name: "twice", run: { xs => .Ok { value: .List { items: [xs[0].clone(), xs[0].clone()] } } } },
+        Func { name: "big", run: { xs => .Ok { value: word("x".repeat(if xs[0] is .Int { n } { n.to_u64() } else { 0 })) } } },
+        Func { name: "deep", run: { _ => .Ok { value: .Dict { entries: [("a", word("x".repeat(1_000_001)))] } } } },
+        Func { name: "none", run: { _ => .Ok { value: .Real { x: std.f64.NAN } } } },
+        Func { name: "shout", run: { xs => .Ok { value: if xs[0] is .Text { s } { word("$s!") } else { .Text { s: "${xs[0]}!" } } } } },
+        Func { name: "wrap", run: { xs => .Ok { value: .List { items: xs.to_vec() } } } },
+        Func { name: "gone", run: { _ => .Ok { value: .Nil } } },
+    ]
+}
+
+priv fn said(s: State, query: str, fns: Vec<Func>) -> str needs { std.sys.Fs } { try { "${s.q(query, [], fns)?}" } catch { Error.Query { line, why } => "error $line: $why", e => "$e" } }
+
+test "functions of the caller in queries" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        let wrong = ""
+        for c in [
+            ("[:find ?n ?h :where [?e :p/name ?n] [?e :p/age ?a] [(my/half ?a) ?h]]", "[[\"Ana\" 15] [\"Bo\" 15]]"), ("[:find ?n :where [?e :p/name ?n] [?e :p/age ?a] [(adult? ?a)]]", "[[\"Cy\"]]"), ("[:find ?n :where [?e :p/name ?n] [?e :p/age ?a] [(adult? ?a) false]]", "error a variable or _"), ("[:find ?b :where [_ :p/age ?a] [(adult? ?a) ?b]]", "[[false] [true]]"),
+            ("[:find ?x ?y :where [(twice 3) [?x ?y]]]", "[[3 3]]"), ("[:find ?x :where [(twice 3) [?x ...]]]", "[[3]]"), ("[:find ?n :where [?e :p/age ?a] [(my/half ?a) ?h] [?e :p/name ?n] [(my/half 60) ?b] [(= ?b 30)]]", "[[\"Ana\"] [\"Bo\"]]"), ("[:find ?e :where [?e :p/age ?a] [(my/half 60) ?a]]", "[[1] [2]]"),
+            // In a rule's `or`, in a `not`, and in a query in a query.
+            ("[:find ?e :where [?e :p/age ?a] (not [(adult? ?a)])]", "[[1] [2]]"), ("[:find ?e :where [?e :p/age ?a] (or [(adult? ?a)] [(= ?a 30)])]", "[[1] [2] [3]]"), ("[:find ?m . :where [(q [:find (max ?h) . :where [_ :p/age ?a] [(my/half ?a) ?h]] $) ?m]]", "15"),
+            // Errors have the line of the call.
+            ("[:find ?h\n :where [?e :p/name ?n]\n [(my/half ?n) ?h]]", "error 3: (my/half) takes a whole number, and got"), ("[:find ?h :where\n [(my/half 1 2) ?h]]", "error 2: (my/half) takes one number"), ("[:find ?e :where [?e :p/age ?a]\n [(my/half ?a)]]", "error 2: (my/half) stands here as a test"), ("[:find ?h :where [(my/hal 1) ?h]]", "error there is no function (my/hal)"),
+            // A value of the wrong kind is an error and no empty answer.
+            ("[:find ?e :where [(my/half 4) ?h] [?e :p/name ?h]]", "error ?h must be a text, and gets 2"), ("[:find ?e :where [(shout \"p/ag\") ?a] [?e ?a]]", "error :p/ag! is not in the schema"), ("[:find ?x :where [(my/half 4) [?x ...]]]", "error is not a list"),
+            ("[:find ?x :where [(none 1) ?x]]", "error a number that is none"), ("[:find ?x :where [(big 1000001) ?x]]", "error too large"), ("[:find ?x :where [(deep 1) ?x]]", "error too large"), ("[:find (count ?b) . :where [(ground [1 2 3 4 5]) [?x ...]] [(big 900000) ?b] :max-rows 50000]", "error more than 50000 rows"),
+            // A filter written before it protects it.
+            ("[:find ?h :where [1 ?k ?v] [1 :p/age ?v] [(my/half ?v) ?h]]", "[[15]]"),
+        ] {
+            let got = said(s, c.0, mine())
+            if !(if c.1.starts_with("error ") { got.starts_with("error") && got.contains(c.1["error ".len()..c.1.len()]) || got.starts_with(c.1) } else { got == c.1 }) { wrong.push("\n${c.0}\n   gave   $got\n   wanted ${c.1}") }
+        }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        // A call counts, also one that gives nothing.
+        assert said(s, "[:find ?x :where [(ground [1 3 5 7 9 11 13 15 17 19]) [?x ...]] [(my/half ?x) ?h] :max-rows 26]", mine()) == "[]" && said(s, "[:find ?x :where [(ground [1 3 5 7 9 11 13 15 17 19]) [?x ...]] [(my/half ?x) ?h] :max-rows 15]", mine()).contains("more than 15 rows")
+        for name in ["count", "q", "not=", "missing?", "tx-data", "", "?x", "$$x", "a b", "5", "split"] {
+            let got = said(s, "[:find ?e :where [?e :p/age]]", [Func { name: name.clone(), run: half_of }])
+            if !(got.contains("already") || got.contains("can't be the name")) { std.test.fail_msg("$name gave $got") }
+        }
+        assert said(s, "[:find ?e :where [?e :p/age]]", [Func { name: "f", run: half_of }, Func { name: "f", run: half_of }]).contains("given twice")
+        assert "${db.history().q("[:find ?h . :where [1 :p/age ?a] [(my/half ?a) ?h]]", [], mine())?}" == "15" && "${q("[:find ?h . :in ?a :where [(my/half ?a) ?h]]", [], [num(8)], mine())?}" == "4"
+        let up = "[[(halved ?a ?b) [(my/half ?a) ?b]] [(halved ?a ?b) [(my/half ?a) ?c] (halved ?c ?b)]]"
+        assert "${s.q("[:find [?b ...] :in $ % :where (halved 24 ?b)]", [word(up)], mine())?}" == "[3 6 12]"
+    }
+}
+
+test "functions of the caller in a pull" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = people_db()?
+        defer Db.close(move db)
+        let s = db.now()
+        for (pattern, e, want) in [
+            ("[[:p/name :xform shout]]", 1u64, "{:p/name \"Ana!\"}"), ("[[:p/name :as :n :xform shout] :p/age]", 1, "{:n \"Ana!\", :p/age 30}"),
+            // It gets all values of an attribute that has many, and what is nested.
+            ("[[:p/tag :xform wrap]]", 1, "{:p/tag [[\"red\" \"blue\"]]}"), ("[{[:p/boss :xform wrap] [:p/name]}]", 2, "{:p/boss [{:p/name \"Ana\"}]}"), ("[{[:p/_boss :xform wrap] [:p/age]}]", 1, "{:p/_boss [[{:p/age 30} {:p/age 41}]]}"),
+            // Without a value there is nothing to give it. What it gives nil for isn't there.
+            ("[[:p/age :xform my/half]]", 4, "{}"), ("[[:p/age :xform my/half :default 0]]", 4, "{:p/age 0}"), ("[[:p/age :xform my/half :default 0]]", 3, "{:p/age 0}"), ("[[:p/age :xform gone]]", 1, "{}"), ("[* [:p/age :xform my/half]]", 3, "{:db/id 3, :p/name \"Cy\", :p/boss {:db/id 1}}"),
+            ("[:p/name\n [:p/name :as :x :xform my/half]]", 1, "error 1: (my/half) takes a whole number"), ("[[:p/name :xform nope]]", 1, "error 1: :xform needs"), ("[[:p/name :xform str]]", 1, "error 1: :xform needs"), ("[[:db/id :xform shout]]", 1, "error 1: :db/id takes no"),
+        ] {
+            let got = try { "${s.pull(pattern, e, mine())?}" } catch { Error.Query { line, why } => "error $line: $why", x => "$x" }
+            if !(if want.starts_with("error") { got.starts_with(want) } else { got == want }) { std.test.fail_msg("$pattern\n gave   $got\n wanted $want") }
+        }
+        assert said(s, "[:find (pull ?e [[:p/name :xform shout]]) . :where [?e :p/age 41]]", mine()) == "{:p/name \"Cy!\"}"
+        assert "${s.q("[:find (pull ?e p) . :in $ p :where [?e :p/age 41]]", [word("[[:p/name :xform shout]]")], mine())?}" == "{:p/name \"Cy!\"}"
+        assert said(s, "[:find (pull ?e [[:p/name :xform shout]]) :where [?e :p/name] :max-rows 20]", mine()).contains("more than 20 rows")
+    }
+}
