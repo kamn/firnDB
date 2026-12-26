@@ -105,13 +105,15 @@ pub struct State {
     priv times: Vec<i64>,
     priv after: u64,
     priv history: bool,
+    /// Instead of all this, the rows of a source that is no database.
+    priv list: Option<Rows> = .None,
 }
 
 /// `since` or `history`: only for queries. "The value" of an attribute isn't in it or isn't one, so it
 /// has none of the lookups of `State`.
 pub struct Past { priv s: State }
 
-priv fn State.empty() -> State {
+priv fn empty_state() -> State {
     State { attrs: [], rows: Map.new(), index: Map.new(), having: Map.new(), times: [], after: 0, history: false }
 }
 
@@ -474,7 +476,7 @@ priv fn recover(fd: std.os.Fd, path: str, make: bool) -> Opened needs { std.sys.
         (.None, .Some(y)) => y,
         (.None, .None) => fail Error.Corrupt { at: 0, why: "not a clot file, or both of its marks are damaged" },
     }
-    let state = State.empty()
+    let state = empty_state()
     let log: Vec<Tx> = []
     let m = genesis()
     let torn = false
@@ -545,14 +547,14 @@ pub fn Db.log(db: Db) -> [Tx] { db.log.view_of() }
 /// The database as it was right after transaction `t`, with the rules of that time.
 pub fn Db.as_of(db: Db, t: u64) -> State {
     // ponytail: replays from the start; keep a State every N transactions when that is slow.
-    let s = State.empty()
+    let s = empty_state()
     for tx in db.log { if tx.t <= t { let _ = s.replay(tx) } }
     s
 }
 
 /// The attributes and the transaction times alone.
 priv fn Db.no_facts(db: Db) -> State {
-    let s = State.empty()
+    let s = empty_state()
     s.attrs = db.state.attrs.clone()
     s.times = db.state.times.clone()
     s

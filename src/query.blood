@@ -1,8 +1,8 @@
 /// Datalog, in the notation of Datomic and Datahike. README.md is the guide.
 ///
 /// A query is compiled (names, kinds), planned (which clause goes when), then run. `or` and `not` become
-/// rules without a name, so there are four kinds of step: a pattern over facts, one over transaction
-/// times, a call of a rule, and a function. Each distinct call has one table of answers. A caller waits
+/// rules without a name, so there are five kinds of step: a pattern over facts, one over transaction
+/// times, one over rows, a call of a rule, and a function. Each distinct call has one table of answers. A caller waits
 /// at the call, and goes on from there with each new answer once. So recursion over a circle ends.
 namespace clot
 
@@ -63,9 +63,9 @@ priv fn write_cell(c: Cell, mut out: str) {
 
 // ---- What a query is compiled to ----
 
-/// A database to ask: one with a value for each attribute, or the past.
+/// What to ask: a database with a value for each attribute, the past, or rows (a list of lists).
 @derive(Copy)
-pub enum Source { Now { s: view State }, Past { p: view Past } }
+pub enum Source { Now { s: view State }, Past { p: view Past }, Rows { c: view Cell } }
 
 priv enum Term { Any, Var { i: u64 }, Const { c: Cell } }
 
@@ -76,6 +76,8 @@ priv enum Step {
     /// `attr` is None if the attribute is a variable or `_`, and then it is `a`.
     Fact { src: u64, e: Term, attr: Option<u64>, a: Term, v: Term, t: Term, op: Term },
     Time { src: u64, t: Term, at: Term },
+    /// `tys` is the kind of what the rows have in each place.
+    Row { src: u64, at: Vec<Term>, tys: Vec<Ty> },
     Call { rule: u64, args: Vec<Term>, neg: bool },
     Fn { name: str, src: u64, attrs: Vec<u64>, sub: u64, args: Vec<Term>, out: Out },
 }
@@ -84,8 +86,12 @@ priv enum Step {
 priv struct Clause { line: u64, step: Step, never: bool, fails: bool }
 
 /// What is known of the kind of a variable. `Open`: only that a call that isn't understood yet has it.
+/// `Other`: a mean, a list or a map, which only rows can ask for.
 @derive(Eq, Copy, Hash)
-priv enum Ty { Open, Any, Is { k: Kind } }
+priv enum Ty { Open, Any, Is { k: Kind }, Other }
+
+/// Rows as a source. `tys` has the kind of each place that all of them have.
+priv struct Rows { rows: Vec<Vec<Cell>>, tys: Vec<Ty> }
 
 /// `vars` names the slots of a row. A slot that holds nil has no value yet. `tys` is the kind that each
 /// one needs, and `names` the databases where it has to be the name of an attribute.
@@ -213,6 +219,7 @@ priv fn Compiler.source(c: Compiler, name: str, own: Option<u64>, line: u64) -> 
 }
 
 priv fn attr_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
+    if s.list is .Some(_) { fail bad(line, "rows have no attributes: this needs a database") }
     let name = match f { .Keyword { s: x } => x.clone(), .Text { s: x } => x.clone(), _ => fail bad(line, "an attribute must be named here, such as :user/name") }
     if s.attr_id(name) is .Some(a) { return a }
     fail bad(line, ":$name is not in the schema")
@@ -223,6 +230,8 @@ priv fn kind_word(k: Kind) -> str { match k { .Int => "a number", .Text => "a te
 priv fn Cell.kind(c: Cell) -> Option<Kind> {
     match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), _ => .None }
 }
+
+priv fn ty_of(c: Cell) -> Ty { if c.kind() is .Some(k) { .Is { k } } else { .Other } }
 
 /// The entity that a number or a lookup ref names. 0 is no entity.
 priv fn entity_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
@@ -356,9 +365,10 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let name = if all.is_empty() { "" } else { symbol(all[0]) }
     let named = name.starts_with("$")
     let items = all.slice(if named { 1 } else { 0 }, all.len())
-    if items.is_empty() || items.len() > 5 { fail bad(line, "a pattern has 1 to 5 places: entity, attribute, value, transaction, operation") }
     let src = c.source(if named { name } else { "" }, own, line)?
     let s: view State = dbs[src]
+    if s.list is .Some(list) { return c.row_pattern(s, list, mut vars, items, src, line)? }
+    if items.is_empty() || items.len() > 5 { fail bad(line, "a pattern has 1 to 5 places: entity, attribute, value, transaction, operation") }
     if items.len() > 1 && items[1] == (Form.Keyword { s: "db/txInstant" }) {
         if items.len() > 3 { fail bad(line, ":db/txInstant has only a transaction and a time") }
         let t = c.term(s, mut vars, items[0], .Is { k: .Int }, line)?
@@ -377,6 +387,22 @@ priv fn Compiler.pattern(c: Compiler, dbs: Vec<view State>, mut vars: Vec<str>, 
     let op: Term = if items.len() > 4 { c.term(s, mut vars, items[4], .Is { k: .Bool }, line)? } else { .Any }
     let never = is_nobody(e) || is_nobody(v)
     Clause { line, step: .Fact { src, e, attr, a, v, t, op }, never, fails: false }
+}
+
+priv fn Compiler.row_pattern(c: Compiler, s: State, list: Rows, mut vars: Vec<str>, items: Vec<Form>, src: u64, line: u64) -> Clause fails { Error } {
+    if items.is_empty() { fail bad(line, "a pattern on rows needs a place") }
+    if items.len() > list.tys.len() && !list.rows.is_empty() { fail bad(line, "a pattern has ${items.len()} places, and a row has ${list.tys.len()}") }
+    let at: Vec<Term> = []
+    let tys: Vec<Ty> = []
+    for i in 0..items.len() {
+        if i == 1 && items[i] is .Keyword { s: k } { fail bad(line, "rows have no attributes: write a text if :$k is a value") }
+        if items[i] is .Vector { .. } { fail bad(line, "a list can't stand in a pattern on rows, and a lookup ref needs a database") }
+        // Without rows nothing can match, so nothing is asked.
+        let ty: Ty = if list.rows.is_empty() { .Open } else { list.tys[i] }
+        at.push(settled(c.term(s, mut vars, items[i], .Any, line)?, ty, line)?)
+        tys.push(ty)
+    }
+    Clause { line, step: .Row { src, at, tys }, never: false, fails: false }
 }
 
 priv fn is_nobody(t: Term) -> bool { t is .Const { c: .Ref { e: 0 } } }
@@ -586,6 +612,7 @@ priv fn places(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec<(Term,
             out.push((op.clone(), .Is { k: .Bool }))
         },
         .Time { t, at, .. } => { out.push((t.clone(), .Is { k: .Int })); out.push((at.clone(), .Is { k: .Int })) },
+        .Row { at, tys, .. } => for i in 0..at.len() { out.push((at[i].clone(), tys[i])) },
         .Call { rule, args, .. } => for i in 0..args.len() { out.push((args[i].clone(), rules[rule].tys[i])) },
         .Fn { name, src, attrs, args, out: to, .. } => {
             let (arg, res): (Ty, Ty) = if signature(name) is .Some(s) { (s.2, s.3) } else { (.Any, .Any) }
@@ -621,9 +648,10 @@ priv fn kinds(rules: Vec<Pred>, dbs: Vec<view State>, b: Body) -> Vec<Ty> {
 /// is asked of it. `Any`: more than one kind can match.
 priv fn demand(rules: Vec<Pred>, dbs: Vec<view State>, b: Body, v: u64, mut seen: Set<(u64, u64)>) -> Ty {
     let ks = kinds(rules, dbs, b)
-    if ks[v] is .Is { .. } { return ks[v] }
+    if is_one(ks[v]) { return ks[v] }
     let out: Ty = .Open
     for cl in b.clauses {
+        if cl.step is .Row { at, tys, .. } { for j in 0..at.len() { if at[j] is .Var { i } && i == v && tys[j] == .Any { return .Any } } }
         if cl.step is .Fact { attr, v: at, .. } && at is .Var { i } && i == v && attr is .None { return .Any }
         if cl.step is .Call { rule, args, .. } {
             for j in 0..args.len() { if args[j] is .Var { i } && i == v { out = both(out, demand_of(rules, dbs, rule, j, mut seen)) } }
@@ -638,6 +666,8 @@ priv fn demand_of(rules: Vec<Pred>, dbs: Vec<view State>, rule: u64, j: u64, mut
     if seen.insert((rule, j)) { for b in rules[rule].bodies { out = both(out, demand(rules, dbs, b, b.head[j], mut seen)) } }
     out
 }
+
+priv fn is_one(t: Ty) -> bool { t != .Open && t != .Any }
 
 priv fn both(a: Ty, b: Ty) -> Ty { if a == b || b == .Open { a } else if a == .Open { b } else { .Any } }
 
@@ -663,7 +693,7 @@ priv fn computed_vars(rules: Vec<Pred>, dbs: Vec<view State>, cl: Clause) -> Vec
 
 /// What a body needs of variable `v`: what its own clauses ask, or else its caller.
 priv fn want_of(b: Body, asked: Vec<Ty>, v: u64) -> Ty {
-    if b.tys[v] is .Is { .. } { return b.tys[v] }
+    if is_one(b.tys[v]) { return b.tys[v] }
     let out = b.tys[v]
     for j in 0..asked.len() { if b.head[j] == v { out = both(out, asked[j]) } }
     out
@@ -672,7 +702,7 @@ priv fn want_of(b: Body, asked: Vec<Ty>, v: u64) -> Ty {
 /// Refuses a value that variable `i` can't have. It is for values that don't come from a pattern: those
 /// from patterns can be of another kind and just match nothing.
 priv fn admit(dbs: Vec<view State>, b: Body, i: u64, want: Ty, c: Cell, line: u64) fails { Error } {
-    if want is .Is { k } && c.kind() != .Some(k) { fail bad(line, "${b.vars[i]} must be ${if k == .Int { "a whole number" } else { kind_word(k) }}, and gets $c") }
+    if is_one(want) && ty_of(c) != want { fail bad(line, "${b.vars[i]} must be ${if want == (.Is { k: .Int }) { "a whole number" } else { word_of(want) }}, and gets $c") }
     if !b.names[i].is_empty() && c is .Text { s } && !(b.names[i].any { src => dbs[src].attr_id(s) is .Some(_) }) { fail bad(line, ":$s is not in the schema") }
 }
 
@@ -714,8 +744,8 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                 let ps = places(rules, dbs, cl)
                 let typed = true
                 for p in ps {
-                    if p.0 is .Var { i: v } && p.1 is .Is { k } && ks[v] is .Is { k: other } && k != other {
-                        fail bad(cl.line, "${rules[r].bodies[j].vars[v]} is ${kind_word(k)} here and ${kind_word(other)} in another place, so they are never equal")
+                    if p.0 is .Var { i: v } && is_one(p.1) && is_one(ks[v]) && p.1 != ks[v] {
+                        fail bad(cl.line, "${rules[r].bodies[j].vars[v]} is ${word_of(p.1)} here and ${word_of(ks[v])} in another place, so they are never equal")
                     }
                 }
                 if cl.step is .Call { rule, args, neg } {
@@ -740,7 +770,8 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
                     if compares && args[0] is .Const { .. } { first = term_ty(ks, args[1]) }
                     for a in args {
                         let want: Ty = if compares { first } else { sig.2 }
-                        fixed.push(settled(a, want, cl.line)?)
+                        // A mean can be compared with a whole number.
+                        fixed.push(settled(a, if want == .Other { .Any } else { want }, cl.line)?)
                         let have = term_ty(ks, fixed[fixed.len() - 1])
                         if a is .Var { i: v } && !sure[v] { typed = false }
                         if !(want is .Is { .. }) || !(have is .Is { .. }) { typed = false }
@@ -778,7 +809,7 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
             let cl = rules[r].bodies[j].clauses[i].clone()
             let b = rules[r].bodies[j].clone()
             for v in computed_vars(rules, dbs, cl) {
-                if (b.tys[v] is .Is { .. }) || !b.names[v].is_empty() { rules[r].bodies[j].clauses[i].fails = true }
+                if is_one(b.tys[v]) || !b.names[v].is_empty() { rules[r].bodies[j].clauses[i].fails = true }
                 for h in 0..b.head.len() { if b.head[h] == v && !rules[r].computed[h] { rules[r].computed[h] = true; news = true } }
             }
         } } }
@@ -796,7 +827,7 @@ priv fn settle(mut rules: Vec<Pred>, dbs: Vec<view State>) fails { Error } {
     }
 }
 
-priv fn word_of(t: Ty) -> str { if t is .Is { k } { kind_word(k) } else { "something" } }
+priv fn word_of(t: Ty) -> str { if t is .Is { k } { kind_word(k) } else if t == .Other { "a mean, a list or a map" } else { "something" } }
 
 priv fn term_ty(ks: Vec<Ty>, t: Term) -> Ty {
     match t { .Var { i } => ks[i], .Const { c } => if c.kind() is .Some(k) { .Is { k } } else { .Any }, .Any => .Any }
@@ -805,8 +836,8 @@ priv fn term_ty(ks: Vec<Ty>, t: Term) -> Ty {
 priv fn settled(t: Term, want: Ty, line: u64) -> Term fails { Error } {
     if t is .Const { c } && want is .Is { k } {
         if k == .Ref && c is .Int { n } && n >= 0 { return .Const { c: .Ref { e: n.to_u64() } } }
-        if c.kind() != .Some(k) { fail bad(line, "$c is not ${kind_word(k)}") }
     }
+    if t is .Const { c } && is_one(want) && ty_of(c) != want { fail bad(line, "$c is not ${word_of(want)}") }
     t.clone()
 }
 
@@ -845,6 +876,7 @@ priv fn clause_vars(step: Step, needs: bool) -> Vec<u64> {
     match step {
         .Fact { e, a, v, t, op, .. } => if !needs { ts = [e.clone(), a.clone(), v.clone(), t.clone(), op.clone()] },
         .Time { t, at, .. } => if !needs { ts = [t.clone(), at.clone()] },
+        .Row { at, .. } => if !needs { ts = at.clone() },
         .Call { args, neg, .. } => if neg == needs { ts = args.clone() },
         .Fn { args, out, .. } => if needs { ts = args.clone() } else { return out_vars(out) },
     }
@@ -892,6 +924,8 @@ priv fn cost(rules: Vec<Pred>, dbs: Vec<view State>, bound: Vec<bool>, cl: Claus
     match cl.step {
         .Fn { .. } => 0,
         .Time { t, .. } => if has_value(bound, t) { 1 } else { 4 },
+        // A list that is given is likely to be shorter than what an attribute has.
+        .Row { at, .. } => if (at.all { t => t is .Any || has_value(bound, t) }) { 1 } else if (at.any { t => has_value(bound, t) }) { 3 } else { 4 },
         .Call { rule, args, neg } => {
             if neg { return 0 }
             let n = args.count({ a => has_value(bound, a) })
@@ -921,6 +955,8 @@ priv fn Planner.order(p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Bod
             // What shares nothing with the rows so far multiplies them.
             let vs = clause_vars(b.clauses[c].step, false)
             if n > 0 && !vs.is_empty() && !(vs.any { v => bound[v] }) && (bound.any { x => x }) { n += 10 }
+            // What a function is about to compute is better known first. Without it, this can multiply the rows too.
+            if n > 3 && (left.any { d => b.clauses[d].step is .Fn { .. } && (clause_vars(b.clauses[d].step, false).any { v => !bound[v] && vs.contains(v) }) }) { n += 4 }
             if n < least { least = n; best = .Some(c) }
         }
         for c in left { if best is .None { let stack: Vec<u64> = []; best = p.unblock(rules, b, bound, left, c, mut stack) } }
@@ -1137,9 +1173,9 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 
 // ---- Running ----
 
-/// How many rows were made so far, in all.
-@derive(Copy)
-priv struct Meter { used: u64, max: u64 }
+/// How many rows were made so far, in all, and the indexes of the lists that are asked: for a source and
+/// some of its places, the rows by what they have there.
+priv struct Meter { used: u64, max: u64, indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new() }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1253,6 +1289,36 @@ priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Ve
     }
 }
 
+/// The same for a list of rows.
+priv fn match_rows(s: State, step: Step, row: Vec<Cell>, mut m: Meter, mut out: Vec<Vec<Cell>>) fails { Error } {
+    let .Row { src, at, .. } = step else { return }
+    let .Some(list) = s.list else { return }
+    let known: Vec<u64> = []
+    let want: Vec<Cell> = []
+    for i in 0..at.len() { let c = value_in(row, at[i]); if c != .Nil { known.push(i); want.push(c) } }
+    let id = (src, known)
+    if !m.indexes.contains(id) {
+        spend(mut m, list.rows.len())?
+        let index: Map<Vec<Cell>, Vec<u64>> = Map.new()
+        for i in 0..list.rows.len() { index.push_entry(id.1.map { k => list.rows[i][k].clone() }, i) }
+        m.indexes.insert(id.clone(), move index)
+    }
+    let adds = clause_vars(step, false).any { i => row[i] == .Nil }
+    let looked: u64 = 0
+    if m.indexes.get_view(id) is .Some(index) && index.get_view(want) is .Some(hits) {
+        for h in hits.view_of() {
+            looked += 1
+            let r = row.clone()
+            let ok = true
+            for i in 0..at.len() { if ok && !unify(mut r, at[i], list.rows[h][i]) { ok = false } }
+            if !ok { continue }
+            out.push(r)
+            if !adds { break }
+        }
+    }
+    spend(mut m, looked)?
+}
+
 /// The table of `goal`. A new one starts its bodies.
 priv fn Engine.table(mut e: Engine, p: Program, goal: Goal, mut m: Meter) -> u64 fails { Error } {
     if e.done.lookup(goal) is .Some(i) { return i }
@@ -1333,6 +1399,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         if !cl.never { match cl.step {
             .Fact { src, .. } => for r in rows { let n = next.len(); match_facts(dbs[src], cl.step, r, mut next); spend(mut m, next.len() - n)? },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next); spend(mut m, next.len() - n + 1)? },
+            .Row { src, .. } => for r in rows { match_rows(dbs[src], cl.step, r, mut m, mut next)? },
             .Fn { name, src, attrs, sub, args, out } => {
                 let known: Map<Vec<Cell>, Cell> = Map.new()
                 for r in rows {
@@ -1567,35 +1634,68 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
 
 // ---- Asking ----
 
-priv fn state_of(d: Source) -> view State from { d } { match d { .Now { s } => s, .Past { p } => p.s } }
+/// The rows in `c`, for the source `name`.
+priv fn read_rows(c: Cell, name: str) -> Rows fails { Error } {
+    let .List { items } = c else { fail bad(1, "$name must be a list of rows, and is $c") }
+    if has_nil(c) { fail bad(1, "$name has nil, which is never stored") }
+    let out = Rows { rows: [], tys: [] }
+    for x in items {
+        let .List { items: row } = x else { fail bad(1, "$name must be a list of rows, and has $x") }
+        if out.rows.is_empty() { out.tys = row.map { y => ty_of(y) } }
+        out.tys.truncate(row.len())
+        for i in 0..out.tys.len() { out.tys[i] = both(out.tys[i], ty_of(row[i])) }
+        out.rows.push(row.clone())
+    }
+    out
+}
 
-/// Answers `query`. `dbs` are its databases in the order of the `$` names in `:in`, and `inputs` the rest
-/// of `:in`: values, lists for `[?x ...]`, `[?x ?y]` and `[[?x ?y]]`, and texts in EDN for `%` and for
-/// the pattern of a pull.
-pub fn q(query: str, dbs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error } {
-    let states: Vec<view State> = []
-    for i in 0..dbs.len() { states.push(state_of(dbs[i])) }
+/// Answers `query`. `srcs` are what the `$` names in `:in` stand for, in turn. If there are more of those
+/// names, the others are rows, and come from `inputs`. `inputs` is the rest of `:in` in turn: values, lists
+/// for `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and rows, and texts in EDN for `%` and for the pattern of a pull.
+pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>) -> Cell fails { Error } {
     let f = read_edn(query)?
     let ins: Vec<Form> = names_in(query_parts(f, line_of(f, 1))?)
     let given: Vec<Given> = []
     let values: Vec<Cell> = []
-    let (n_db, n_in): (u64, u64) = (0, 0)
+    // One for each source. That of a database stays empty.
+    let lists: Vec<State> = []
+    let n_in: u64 = 0
     for x in ins {
         let s = symbol(x)
-        if s.starts_with("$") { given.push(.Source { i: n_db }); n_db += 1; continue }
-        let .Some(v) = inputs.get_cloned(n_in) else { fail bad(1, ":in names more than the ${inputs.len()} inputs that are given") }
-        n_in += 1
+        let from: Option<Source> = if s.starts_with("$") { srcs.get_cloned(lists.len()) } else { .None }
+        let v: Cell = .Nil
+        if from is .None {
+            if s == "$" && !srcs.is_empty() { fail bad(1, "$$ must come before the names of rows that are inputs") }
+            if n_in >= inputs.len() { fail bad(1, ":in names more than the ${inputs.len()} inputs that are given") }
+            v = inputs[n_in].clone()
+            n_in += 1
+        }
+        if s.starts_with("$") {
+            given.push(.Source { i: lists.len() })
+            let list = empty_state()
+            if from is .None { list.list = .Some(read_rows(v, s)?) }
+            if from is .Some(.Rows { c }) { list.list = .Some(read_rows(c, s)?) }
+            lists.push(move list)
+            continue
+        }
         if s.is_empty() || is_var(s) || s == "_" { given.push(.Value); values.push(v); continue }
         let .Text { s: text } = v else { fail bad(1, "$s needs a text in EDN") }
         given.push(if s == "%" { .Rules { defs: read_defs(read_edn(text)?)? } } else { .Pattern { f: read_edn(text)? } })
     }
-    if n_db != dbs.len() || n_in != inputs.len() { fail bad(1, ":in names $n_db databases and $n_in inputs, and ${dbs.len()} and ${inputs.len()} are given") }
-    let p = compile(f, states, given, 1, .None)?
+    if srcs.len() > lists.len() || n_in != inputs.len() { fail bad(1, ":in names ${lists.len()} sources and $n_in inputs, and ${srcs.len()} and ${inputs.len()} are given") }
+    let dbs: Vec<view State> = []
+    for i in 0..lists.len() {
+        let list: view State = lists[i]
+        dbs.push(if i < srcs.len() { state_of(srcs[i], list) } else { list })
+    }
+    let p = compile(f, dbs, given, 1, .None)?
     let m = Meter { used: 0, max: p.max_rows }
-    run_program(p, states, values, mut m)?
+    run_program(p, dbs, values, mut m)?
 }
 
-/// Answers a query about this database alone.
+priv fn state_of(d: Source, list: State) -> view State from { d, list } { match d { .Now { s } => s, .Past { p } => p.s, .Rows { .. } => list } }
+
+/// Answers a query about this database, which is the first `$` name in `:in`. Others stand for rows in `inputs`.
 pub fn State.q(s: State, query: str, inputs: Vec<Cell>) -> Cell fails { Error } { q(query, [.Now { s }], inputs)? }
 
 pub fn Past.q(p: Past, query: str, inputs: Vec<Cell>) -> Cell fails { Error } { q(query, [.Past { p }], inputs)? }
