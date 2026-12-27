@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sessions in clot</title>
+<meta name="claude:search" content="An explainer of how sessions (branches) work in the clot fact database: a small file beside the main one, merged back as one transaction. The reader can try merges by choosing what each side changed and sees the result or the clash. White page with red and slate, a timeline drawing, code and measured speeds.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Source+Serif+4:wght@600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--ink:light-dark(#121212,#eef3f5);--soft:light-dark(#4a5459,#a9b8bf);--red:light-dark(#d30f08,#ff6a5f);--slate:light-dark(#2e6f8e,#7fbcd8);--pale:light-dark(#e3ecf0,#1b2a32);--line:light-dark(#121212,#5b6d76)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.in{max-width:1120px;margin:auto}.pale{background:var(--pale)}
+header{padding-top:0}.tab{width:44px;height:18px;background:#e3120b;margin-bottom:26px}
+h1,h2{font-family:"Source Serif 4",Georgia,serif;font-weight:600;line-height:1.08;margin:0 0 14px}h1{font-size:clamp(34px,5.4vw,50px);max-width:19em}h2{font-size:clamp(25px,3.4vw,33px)}
+h3{font-size:17px;margin:0 0 4px}p{margin:0 0 14px;max-width:68ch}
+figure{margin:26px 0 0}figcaption{color:var(--soft);font-size:15px;margin-top:8px;max-width:75ch}.scroll,pre{overflow-x:auto}svg{display:block;width:100%;min-width:640px;height:auto}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:26px 44px}
+fieldset{border:0;border-top:2px solid var(--line);padding:12px 0 0;margin:0}legend{float:left;width:100%;font-weight:600;margin-bottom:8px}legend+*{clear:both}
+label{display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer}input{width:20px;height:20px;accent-color:#d30f08;flex:none}input:focus-visible,button:focus-visible{outline:3px solid var(--slate);outline-offset:2px}
+#out{background:var(--bg);border-top:5px solid var(--slate);padding:20px;margin-top:26px;min-height:190px}#out.bad{border-color:#e3120b}#out h3{font:600 23px/1.2 "Source Serif 4",Georgia,serif;margin-bottom:10px}
+.vals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0}.vals span{display:block;color:var(--soft);font-size:14px}.vals b{font-size:19px}
+button{font:600 16px Inter,sans-serif;min-height:44px;padding:0 16px;margin:4px 8px 4px 0;border:2px solid var(--line);background:none;color:var(--ink);cursor:pointer}button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+pre{background:var(--pale);padding:18px;font:14px/1.6 ui-monospace,Menlo,monospace;margin:0}.pale pre{background:var(--bg)}code{font-family:ui-monospace,Menlo,monospace;font-size:.92em}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{text-align:left;vertical-align:top;padding:10px 14px 10px 0;border-bottom:1px solid var(--soft)}tr.us td{font-weight:600}
+.bar{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr) 5.5em;gap:12px;align-items:center;margin:7px 0;font-size:15px}.bar i{display:block;height:20px;background:var(--slate)}.bar i.s{background:#e3120b}
+ul{padding-left:20px;margin:0}li{margin-bottom:9px;max-width:68ch}
+@media(max-width:600px){.bar{grid-template-columns:minmax(0,1fr) 5.5em}.bar span:first-child{grid-column:1/-1;margin-bottom:-8px}.stack thead{display:none}.stack tr{display:block;padding:10px 0;border-bottom:1px solid var(--soft)}.stack td{display:block;border:0;padding:2px 0}.stack td::before{content:attr(data-l)": ";color:var(--soft);font-weight:400}}
+</style></head><body>
+<header class="band"><div class="in"><div class="tab"></div>
+<h1>A session is a small file that builds on your database</h1>
+<p>Start one, change what you like, and look at the result with every query you already have. Your main database isn’t touched until you merge. Then everything goes in as one transaction, or nothing does.</p>
+<figure><div class="scroll"><svg viewBox="0 0 1000 318" role="img" aria-label="Main has transactions 1 to 5. A session begins after 3 and makes three steps. The merge is transaction 6 in main, with the three steps kept behind it." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<text x="20" y="52" font-weight="600">team.clot</text><text x="20" y="72" font-size="13">the main file</text>
+<text x="20" y="222" font-weight="600">monday.clot</text><text x="20" y="242" font-size="13">the session</text>
+<path d="M150 60H940" stroke="currentColor" stroke-width="4"/>
+<path d="M370 60C400 230 420 230 470 230H700" fill="none" stroke="#e3120b" stroke-width="4"/>
+<path d="M700 230C770 230 800 200 828 92" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="6 5" marker-end="url(#a)"/>
+<g fill="#2e6f8e" stroke="none"><circle cx="190" cy="60" r="21"/><circle cx="280" cy="60" r="21"/><circle cx="370" cy="60" r="21"/><circle cx="520" cy="60" r="21"/><circle cx="640" cy="60" r="21"/></g>
+<g fill="#e3120b"><circle cx="480" cy="230" r="21"/><circle cx="590" cy="230" r="21"/><circle cx="700" cy="230" r="21"/><circle cx="836" cy="60" r="29"/></g>
+<g fill="#fff" text-anchor="middle" font-weight="600"><text x="190" y="65">1</text><text x="280" y="65">2</text><text x="370" y="65">3</text><text x="520" y="65">4</text><text x="640" y="65">5</text><text x="836" y="66" font-size="18">6</text><text x="480" y="235">4</text><text x="590" y="235">5</text><text x="700" y="235">6</text></g>
+<g font-size="14"><text x="318" y="22">the session starts here</text><text x="455" y="118">others keep working in main</text><text x="455" y="284">its own steps, which only it sees</text><text x="826" y="190">merge</text><text x="876" y="34">one transaction,</text><text x="876" y="100">steps kept</text><text x="876" y="118">inside it</text></g>
+</svg></div><figcaption>The session numbers its steps on from transaction 3, and main goes its own way. After the merge you can delete the session’s file: its steps are in main, behind transaction 6.</figcaption></figure></div></header>
+
+<section class="band pale"><div class="in"><h2>Try a merge</h2>
+<p>When the session began, Ana lived in Oslo. Choose what happened on each side after that.</p>
+<div class="two"><fieldset id="fm"><legend>In main</legend></fieldset><fieldset id="fs"><legend>In the session</legend></fieldset></div>
+<div id="out" aria-live="polite"></div></div></section>
+
+<section class="band"><div class="in"><h2>Nothing is copied</h2>
+<div class="two"><div><p>The session’s file has only your changes, and a note of where it began: the transaction and the hash of all history up to there. For the rest it reads the main file, and ignores everything that came later.</p>
+<p>So it needs no special file system, only ordinary reading, which Mac, Windows and Linux all have. So far it has run only on a Mac.</p></div>
+<div><p>Others can write to main while your session reads it. If they reuse the space it was reading, the hash of that block no longer fits. The session notices and looks up where the facts are now. It never gives a wrong answer because of it.</p>
+<p>A session does need its main file. Without it, the session can’t be opened.</p></div></div></div></section>
+
+<section class="band pale"><div class="in"><h2>What the merge checks</h2>
+<div class="two">
+<div><h3>Was it changed since you looked?</h3><p>You merge a preview. If either side changed after it, the merge stops and you preview again.</p></div>
+<div><h3>Is every clash settled?</h3><p>You see all clashes at once, each with the old value, main’s and the session’s. Nothing is written until each has a side.</p></div>
+<div><h3>Do main’s rules still hold?</h3><p>Two sides can each follow the rules and break them together. The rules run on the merged result.</p></div>
+<div><h3>Are two new things the same?</h3><p>If both sides made a number 7, the session’s gets a new number and its links follow. The database never guesses that they are the same person: with the same unique email, the merge is refused.</p></div>
+</div></div></section>
+
+<section class="band"><div class="in"><h2>What history says afterwards</h2>
+<p>Main shows one change, at the time of the merge. Behind it are the session’s own steps, as they were, with their times. A value that the session tried and dropped is in those steps, but main never says that it was true.</p>
+<p>The session can go on after a merge. The next merge brings in only what is new.</p>
+<pre><code>let s = clot.Db.start_session("team.clot", "monday.clot")?
+let _ = s.transact([.Add { e: 1, attr: "city", v: .Text { s: "Rome" } }])?
+
+let plan = db.preview(mut s)?                 // changes nothing
+for c in mut plan.clashes { c.pick = .Some(.Session) }
+let t = db.merge(mut s, plan)?                // one transaction, or nothing
+
+db.tx(t)?                                     // .merged has the session’s steps</code></pre></div></section>
+
+<section class="band pale"><div class="in"><h2>How others do it</h2>
+<table class="stack"><thead><tr><th>Database</th><th>A branch is</th><th>If both changed one value</th><th>History after a merge</th></tr></thead><tbody>
+<tr class="us"><td data-l="Database">clot</td><td data-l="A branch is">A small file on top of main</td><td data-l="Both changed">Stops, shows all three values</td><td data-l="History">One transaction, steps kept inside</td></tr>
+<tr><td data-l="Database">Datahike</td><td data-l="A branch is">A name in the same store</td><td data-l="Both changed">No check: you say what to write</td><td data-l="History">One transaction, and a link to both parents</td></tr>
+<tr><td data-l="Database">BloodDB</td><td data-l="A branch is">A name in the same store</td><td data-l="Both changed">Stops, compares per key</td><td data-l="History">A commit with two parents</td></tr>
+<tr><td data-l="Database">Dolt</td><td data-l="A branch is">A name in the same store, like Git</td><td data-l="Both changed">Conflict tables, per cell</td><td data-l="History">You choose: merge, squash or rebase</td></tr>
+<tr><td data-l="Database">Turso</td><td data-l="A branch is">A separate database</td><td data-l="Both changed">You merge by hand</td><td data-l="History">No link between the two</td></tr>
+</tbody></table></div></section>
+
+<section class="band"><div class="in"><h2>Speed</h2><p>Measured on one Mac with 2 million facts (68 MB) and a session that changed 5,000 values. Reading in the session costs the same as in main. Merging costs about what writing the same changes to main would, and the preview about twice that, because it tries everything first. The session’s file is 34 KB, and opening a session took 7 to 16 ms.</p>
+<div id="bars"></div></div></section>
+
+<section class="band pale"><div class="in"><div class="two"><div><h2>How it was tested</h2><ul>
+<li><b>Against a full copy.</b> 120 random sessions gave the same answers as a real copy with the same changes: now, at every point in the past, in history and in queries. Main kept changing meanwhile.</li>
+<li><b>Against plain sets.</b> 150 random series of merges gave exactly the facts that set arithmetic says, clashes included.</li>
+<li><b>With planted bugs.</b> I broke the code in 12 ways. The tests caught 11. The twelfth only makes it read some facts twice, and no answer changes. The first run missed one bug, in counting, so there is now a test for it. All 168 older tests still pass.</li></ul></div>
+<div><h2>What it can’t do</h2><ul>
+<li>A session doesn’t see what comes into main later. Merge, and start another.</li>
+<li>It can’t add or change attributes. Do that in main.</li>
+<li>No session on a session, and no merge from one session into another.</li>
+<li>It can’t know a rule that isn’t written down. “One of these two must be on call” breaks if each side takes one off, unless it is a rule in main.</li>
+<li>A long session with many merges by others takes longer to preview, because every transaction since it began is read.</li></ul></div></div></div></section>
+<script>{
+const M=[['same','Left it alone'],['Paris','Moved Ana to Paris'],['Rome','Moved Ana to Rome'],['gone','Removed Ana']],F=[['fm','m','Paris'],['fs','s','Rome']];
+for(const [id,n,on] of F)document.getElementById(id).insertAdjacentHTML('beforeend',M.map(([v,t])=>`<label><input type="radio" name="${n}" id="${n}-${v}" value="${v}"${v===on?' checked':''}>${t}</label>`).join(''));
+const out=document.getElementById('out');let pick='';
+const got=n=>document.querySelector(`input[name=${n}]:checked`).value,val=v=>v==='same'?'Oslo':v==='gone'?'removed':v;
+const end=v=>v==='gone'?'Ana is removed.':`Ana lives in ${v}.`;
+function draw(){
+  const m=got('m'),s=got('s'),clash=m!=='same'&&s!=='same'&&m!==s;let h;
+  if(!clash){
+    const r=s==='same'?m:s;
+    h=`<h3>No clash. ${end(val(r)==='removed'?'gone':val(r))}</h3><p>${s==='same'?'The session changed nothing here, so main stays as it is.':m===s?'Both did the same, so there is nothing to change in main.':'Only the session changed it, so its value goes in.'}</p>`;
+  }else{
+    h=`<h3>${pick?end(pick==='main'?m:s):'Clash. Nothing is written yet.'}</h3><p>${m==='gone'||s==='gone'?'One side removed Ana and the other changed her entry.':'Both changed the city, to different values.'} Pick a side.</p>
+    <div class="vals"><div><span>When it began</span><b>Oslo</b></div><div><span>Main</span><b>${val(m)}</b></div><div><span>Session</span><b>${val(s)}</b></div></div>
+    <button id="b-main" data-p="main" aria-pressed="${pick==='main'}">Keep main’s</button><button id="b-session" data-p="session" aria-pressed="${pick==='session'}">Take the session’s</button>`;
+  }
+  out.innerHTML=h;out.className=clash&&!pick?'bad':'';
+}
+document.addEventListener('change',()=>{pick='';draw()});
+out.addEventListener('click',e=>{const p=e.target.dataset.p;if(p){pick=p;draw();document.getElementById('b-'+p).focus()}});
+const B=[['Look up one value',[['Main',4.5,'4.5 µs'],['Session',4.5,'4.5 µs',1]]],['Find one entity by its id, with a query',[['Main',18,'18 µs'],['Session',18,'18 µs',1]]],['Count a million facts',[['Main',15,'15 ms'],['Session',16,'16 ms',1]]],['5,000 changes, spread over a million entities',[['Plain write to main',165,'165 ms'],['Merge',180,'180 ms',1],['Preview before it',330,'330 ms',1]]]];
+document.getElementById('bars').innerHTML=B.map(([g,rows])=>{const x=Math.max(...rows.map(r=>r[1]));return `<h3 style="margin-top:20px">${g}</h3>`+rows.map(([n,v,t,s])=>`<div class="bar"><span>${n}</span><i class="${s?'s':''}" style="width:${v/x*100}%"></i><span>${t}</span></div>`).join('')}).join('');
+draw();
+}</script></body></html>

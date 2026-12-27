@@ -341,7 +341,7 @@ priv fn same_refusal(said: str, want: str) -> bool {
 }
 
 /// An empty file of format 1, as older versions made it.
-priv fn old_file(path: str) needs { std.sys.Fs } fails { Error } { try { std.sys.Fs.write(path, new_file(true).view_of().to_vec())? } catch { e => fail Error.Io { what: "$e" } } }
+priv fn old_file(path: str) needs { std.sys.Fs } fails { Error } { try { std.sys.Fs.write(path, new_file(genesis(true)).view_of().to_vec())? } catch { e => fail Error.Io { what: "$e" } } }
 
 /// The same change in a file of format 1, which may answer nothing else.
 priv fn same_in_old(mut old: Db, db: Db, attrs: Vec<Attr>, ops: Vec<Op>, said: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
@@ -457,7 +457,7 @@ test "facts of one transaction can begin and end in it, and what ended is out of
         // `transact` never writes this, but a file with it was always taken.
         let (on, off) = (Datom { e: 1, a: 0, v: int(5), add: true }, Datom { e: 1, a: 0, v: int(5), add: false })
         let txs: Vec<Tx> = [Tx { t: 1, at: 7, attrs: percent(9), datoms: [on.clone(), off.clone(), on.clone()] }, Tx { t: 2, at: 8, attrs: [], datoms: [off.clone(), on.clone(), off.clone()] }, Tx { t: 3, at: 8, attrs: [], datoms: [on.clone()] }]
-        std.sys.Fs.write("/a.clot", new_file(true).view_of().to_vec())?
+        std.sys.Fs.write("/a.clot", new_file(genesis(true)).view_of().to_vec())?
         let m = empty_model()
         let was: Vec<Model> = [m.clone()]
         let last = genesis(true).hash
@@ -478,7 +478,7 @@ test "facts of one transaction can begin and end in it, and what ended is out of
         defer Db.close(move db)
         // A datom of no entity, or of an attribute that isn't declared, is no fact.
         for bad in [Datom { e: 0, a: 0, v: int(5), add: true }, Datom { e: 1, a: 1, v: int(5), add: true }] {
-            let b = new_file(true)
+            let b = new_file(genesis(true))
             b.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 7, attrs: percent(9), datoms: [bad.clone()] }, true).view_of())
             std.sys.Fs.write("/b.clot", b.view_of().to_vec())?
             let said = try { let odd = Db.open("/b.clot")?; Db.close(move odd); "" } catch { e => "$e" }

@@ -260,7 +260,7 @@ test "a file of format 1 stays as it is" {
         for t in 1..9u64 { let _ = db.transact([add(1, "user/name", text("n$t"))])? }
         assert std.sys.Fs.read("/n.clot")?[4] == 4 && !db.runs.is_empty()
         // What a crash in `create` left of either is no database yet.
-        std.sys.Fs.write("/o.clot", new_file(true).view_of().to_vec().slice(0, 4100))?
+        std.sys.Fs.write("/o.clot", new_file(genesis(true)).view_of().to_vec().slice(0, 4100))?
         let again = Db.create("/o.clot")?
         assert again.t() == 0 && !again.mark.old
         Db.close(move again)

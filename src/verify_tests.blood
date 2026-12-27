@@ -495,7 +495,7 @@ test "a frame is found behind a run of any length" {
 test "reindex refuses what it can't repair, and changes nothing" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         // A log whose hashes are right and that doesn't follow, with a mark for it. A run is written before that is found.
-        let raw = new_file(false)
+        let raw = new_file(genesis(false))
         let last = genesis(false)
         for t in 1..9u64 {
             let d = Datom { e: std.num.min(t, 7), a: 0, v: int(t.to_i64() / 8), add: true }

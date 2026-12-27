@@ -266,10 +266,18 @@ priv fn look_up(mut c: Cache, l: Link, lo: str, prefix: str) -> Found {
 
 /// Goes through the keys of one run that start with `prefix`, in order. It holds one leaf at a time, and goes down
 /// from the root again for the next one, which begins with `lo`.
-priv struct RunWalk { fd: view std.os.Fd, cache: view Mutex<Cache>, root: Link, prefix: str, lo: Option<str>, block: Block, i: u64 }
+priv struct RunWalk { fd: view std.os.Fd, cache: view Mutex<Cache>, root: Link, prefix: str, lo: Option<str>, block: Block, i: u64, cap: Option<Cap> = .None }
 
 priv fn walk_run(fd: std.os.Fd, cache: Mutex<Cache>, root: Link, prefix: str) -> RunWalk from { fd, cache } {
     RunWalk { fd, cache, root, prefix: prefix.clone(), lo: .Some(prefix.clone()), block: no_block(), i: 0 }
+}
+
+/// Reads a block of another database without its lock. That one can have written something else there since.
+priv fn read_for(w: RunWalk, l: Link) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    try { read_block(w.fd, l)? } catch {
+        Error.Corrupt { at, why } => { if w.cap is .Some(c) && last_list(w.fd)? != c.list { fail Error.Moved }; fail Error.Corrupt { at, why } },
+        e => fail e,
+    }
 }
 
 /// Whether there is a key at `w.i`. If it fails nothing has changed, so it can be asked again.
@@ -282,7 +290,7 @@ priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error }
             let s: Found = w.cache.with({ mut c => look_up(mut c, l, lo, w.prefix) })
             if s is .Miss {
                 // Without the lock, so that nobody waits for the disk of another one.
-                let raw = read_block(w.fd, l)?
+                let raw = read_for(w, l)?
                 s = look(raw.view_of(), lo, w.prefix)
                 let rest: Option<std.bytes.Bytes> = .Some(move raw)
                 w.cache.with({ mut c => let .Some(x) = std.mem.replace(mut rest, .None) else { return }; keep(mut c, l, move x) })
@@ -290,7 +298,7 @@ priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error }
             match move s {
                 .Down { to, then: next } => { l = to; if next is .Some(_) { then = move next } },
                 .Leaf { keys, more } => {
-                    w.block = move keys
+                    w.block = if w.cap is .Some(c) && c.t < std.u64.MAX { up_to(keys, c) } else { keys }
                     w.i = 0
                     w.lo = if more && then is .Some(x) && x.starts_with(w.prefix) { then.clone() } else { .None }
                     break
@@ -307,9 +315,9 @@ priv fn has_run_key(mut w: RunWalk) -> bool needs { std.sys.Fs } fails { Error }
 /// A run can't be changed, so a fact in it that ends later stays there, and its end is a key by itself in a newer
 /// run or in memory. That key starts with the one of the fact, so it is the next one in the order of all.
 ///
-/// The first `live` runs and the first set are of what is live, and the others of what is past. `low` is which
+/// The first `live` runs and the first `live_sets` sets are of what is live, and the others of what is past. `low` is which
 /// one has the next key, once that was looked for, and `second` which other one has the key after it or the same.
-priv struct Merged { runs: Vec<RunWalk>, sets: Vec<Walk>, live: u64, low: Option<u64>, second: Option<u64>, begun: bool }
+priv struct Merged { runs: Vec<RunWalk>, sets: Vec<Walk>, live: u64, low: Option<u64>, second: Option<u64>, begun: bool, live_sets: u64 = 1 }
 
 priv fn head(m: Merged, i: u64) -> view str {
     let n = m.runs.len()
@@ -350,7 +358,7 @@ priv fn next_key(mut m: Merged) -> Option<(str, bool)> needs { std.sys.Fs } fail
     if !m.begun { go_on(mut m, "")?; m.begun = true }
     let .Some(i) = m.low else { return .None }
     let k: str = head(m, i).to_owned()
-    let past = if i < m.runs.len() { i >= m.live } else { i > m.runs.len() }
+    let past = if i < m.runs.len() { i >= m.live } else { i >= m.runs.len() + m.live_sets }
     go_on(mut m, k)?
     if m.low is .Some(j) && head(m, j).starts_with(k) {
         k = head(m, j).to_owned()

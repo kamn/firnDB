@@ -50,11 +50,13 @@ priv fn next_group(mut g: Groups) -> Option<(str, i64)> needs { std.sys.Fs } fai
 /// Adds up the keys of counter `i` that are of `group`, and leaves it at the first one that isn't.
 priv fn tally(mut g: Groups, i: u64, group: str) -> i64 needs { std.sys.Fs } fails { Error } {
     let runs = g.m.runs.len()
-    let past = if i < runs { i >= g.m.live } else { i > runs }
+    let past = if i < runs { i >= g.m.live } else { i >= runs + g.m.live_sets }
+    let cap: Option<Cap> = if i < runs { g.m.runs[i].cap } else { g.m.sets[i - runs].cap }
+    let t = if cap is .Some(c) { std.num.min(g.s.t, c.t) } else { g.s.t }
     let n: i64 = 0
     loop {
-        n += worth(g.counters[i].key.view_of(), entity_end(g.counters[i]), past, g.s.after, g.s.t)
-        n += worth_of_like(mut g.counters[i], past, g.s.after, g.s.t)
+        n += worth(g.counters[i].key.view_of(), entity_end(g.counters[i]), past, g.s.after, t)
+        n += worth_of_like(mut g.counters[i], past, g.s.after, t)
         pass(mut g.m, i, mut g.counters[i], g.prefix)?
         if g.counters[i].over { break }
         if !g.counters[i].key.view_of().starts_with(group) { g.counters[i].group = group_of(g, g.counters[i]); break }
@@ -177,7 +179,7 @@ priv fn next_leaf(mut w: RunWalk) -> Option<std.bytes.Bytes> needs { std.sys.Fs 
     loop {
         let s: Reached = w.cache.with({ mut c => see_cached(mut c, l, lo, w.prefix) })
         if s is .Nothing {
-            let raw = read_block(w.fd, l)?
+            let raw = read_for(w, l)?
             s = see(raw, lo, w.prefix)
             let rest: Option<std.bytes.Bytes> = .Some(move raw)
             w.cache.with({ mut c => let .Some(x) = std.mem.take(mut rest) else { return }; keep(mut c, l, move x) })

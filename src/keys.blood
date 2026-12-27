@@ -280,7 +280,8 @@ priv fn key_at(b: Block, i: u64) -> view str { b.text[if i == 0 { 0 } else { b.e
 priv fn words_in(s: Keys) -> u64 { s.by_attr.len().saturating_sub(s.by_entity.len()) }
 
 /// Goes through the keys that start with `prefix`, in order, from `lo` on.
-priv struct Walk { set: view std.BTreeSet<str>, prefix: str, lo: str, block: Block, i: u64, more: bool }
+/// `cap` is for who looks at another database as it was. Then keys can be left out, so `passed` says that `lo` was read.
+priv struct Walk { set: view std.BTreeSet<str>, prefix: str, lo: str, block: Block, i: u64, more: bool, cap: Option<Cap> = .None, passed: bool = false }
 
 priv fn walk(set: std.BTreeSet<str>, prefix: str) -> Walk from { set } {
     Walk { set, prefix: prefix.clone(), lo: prefix.clone(), block: no_block(), i: 0, more: true }
@@ -292,10 +293,13 @@ priv struct Stop {}
 /// Whether there is a key at `w.i`. `BTreeSet` can only call back, so this copies some keys at a time:
 /// few at first, since most who ask want one or two.
 priv fn has_key(mut w: Walk) -> bool {
-    if w.i < w.block.ends.len() { return true }
-    if !w.more { return false }
+    while w.i == w.block.ends.len() { if !w.more { return false }; more_keys(mut w) }
+    true
+}
+
+priv fn more_keys(mut w: Walk) {
     let n = w.block.ends.len()
-    let from: std.Bound<str> = if n == 0 { .Included { value: w.lo.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
+    let from: std.Bound<str> = if w.passed { .Excluded { value: w.lo.clone() } } else if n == 0 { .Included { value: w.lo.clone() } } else { .Excluded { value: key_at(w.block, n - 1).to_owned() } }
     let size: u64 = if n == 0 { 4 } else { std.num.min(4 * n, 256) }
     let b = no_block()
     w.more = try { w.set.for_each_range(from, .Unbounded, { k =>
@@ -304,7 +308,34 @@ priv fn has_key(mut w: Walk) -> bool {
         b.ends.push(b.text.len())
         if b.ends.len() == size { fail Stop {} }
     }); false } catch { Stop {} => b.ends.len() == size }
+    if w.cap is .Some(c) && c.t < std.u64.MAX && !b.ends.is_empty() { w.lo = key_at(b, b.ends.len() - 1).to_owned(); w.passed = true; b = up_to(b, c) }
     w.block = move b
     w.i = 0
-    !w.block.ends.is_empty()
+}
+
+/// For keys of another database: only what it had right after transaction `t`, or all if that is the highest number. They
+/// are of the tree `tree`, and were found by the list of runs `list`.
+@derive(Copy)
+priv struct Cap { t: u64, tree: u64, list: u64 }
+
+/// The keys of `b` as they would be if nothing had come after `c.t`. A fact that ended later had no end then.
+priv fn up_to(b: Block, c: Cap) -> Block {
+    let out = no_block()
+    for i in 0..b.ends.len() {
+        let k: view str = key_at(b, i)
+        let r = Reading { k, at: 0 }
+        let size = k.len()
+        if c.tree == BY_TX { if next_number(mut r) > c.t { continue } } else {
+            if read_key(mut r, c.tree % PAST == BY_ENTITY).f.t > c.t { continue }
+            let begun = r.at
+            if begun < k.len() && next_number(mut r) > c.t {
+                // By itself it is the end of a fact in an older run, which has the fact.
+                if c.tree < PAST { continue }
+                size = begun
+            }
+        }
+        out.text.push(k[0..size])
+        out.ends.push(out.text.len())
+    }
+    out
 }

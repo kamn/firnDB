@@ -372,11 +372,50 @@ fails each write, flush and read, also where the space of old runs is used again
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
 that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
-Searches for words are compared with a look at all facts, in all views.
+Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts.
+
+## Sessions
+
+[Explained with a picture](docs/sessions.html).
+
+A session is work beside the database, in a small file of its own. It sees all that was true when it began and what it has
+changed since, and answers every query, also about the past. Nothing is copied: it reads the rest in the main file.
+
+```rust
+fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+    let s = clot.Db.start_session("team.clot", "monday.clot")?   // later `open_session`
+    defer clot.Db.close(move s)
+    let _ = s.transact([.Add { e: 1, attr: "user/name", v: .Text { s: "Anna" } }])?
+
+    let db = clot.Db.open("team.clot")?
+    defer clot.Db.close(move db)
+    let plan = db.preview(mut s)?                    // changes nothing
+    for c in mut plan.clashes { c.pick = .Some(.Session) }   // each has `was`, `main`, `session`
+    let t = db.merge(mut s, plan)?                   // one transaction, or nothing
+    let _steps = db.tx(t)?                           // its `merged` has the session's own transactions
+}
+```
+
+- **What only one side changed goes in.** If both changed the same value to something else, or one removed an entity that the
+  other changed, that is a clash, and all of them are listed at once. `merge` refuses until each has a side. An attribute
+  with many values is a set: what the session added or took out, whatever else is there.
+- **The rules of the main database hold.** `plan.broken` says what they would refuse. Two sides that each kept a rule can break it together.
+- **`Outdated`** if either side changed after the preview.
+- **New entities stay apart.** If both sides made an entity 7, the session's gets another number, and what points to it follows. `plan.born` says which.
+  Nobody guesses that two entities are the same: with a `unique` attribute that is refused.
+- **A merge is one transaction**, with the session's own behind it, so the session's file can be deleted. Or it goes on, and the
+  next merge brings only what is new.
+- A session doesn't see what comes into the main database later. For that, merge and start another one.
+- Others can write the main database while sessions read it. If they wrote over what a session was reading, the error is `Moved`:
+  call `refresh`. No answer is ever wrong because of it.
+- Reads are as quick as in the main database. With 2 million facts, a merge of 5,000 changed values takes 0.18 s, as a plain transaction
+  does, and its preview 0.33 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
+- A session can't `declare`, begin on another session, or be opened without its main database. If that is lost, so is what the session read there.
+- It can't merge a pair of rules that only a person knows, such as "one of these two is on call". Make it a `Rule`.
 
 ## Limits
 
-- One process at a time, for reading too.
+- One process at a time, for reading too, except for what sessions read.
 - A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. A `count` with one pattern, such as

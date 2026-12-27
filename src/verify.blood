@@ -136,14 +136,16 @@ priv fn count_in(mut sum: [u64; 4], e: u64, a: u64, v: Value, t: u64, i: u64, ad
 /// a damaged one are checked too.
 priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, guided: bool, mut out: Vec<Damage>) -> Option<[u64; 4]> needs { std.sys.Fs } fails { Error } {
     let (sum, whole, led): ([u64; 4], bool, bool) = ([0u64; 4], true, guided)
+    let m = origin(db.mark)
     let schemas: Vec<Schema> = [Schema { t: 0, attrs: [] }]
-    let top: u64 = 0
-    let m = genesis(db.mark.old)
-    let keys = walks(db, [BY_TX], 0, "")
+    // A session has the attributes of its main database, and none of its own.
+    if !db.under.is_empty() { schemas = db.schemas.clone() }
+    let top = base_of(db.mark).top
+    let keys = walks_in(db, [BY_TX], 0, "", false)
     let owner = owners(db, [BY_TX])
     let log: Vec<Piece> = []
     // The older mark stands for a transaction too.
-    let known = older is .None || (older is .Some(o) && o.t == 0 && o.hash == m.hash)
+    let known = older is .None || (older is .Some(o) && o.t == m.t && o.hash == m.hash)
     while m.t < db.mark.t {
         let t = m.t + 1
         let key: Option<(str, u64)> = if led { next_raw(mut keys)? } else { .None }
@@ -218,8 +220,9 @@ priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
 /// facts by attribute add to `words`, their words take away again.
 priv fn verify_facts(db: Db, tree: u64, firsts: Vec<u64>, mut out: Vec<Damage>) -> [u64; 4] needs { std.sys.Fs } fails { Error } {
     let (sum, words): ([u64; 4], [u64; 4]) = ([0u64; 4], [0u64; 4])
-    let m = walks(db, [tree, PAST + tree], 0, "")
+    let m = walks_in(db, [tree, PAST + tree], 0, "", false)
     let owner = owners(db, [tree, PAST + tree])
+    let base = base_of(db.mark).t
     // The last fact, where it is, and when it ended.
     let was = Hit { e: 0, i: 0, f: Fact { a: 0, v: .Bool { b: false }, t: 0, add: true } }
     let (from, end, was_word): (u64, Option<(u64, u64)>, bool) = (0, .None, false)
@@ -240,8 +243,13 @@ priv fn verify_facts(db: Db, tree: u64, firsts: Vec<u64>, mut out: Vec<Damage>) 
             right = right && live && owner[i] != from
             if searched { balance(mut words, h, .None, word) }
         } else {
-            if !word { count_in(mut sum, h.e, h.f.a, h.f.v, h.f.t, h.i, true) }
-            right = right && live == (over is .None) && in_run(firsts, h.f.t, owner[i], word)
+            if h.f.t <= base {
+                // A session has only the end of what was true before it.
+                right = right && live && over is .Some(_)
+            } else {
+                if !word { count_in(mut sum, h.e, h.f.a, h.f.v, h.f.t, h.i, true) }
+                right = right && live == (over is .None) && in_run(firsts, h.f.t, owner[i], word)
+            }
             if !word && !was_word && h.e == was.e && h.f.a == was.f.a && h.f.v == was.f.v { right = right && (end is .Some(o) && o < (h.f.t, h.i)) }
             from = owner[i]
         }

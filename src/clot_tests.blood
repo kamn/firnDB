@@ -344,7 +344,7 @@ test "a decimal in a file that is not in its one form is still one value" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let long: Value = .Decimal { d: Decimal { digits: 1500, scale: 3 } }
         let attrs: Vec<Attr> = [Attr { name: "d", kind: .Decimal, many: true }]
-        let once = new_file(true)
+        let once = new_file(genesis(true))
         once.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs: attrs.clone(), datoms: [Datom { e: 1, a: 0, v: long.clone(), add: true }] }, true).view_of())
         std.sys.Fs.write("/d.clot", once.view_of().to_vec())?
         {
@@ -352,7 +352,7 @@ test "a decimal in a file that is not in its one form is still one value" {
             defer Db.close(move db)
             assert db.now().get(1, "d")? == .Some(dec("1.5")) && db.now().find("d", dec("1.5"))? == [1]
         }
-        let twice = new_file(true)
+        let twice = new_file(genesis(true))
         twice.push_bytes(frame(genesis(true).hash, Tx { t: 1, at: 0, attrs, datoms: [Datom { e: 1, a: 0, v: long, add: true }, Datom { e: 1, a: 0, v: dec("1.5"), add: true }] }, true).view_of())
         std.sys.Fs.write("/d.clot", twice.view_of().to_vec())?
         assert (try { let x = Db.open("/d.clot")?; Db.close(move x); "" } catch { e => "$e" }).contains("Corrupt")
