@@ -56,7 +56,7 @@ jobs:
             "$v=$([Environment]::GetEnvironmentVariable($v))" >> $env:GITHUB_ENV
           }
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
-      - run: blood --version && blood check
+      - run: blood --version && blood pkg fetch && blood check
       - name: Lint
         if: matrix.tests == 'all'
         run: blood lint
