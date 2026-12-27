@@ -129,7 +129,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdi
         let code = cli.report(move u)
         return if first { say("\n$HELP\n") } else { code }
     } }
-    let said = try { act(app.common.on, app.cmd)? } catch { e => {
+    let said = try { acted(app.common.on, app.cmd)? } catch { e => {
         std.sys.Stdio.eprintln(if app.common.json { json(error_data(e)) } else { "firn: ${error_text(e)}" })
         return 1
     } }
@@ -141,6 +141,14 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdi
 /// Who reads may stop when they have enough, as `head` does.
 priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
     try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0u8 } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("firn: it is done, but the answer could not be written: $kind"); 1u8 } }
+}
+
+/// Who only reads takes no lock. If a writer wrote over what it was reading, it begins again with what the file has now.
+priv fn acted(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
+    // From standard input a text can be read once.
+    let again = match cmd { .Query { query, .. } => query != "-", .Schema { .. } | .Show { .. } | .Sessions { .. } => true, _ => false }
+    if again { for _i in 0..9u64 { try { return act(on, cmd)? } catch { firn.Error.Moved => continue, e => fail e } } }
+    act(on, cmd)?
 }
 
 priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
@@ -159,7 +167,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             Said { text: "saved as transaction $t", data: map([("t", number(t))]) }
         },
         .Schema { file } => {
-            let db = open(on, file)?
+            let db = to_read(on, file)?
             defer firn.Db.close(move db)
             let lines: Vec<str> = []
             let all: Vec<firn.Cell> = []
@@ -185,7 +193,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             let text = text_of(query)?
             let given: Vec<firn.Cell> = []
             for i in inputs { given.push(if i.starts_with("@") { word(read_file(i[1..i.len()].clone())?) } else { firn.Cell.read(i)? }) }
-            let db = open(on, file)?
+            let db = to_read(on, file)?
             defer firn.Db.close(move db)
             let c = if history || since is .Some(_) {
                 let p = if since is .Some(x) { let t = moment(db, x)?; db.since(t) } else { db.history() }
@@ -198,7 +206,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             Said { text: if c is .List { items } { std.text.join(items.map { x => "$x" }, "\n") } else { "$c" }, data: c }
         },
         .Show { file, entity, as_of } => {
-            let db = open(on, file)?
+            let db = to_read(on, file)?
             defer firn.Db.close(move db)
             let s = if as_of is .Some(x) { let t = moment(db, x)?; db.as_of(t) } else { db.now() }
             if s.facts(entity)?.is_empty() { fail refused("entity $entity has no facts") }
@@ -262,7 +270,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             Said { text: "began $session at transaction ${s.t()}", data: map([("t", number(s.t()))]) }
         },
         .Sessions { file } => {
-            let db = open(on, file)?
+            let db = to_read(on, file)?
             defer firn.Db.close(move db)
             let all = db.sessions()
             Said {
@@ -353,6 +361,13 @@ priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { firn.Error } { 
 
 /// Opens a database, a part, or with `on` a session.
 priv fn open(on: Vec<str>, path: str) -> firn.Db needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } { opened(on, path, false)? }
+
+/// The same to read it, and then nobody has to wait. But what is asked in a session is written down for its next command, and that takes the lock.
+priv fn to_read(on: Vec<str>, path: str) -> firn.Db needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    if !on.is_empty() || path.starts_with("#") { return open(on, path)? }
+    // A part, or what is wrong is something else, and `open` says it.
+    try { firn.Db.open_to_read(path)? } catch { firn.Error.Rejected { .. } => open(on, path)?, e => fail e }
+}
 
 /// What was asked in a session and nothing was saved after it. The next command that saves something rests on it, so that a preview can tell what
 /// of it is outdated. The library keeps that only while the session is open.

@@ -14,7 +14,7 @@ const MOST: u64 = 1000
 /// inside has its own `verify`. What
 /// is free isn't read, and neither are the versions of a session before it was moved up. `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
 pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    may_write(db)?
     let out: Vec<Damage> = []
     // What a part began with has no log.
     if part_of(db) is .Some(x) { out = x.verify()? }

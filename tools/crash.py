@@ -11,7 +11,7 @@ FIRN = os.path.abspath(sys.argv[1])
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 60
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
 ATTRS = "[{:name :batch, :kind :int} {:name :size, :kind :int} {:name :text, :kind :text}]"
-total = dict(kills=0, died=0, saved=0, kept=0, merged=0, copied=0, checks=0)
+total = dict(kills=0, died=0, saved=0, kept=0, merged=0, copied=0, checks=0, read=0)
 wrong, lock = [], threading.Lock()
 
 
@@ -48,6 +48,29 @@ def batches(file, on=()):
     return {r[0] for r in rows}
 
 
+class Reader(threading.Thread):
+    """Reads `file` all the time while something writes it, or dies there. Nobody waits, and each answer is one moment."""
+    def __init__(self, file, must, new):
+        super().__init__()
+        self.file, self.must, self.new, self.stop, self.wrong, self.n = file, must, new, False, None, 0
+
+    def run(self):
+        try:
+            while not self.stop:
+                there = batches(self.file)
+                assert self.must <= there <= self.must | {self.new}, f"a reader saw {sorted(there ^ self.must)} too much or too little"
+                self.n += 1
+        except Exception as e:
+            self.wrong = e
+
+    def done(self):
+        self.stop = True
+        self.join()
+        if self.wrong:
+            raise self.wrong
+        return self.n
+
+
 def work(me, until):
     r = random.Random(f"{SEED} {me}")
     with tempfile.TemporaryDirectory() as d:
@@ -70,7 +93,11 @@ def work(me, until):
                     f.write(f'[{{:db/id "h", :batch {n_batch}, :size {n}}}' + "".join(f' {{:db/id "e{i}", :batch {n_batch}, :text "{pad} {n_batch} {i}"}}' for i in range(n)) + "]")
                 usual = took.setdefault(n, [])
                 after = r.uniform(0, 1.15 * statistics.median(usual)) if len(usual) > 1 else None
+                reader = Reader(main, must, n_batch) if step % 3 == 0 else None
+                if reader:
+                    reader.start()
                 said, ran = killed(after, "add", main, changes)
+                read = reader.done() if reader else 0
                 if ran:
                     usual.append(ran)
                 there = batches(main)
@@ -79,6 +106,7 @@ def work(me, until):
                 assert not said or n_batch in there, f"batch {n_batch} was said to be saved and isn't there"
                 assert there <= must | {n_batch}, f"batches {sorted(there - must)} came from nowhere"
                 with lock:
+                    total["read"] += read
                     total["kills"] += after is not None
                     total["died"] += ran is None
                     total["saved"] += said

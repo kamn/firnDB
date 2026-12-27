@@ -95,9 +95,19 @@ priv fn look_once(on: Vec<str>, limits: Limits, back: u64) -> Db needs { std.sys
     let n = on.len() - 1
     if n == 0 { return start_as(on[0], .Look, limits, Vec.new_linear(), .None, [], back)? }
     let m = look_once(on.slice(0, n), limits, 0)?
+    look_above(move m, on, limits, back)?
+}
+
+/// `m` is what the last of `on` began on.
+priv fn look_above(move m: Db, on: Vec<str>, limits: Limits, back: u64) -> Db needs { std.sys.Fs } fails { Error } {
+    let n = on.len() - 1
     let under: Vec<Db> = Vec.new_linear()
     under.push_linear(move m)
-    start_as(on[n], .Look, limits, move under, .None, on.slice(0, n), back)?
+    let s = start_as(on[n], .Look, limits, move under, .None, on.slice(0, n), back)?
+    errdefer Db.close(move s)
+    // Its place in the file could have gone to another session since the list of them was read.
+    if s.inside && last_list(whole_file(s.fd))? != below(s, n).seen { fail Error.Moved }
+    s
 }
 
 /// Takes from the main database where a session begins. If that was moved up since, it goes back to the version that has it.
@@ -132,9 +142,12 @@ priv fn last_list(fd: File) -> u64 needs { std.sys.Fs } fails { Error } {
     n
 }
 
+/// For one from `open_to_read`: goes to what the file has now.
+///
 /// For a session: looks where its main database has its facts now. What the session shows stays the same. Each `transact` does this, and
 /// it is needed after the error `Moved`.
 pub fn Db.refresh(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if db.reader { return look_anew(mut db)? }
     if db.under.is_empty() { return }
     db.under[0].refresh()?
     if db.under[0].inside { let to = pieces_of(db.under[0].under, db.on[db.on.len() - 1])?; db.under[0].parts = move to }
@@ -232,6 +245,7 @@ priv fn has_facts(s: State, e: u64) -> bool needs { std.sys.Fs } fails { Error }
 pub fn Db.preview(mut db: Db, mut session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
     if session.mark.base is .None { fail refused("only a session can be merged, and this is a database") }
     not_a_part(session)?
+    may_write(session)?
     make_ready(mut db)?
     // Who has `db` is the only one who writes it, so once is enough.
     session.refresh()?
@@ -548,7 +562,7 @@ priv fn may_go(db: Db, name: str) fails { Error } {
 /// Moves the session `name` out of the file, to a file of its own at `path`. Its history stays the same. Refused if another one inside
 /// began on it. If this was cut off by a crash, do it again.
 pub fn Db.split_off(mut db: Db, name: str, path: str) needs { std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    may_write(db)?
     may_go(db, name)?
     if is_name(path) { fail refused("that is a name for a session inside, and not a path") }
     let parts = db.kept.find({ k => k.name == name }).map({ move k => k.parts.clone() }) ?? []
@@ -578,7 +592,7 @@ pub fn Db.split_off(mut db: Db, name: str, path: str) needs { std.sys.Fs } fails
 
 /// Deletes the session `name` in the file, with all in it that wasn't merged. Refused if another one inside began on it.
 pub fn Db.drop_session(mut db: Db, name: str) needs { std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    may_write(db)?
     may_go(db, name)?
     take_out(mut db, name)?
 }
@@ -586,7 +600,7 @@ pub fn Db.drop_session(mut db: Db, name: str) needs { std.sys.Fs } fails { Error
 /// Moves the session at `path` into the file, as `name`, and deletes it there. It began on the database, or on the session `below` inside.
 /// If this was cut off by a crash, do it again.
 pub fn Db.bring_in(mut db: Db, path: str, name: str, below: str = "") needs { std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    may_write(db)?
     if !is_name(name) || name == "#" { fail refused("the name of a session inside begins with #, as in #monday") }
     let file = db.name.clone()
     let on: Vec<str> = [file]

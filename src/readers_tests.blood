@@ -1,0 +1,133 @@
+/// Who reads a file while another handle writes it.
+namespace firn
+
+/// Small, so that runs are merged all the time, and nothing stays in memory to hide it.
+priv fn small_and_bare() -> Limits { Limits { facts: 20, cache: 0, block: 200 } }
+
+test "a reader keeps its moment, or is told that it is gone, and then goes on" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = start("/a.firn", true, small_and_bare())?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    for i in 0..60u64 { let _ = db.transact([add(10 + i, "name", text("n$i")), add(10 + i, "city", text("Oslo"))])? }
+    // The database is open, and so are two readers of it.
+    let a = read_with("/a.firn", [], small_and_bare())?
+    defer Db.close(move a)
+    let b = read_with("/a.firn", [], small_and_bare())?
+    defer Db.close(move b)
+    let (want_a, want_b) = (insides(a.now())?, insides(b.now())?)
+    assert want_a == insides(db.now())?
+    let moved: u64 = 0
+    for i in 0..300u64 {
+        let _ = db.transact([add(10 + i % 60, "city", text("c$i"))])?
+        // One that is asked all the time, and one that is asked now and then.
+        let got = try { insides(a.now())? } catch { Error.Moved => { moved += 1; a.refresh()?; want_a = insides(db.now())?; insides(a.now())? }, e => fail e }
+        assert got == want_a
+        if i % 50 == 49 {
+            assert b.t() < db.t()
+            assert (try { insides(b.now())? } catch { Error.Moved => want_b.clone(), e => fail e }) == want_b
+            b.refresh()?
+            want_b = insides(db.now())?
+            assert b.t() == db.t() && b.root() == db.root() && insides(b.now())? == want_b
+        }
+    }
+    assert moved > 3 && moved < 200
+} }
+
+test "a transaction whose writer died before the mark is there for a reader too, or for nobody" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let on: Vec<str> = ["/a.firn"]
+    for name in ["/a.firn", "/s.firn", "#in"] {
+        let below = on.slice(0, if name == "/a.firn" { 0 } else { 1 })
+        let marks = std.bytes.Bytes.new()
+        {
+            let db = if name == "/a.firn" { start(name, true, small_and_bare())? } else { session_with(on, name, .Make, small_and_bare())? }
+            defer Db.close(move db)
+            if below.is_empty() { ana_and_ben(mut db)? }
+            let _ = db.transact([add(1, "city", text("before"))])?
+            get_at(file_of(db), 0, DATA, mut marks)?
+            let _ = db.transact([add(1, "city", text("after"))])?
+            put_at(file_of(db), 0, marks.view_of())?
+            // Its writer is still there, so it isn't known yet.
+            let r = read_with(name, below, small_and_bare())?
+            defer Db.close(move r)
+            assert r.now().get(1, "city")? == .Some(text("before"))
+        }
+        let r = read_with(name, below, small_and_bare())?
+        defer Db.close(move r)
+        assert r.now().get(1, "city")? == .Some(text("after"))
+        let w = if below.is_empty() { start(name, false, small_and_bare())? } else { session_with(on, name, .Open, small_and_bare())? }
+        defer Db.close(move w)
+        assert w.root() == r.root()
+    }
+} }
+
+test "a reader can't change anything" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    { let db = Db.create("/a.firn")?; defer Db.close(move db); ana_and_ben(mut db)? }
+    { let s = Db.start_session(["/a.firn"], "/s.firn")?; defer Db.close(move s); let _ = s.transact([add(1, "city", text("Rome"))])? }
+    let before = std.sys.Fs.read("/a.firn")?
+    let r = Db.open_to_read("/a.firn")?
+    defer Db.close(move r)
+    let session = Db.open_to_read("/s.firn", ["/a.firn"])?
+    defer Db.close(move session)
+    let w = Db.open("/a.firn")?
+    defer Db.close(move w)
+    let no: Vec<str> = [
+        try { let _ = r.transact([add(1, "city", text("x"))])?; "" } catch { e => "$e" },
+        try { let _ = r.declare([])?; "" } catch { e => "$e" },
+        try { let _ = r.verify()?; "" } catch { e => "$e" },
+        try { r.copy_out([1], "/p.firn")?; "" } catch { e => "$e" },
+        try { r.bring_in("/s.firn", "#s")?; "" } catch { e => "$e" },
+        try { r.split_off("#s", "/t.firn")?; "" } catch { e => "$e" },
+        try { r.drop_session("#s")?; "" } catch { e => "$e" },
+        try { let _ = session.transact([add(1, "city", text("x"))])?; "" } catch { e => "$e" },
+        try { let _ = session.preview_catch_up()?; "" } catch { e => "$e" },
+        try { let _ = w.preview(mut session)?; "" } catch { e => "$e" },
+    ]
+    for x in no { assert x.contains("opened to read") }
+    assert std.sys.Fs.read("/a.firn")? == before
+    assert (try { Db.close(move Db.open_to_read("/none.firn")?); "" } catch { e => "$e" }).contains("Io")
+} }
+
+test "sessions are read beside their writer, and a file that took the place of another one is found" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    { let db = start("/a.firn", true, small_and_bare())?; defer Db.close(move db); ana_and_ben(mut db)? }
+    let on: Vec<str> = ["/a.firn"]
+    for name in ["/s.firn", "#in"] {
+        let s = session_with(on, name, .Make, small_and_bare())?
+        defer Db.close(move s)
+        let r = read_with(name, on, small_and_bare())?
+        defer Db.close(move r)
+        for i in 0..80u64 {
+            let _ = s.transact([add(1, "city", text("c$i"))])?
+            r.refresh()?
+            assert r.t() == s.t() && r.now().get(1, "city")? == .Some(text("c$i"))
+        }
+    }
+    let r = Db.open_to_read("/a.firn")?
+    defer Db.close(move r)
+    { let other = Db.create("/b.firn")?; defer Db.close(move other); let _ = other.declare([Attr { name: "other", kind: .Int }])? }
+    std.sys.Fs.rename("/b.firn", "/a.firn")?
+    // What it has open is the old one.
+    assert r.now().get(1, "name")? == .Some(text("Ana"))
+    r.refresh()?
+    assert r.t() == 1 && r.now().attrs.len() == 1
+} }
+
+test "a place in the file that another session has now isn't taken for the one that was there" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let l = small_and_bare()
+    let on: Vec<str> = ["/a.firn", "#one"]
+    let db = start("/a.firn", true, l)?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    keep_inside(mut db, "#one", "", first_of(db), .None, 0)?
+    // The reader has the list of sessions. Then this one goes, and another one begins.
+    let m = look_once(["/a.firn"], l, 0)?
+    try { db.drop_session("#one")?; keep_inside(mut db, "#two", "", first_of(db), .None, 0)? } catch { e => { Db.close(move m); fail e } }
+    // It may get the same place or not: here it did.
+    m.kept[0].parts = kept_at(db, "#two")
+    let said = (try { Db.close(move look_above(move m, on, l, 0)?); "" } catch { e => "$e" })
+    assert said == "Error.Moved"
+    assert (try { Db.close(move Db.open_to_read("#one", ["/a.firn"])?); "" } catch { e => "$e" }).contains("no session #one")
+} }
+
+priv fn first_of(db: Db) -> std.bytes.Bytes { new_file(origin(Mark { base: .Some(Base { t: db.mark.t, hash: db.mark.hash, top: db.top }), ..genesis(false) })) }
+
+priv fn kept_at(db: Db, name: str) -> Vec<Piece> { for k in db.kept { if k.name == name { return k.parts.clone() } }; [] }

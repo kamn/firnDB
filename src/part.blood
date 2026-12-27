@@ -109,7 +109,7 @@ priv fn t_at_in_part(db: Db, at: i64) -> u64 needs { std.sys.Fs } fails { Error 
 ///
 /// Refused if one of them has no facts, in the time that comes along.
 pub fn Db.copy_out(db: Db, ents: [u64], path: str, past: History = .None) needs { std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    may_write(db)?
     not_a_part(db)?
     if is_name(path) { fail refused("a part goes to a file of its own, and $path is a name for a session inside") }
     let from: u64 = match past { .None => db.mark.t, .From { t } => std.num.min(t, db.mark.t), .All => 0 }

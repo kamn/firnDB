@@ -1,6 +1,6 @@
 # Sessions
 
-[Explained with a picture](docs/sessions.html).
+[Explained with a picture](sessions.html).
 
 A session is work beside the database, inside its file or in a small one of its own. It sees all that was true when it began and what it has
 changed since, and answers every query, also about the past. Nothing is copied: it reads the rest in the main file.

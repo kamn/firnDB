@@ -79,6 +79,29 @@ fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdi
 - What was merged from a session comes as one transaction. A session gives those of the database below it first, and then its own. A part has no history to give.
 - In a terminal: `firn changes team.firn --after 500`. It ends with a line `next 512:9f…`, for `--after` the next time. `--wait 30` waits up to 30 seconds if there is nothing new.
 
+## Many readers
+
+`Db.open` is for one that writes, and a second one gets `Error.Locked`. `Db.open_to_read(path)` takes no lock: any number of programs can read the file while one writes it, and nobody waits.
+
+```rust
+fn follow() needs { std.sys.Fs } fails { firn.Error } {
+    let db = firn.Db.open_to_read("team.firn")?
+    defer firn.Db.close(move db)
+    loop {
+        let done = try { let _names = db.now().q("[:find [?n ...] :where [_ :user/name ?n]]", [])?; true }
+            catch { firn.Error.Moved => false, e => fail e }
+        db.refresh()?                    // goes to what the file has now
+        if done { break }
+    }
+}
+```
+
+- **A reader shows one moment**: when it was opened, or the last `refresh`. All that is asked in between fits together.
+- **`Error.Moved` means that this moment is gone.** The history is never written over, but an index that was merged leaves its space to later ones. Each block is checked
+  when it is read, so a reader that is too old for that is told, and never gets a wrong answer. `refresh` and ask again. The commands of `firn` do that by themselves.
+- If a writer died in the middle of saving, the first one who opens the file, to read too, decides if that transaction is there. All others see the same.
+- A reader can't change or `verify` anything. For a session give what it began on as the second argument. What a reader asks there isn't in `plan.outdated`.
+
 ## Tests
 
 `blood test` takes about a minute. It cuts the power before and after each write and flush (also while recovering),
@@ -88,5 +111,5 @@ each commit writes a run. Random queries, over facts and rows, with rules, `not`
 that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
 Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts. Sessions that go in and out of the file are compared with ones that never do. Parts are asked the same as the whole database, and may only say the same or that they don't know.
 
-`python3 tools/crash.py path/to/firn 60` does the same with a real file: it kills the command at random moments while it saves, merges and backs up, some 60 times a second, and looks for what
+`python3 tools/crash.py path/to/firn 60` does the same with a real file: it kills the command at random moments while it saves, merges and backs up, some 60 times a second, reads the file meanwhile, and looks for what
 was said to be saved. The system still has the bytes then, so this isn't about the power.

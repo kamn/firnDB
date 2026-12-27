@@ -1,0 +1,41 @@
+/// Many can read a file, also while another program writes it. A reader takes no lock and waits for nobody.
+///
+/// It shows the moment when it was opened, or was last given to `refresh`. The log and what a block says never change, but the space of a run that
+/// was merged gets other bytes later. Each block is checked when it is read, so a reader that is too old for that gets the error `Moved`, and never a
+/// wrong answer. Then `refresh` it and ask again.
+namespace firn
+
+/// Opens a database only to read it. `on` is as in `open_session` if it is a session, and what is read there doesn't count for `MergePlan.outdated`.
+pub fn Db.open_to_read(path: str, on: Vec<str> = []) -> Db needs { std.sys.Fs } fails { Error } { read_with(path, on, Limits {})? }
+
+priv fn read_with(path: str, on: Vec<str>, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
+    let all = on.clone()
+    all.push(path.clone())
+    let db = look_at(all, limits, 0)?
+    if try { has_more(db)? } catch { e => { Db.close(move db); fail e } } {
+        // Somebody is writing, or died while writing. In the second case the next one who opens it says if that transaction is there, so that has to be
+        // now: else this shows a database without it, and it comes back later.
+        Db.close(move db)
+        let _settled = try { Db.close(move if on.is_empty() { start(path, false, limits)? } else { session_with(on, path, .Open, limits)? }); true } catch { Error.Locked | Error.Io { .. } => false, e => fail e }
+        db = look_at(all, limits, 0)?
+    }
+    db.reader = true
+    db
+}
+
+/// Whether there is something behind the last mark.
+priv fn has_more(db: Db) -> bool needs { std.sys.Fs } fails { Error } {
+    if !db.inside { return file_len(file_of(db))? > db.mark.end }
+    let b = std.bytes.Bytes.new()
+    get_at(file_of(db), db.mark.end, 8, mut b)?
+    b.view_of().to_vec().any { x => x != 0 }
+}
+
+/// `refresh` for a reader. It opens the file by its path, since another file can have taken its place.
+priv fn look_anew(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    let next = read_with(db.name, db.on, db.limits)?
+    // What a block says is known by its hash, so the ones in memory still count.
+    if db.on.is_empty() { std.mem.swap(mut next.cache, mut db.cache) }
+    let old = std.mem.replace(mut db, move next)
+    Db.close(move old)
+}

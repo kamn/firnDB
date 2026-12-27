@@ -71,7 +71,7 @@ fn tour() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
 - **[A file that survives](docs/storage.md)** crashes, and finds damage. Copy it while others write, and follow what changed.
 - **[Sessions](docs/sessions.md)**: work apart from the database, in it or in a small file beside it, and merge it back. Or take some entities along to another machine.
 - **[The command `firn`](docs/terminal.md)** does all this too, with `--json` for programs.
-- **[Limits](docs/limits.md)**, and how fast it is. Mostly: one process at a time, a transaction has to fit in memory, and nothing can be erased.
+- **[Limits](docs/limits.md)**, and how fast it is. Mostly: one writer at a time, a transaction has to fit in memory, and nothing can be erased.
 
 ## License
 

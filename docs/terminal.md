@@ -8,6 +8,6 @@
 - **For programs**: `--json` for one line of JSON, also for errors. The exit code is 0, 1 if it was refused or failed, and 2 if the command makes no sense. Decimals, times, uuids and bytes are texts in JSON.
 - A text can also be the name of a file, or `-` for standard input. An input of a query is EDN: `"Ana"`, `5`, `{:db/id 7}` for an entity, and `@rules.edn` for `%`.
 - A session needs `--on team.firn` whenever it is used by itself. What it read and nothing was saved after yet is in `monday.firn.asked` beside it, so that a preview can tell what is outdated.
-- If another command has the file, a command waits for up to 5 seconds.
+- `query`, `show`, `schema` and `sessions` never wait for a command that writes a database. One that writes, or uses a session, waits for up to 5 seconds for the one before it.
 
 In Blood the same texts are read by `db.read_changes(text)?`, `firn.read_attrs(text)?` and `firn.Cell.read(text)?`.

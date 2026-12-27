@@ -171,7 +171,8 @@ pub enum Error {
     Query { line: u64, why: str },
     /// A session inside needs so many bytes. Nobody but firnDB sees this: it makes room and goes on.
     Full { need: u64 },
-    /// The main database of a session was written while this read it. `refresh` the session and ask again.
+    /// What this reads without a lock was written meanwhile, and what it looked for isn't there any more: a file from `open_to_read`, or the main
+    /// database of a session. `refresh` it and ask again.
     Moved,
     /// The database or the session changed after this plan was made. Make another one.
     Outdated,
@@ -278,7 +279,8 @@ priv fn walks_in(db: Db, trees: Vec<u64>, from: u64, prefix: str, under: bool) -
         if !own { continue }
         for i in from..db.runs.len() {
             if e is .Some(x) && (x < db.runs[i].low || x > db.runs[i].top) { continue }
-            if db.runs[i].trees[tree] is .Some(root) { m.runs.push(walk_run(file_of(db), db.cache, root, prefix)) }
+            let cap: Option<Cap> = if db.reader { .Some(Cap { t: std.u64.MAX, tree, list: db.seen }) } else { .None }
+            if db.runs[i].trees[tree] is .Some(root) { m.runs.push(RunWalk { cap, ..walk_run(file_of(db), db.cache, root, prefix) }) }
         }
         m.sets.push(walk(set_of(db.tail, tree), prefix))
         if tree < PAST { m.live = m.runs.len(); m.live_sets = m.sets.len() }
@@ -875,6 +877,8 @@ pub linear struct Db {
     priv slot: u64,
     priv limits: Limits,
     priv poisoned: bool,
+    /// From `open_to_read`: it has no lock, and the file can be written meanwhile.
+    priv reader: bool = false,
     /// For a session its main database, which it only reads. There is one or none.
     priv under: Vec<Db>,
     /// Their paths, from the main database on.
@@ -1324,9 +1328,14 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, en
     t
 }
 
+priv fn may_write(db: Db) fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    if db.reader { fail refused("this was opened to read. To change or check it, use open") }
+}
+
 /// Every change comes here first. If enough is in memory, it goes to a run.
 priv fn make_ready(mut db: Db) needs { std.sys.Fs } fails { Error } {
-    if db.poisoned { fail .Poisoned }
+    may_write(db)?
     db.refresh()?
     if !db.mark.old && is_full(db) { to_run(mut db)? }
 }

@@ -1,6 +1,6 @@
 # Limits
 
-- One process at a time, for reading too, except for `backup`, `changes_in`, and what sessions in files of their own read.
+- One writer at a time for each file. Any number can read it meanwhile: see [Many readers](storage.md#many-readers). In a terminal, a query in a session waits for its turn too.
 - A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. A `count` with one pattern, such as
