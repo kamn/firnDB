@@ -186,7 +186,7 @@ priv fn copy_bytes(from: File, to: File, len: u64) needs { std.sys.Fs } fails { 
     while at < len {
         let b = std.bytes.Bytes.new()
         get_at(from, at, std.num.min(len - at, 1_000_000), mut b)?
-        if b.is_empty() { fail Error.Corrupt { at, why: "the session ends before its last transaction does" } }
+        if b.is_empty() { fail Error.Corrupt { at, why: "the file ends before its last transaction does" } }
         put_at(to, at, b.view_of())?
         at += b.len()
     }

@@ -43,6 +43,8 @@ clot declare team.clot '[{:name :user/name, :kind :text, :unique true}
 clot add team.clot '[{:db/id "ana", :user/name "Ana"} {:db/id "job", :task/owner "ana", :task/percent 40}]'
 clot query team.clot '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
 clot show team.clot 2 --as-of 2026-12-25
+clot backup team.clot copy.clot                               # also while others write
+clot changes team.clot --after 1
 ```
 
 `clot --help` has all commands, for [sessions](#sessions) and [parts](#taking-a-part-along) too.
@@ -377,6 +379,11 @@ fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
 }
 ```
 
+- **`Db.backup("team.clot", "copy.clot")` copies the file while others write it**, in this program or another one. It takes no lock and nobody waits. The copy has
+  all history up to one transaction, the same `root()`, and the sessions inside. It is read and checked as `verify` does before it gets its name, so
+  `copy.clot` is a whole one or isn't there. If an index of the original is damaged, the copy has a new one, and `mended` says so. If a transaction is, it fails, as
+  it does if the file doesn't open: then `reindex` comes first. A session in its own file is copied by itself: give what it began on as the third argument. A part has no
+  history to check against, so copy its file while nobody has it open. Don't copy a database with `cp` while somebody writes.
 - **Each frame has the BLAKE3 hash of the one before.** `db.root()` stands for the whole history. By default SQLite
   has [no checksums on its pages](https://www.sqlite.org/cksumvfs.html).
 - **After a failed flush** the handle stops for good, and `CommitUnknown` says that the commit may be there or not.
@@ -389,6 +396,29 @@ fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
 ([how they do it](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)). What can't be had in one file is
 their repair from other replicas: clot **finds** damage, and mends only what it can make again from the log. Keep backups.
+
+## What changed since
+
+`db.changes(after)` gives the transactions after one, in order, with the attributes they declared and each fact that began (`add`) or ended. So an app, a search engine or another
+database can stay in step without asking for everything again. `Db.changes_in(path, after)` does the same for a file that somebody else is writing, without a lock.
+
+```rust
+fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
+    for c in clot.Db.changes_in(path, t, root)? {
+        for x in c.changes { std.sys.Stdio.println("${if x.add { "+" } else { "-" }} ${x.e} ${x.attr}") }
+        t = c.t         // keep both together with what you made of it
+        root = c.root
+    }
+}
+```
+
+- **Nothing is missed and nothing comes twice**, if you keep `t` and `root` in the same step as your own data. A transaction comes whole. With `changes_in` it can come a moment
+  before the writer's last flush is done: if the power fails right then and it is lost, `root` tells you.
+- **`root` tells whether it is still the same history.** If somebody put an older copy in place of the file and went on from there, numbers come again with other facts. With `root` that is an
+  error, and you begin again from 0. Without it you hear of it only if there are fewer transactions.
+- It gives at most 1,000 transactions at a time, or as many as the last argument says. An empty list: that is all for now.
+- What was merged from a session comes as one transaction. A session gives those of the database below it first, and then its own. A part has no history to give.
+- In a terminal: `clot changes team.clot --after 500`. It ends with a line `next 512:9f…`, for `--after` the next time. `--wait 30` waits up to 30 seconds if there is nothing new.
 
 ## Tests
 
@@ -546,7 +576,7 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 
 ## Limits
 
-- One process at a time, for reading too, except for what sessions in files of their own read.
+- One process at a time, for reading too, except for `backup`, `changes_in`, and what sessions in files of their own read.
 - A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. A `count` with one pattern, such as

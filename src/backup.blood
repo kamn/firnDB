@@ -1,0 +1,152 @@
+/// A copy of the file as it was at one moment, and what changed since one. Both only read, and take no lock: the database can be open and
+/// be written meanwhile, by this program or another one.
+///
+/// The log is never written over, and nor is what the last mark leads to before there is a newer list of runs. So what was read is whole, or
+/// that list has changed and this begins again.
+namespace clot
+
+const TRIES: u64 = 5
+
+/// What `Db.backup` made: a copy up to transaction `t`. If `mended` has something, that is damage in the indexes of the original, which isn't in
+/// the copy: `reindex` repairs it there.
+@derive(Eq, Show)
+pub struct Backup { pub t: u64, pub mended: Vec<Damage> }
+
+/// Copies the database at `path` with all its history and the sessions inside to a new file at `to`, as it is now. For a session in a file of its
+/// own `on` is what it began on, as in `open_session`: that isn't copied.
+///
+/// The copy is read and checked as `verify` does before it gets its name, so that a file at `to` is always a whole one. A damaged
+/// transaction is an error, and then there is no copy.
+pub fn Db.backup(path: str, to: str, on: Vec<str> = []) -> Backup needs { std.sys.Fs } fails { Error } { backup_with(path, to, on, Limits {})? }
+
+priv fn backup_with(path: str, to: str, on: Vec<str>, limits: Limits) -> Backup needs { std.sys.Fs } fails { Error } {
+    if is_name(path) || is_name(to) { fail refused("a session inside is copied with the database around it, to a file") }
+    let half = half_for(to)?
+    errdefer drop_half(half)
+    let all = on.clone()
+    all.push(path.clone())
+    let i: u64 = 0
+    let out = loop {
+        i += 1
+        let (t, moved, bad): (u64, bool, Vec<Damage>) = (0, true, [])
+        {
+            let db = look_at(all, limits, 0)?
+            defer Db.close(move db)
+            t = db.mark.t
+            // A session inside that is gone since can't be read.
+            try { let marks = marks_inside(db)?; moved = copy_now(db, marks, half)? } catch { Error.Corrupt { at, why } => bad.push(Damage { at, why }), e => fail e }
+        }
+        if bad.is_empty() { bad = damage_in(half, on, limits)? }
+        if bad.is_empty() { break Backup { t, mended: [] } }
+        if moved && i < TRIES { continue }
+        // This is damage, or somebody always writes. The log is whole all the same, or a copy can't help.
+        anew(half, on, limits)?
+        let still = damage_in(half, on, limits)?
+        if !still.is_empty() { fail Error.Corrupt { at: still[0].at, why: still[0].why.clone() } }
+        break Backup { t, mended: if moved { [] } else { bad } }
+    }
+    put_there(half, to)?
+    out
+}
+
+/// Where each session inside is, and its last mark.
+priv fn marks_inside(db: Db) -> Vec<(Vec<Piece>, Mark)> needs { std.sys.Fs } fails { Error } {
+    let marks: Vec<(Vec<Piece>, Mark)> = []
+    for k in db.kept { marks.push((k.parts.clone(), best_mark(File { fd: db.fd, parts: .Some(k.parts) })?)) }
+    marks
+}
+
+/// Copies what the mark of `db`, which was opened to look, and `marks` lead to, and says whether somebody wrote meanwhile. The marks come first, and
+/// what came after them isn't in the copy.
+priv fn copy_now(db: Db, marks: Vec<(Vec<Piece>, Mark)>, half: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let to = std.sys.Fs.open(half, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move to)
+        std.sys.Fs.truncate(to, 0)?
+        copy_bytes(file_of(db), whole_file(to), db.mark.end)?
+        put_at(whole_file(to), 0, new_file(db.mark).view_of())?
+        for m in marks {
+            let f = File { fd: to, parts: .Some(m.0) }
+            put_at(f, 0, new_file(m.1).view_of())?
+            cut_off(f, m.1.end)?
+        }
+        flushed(to)?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
+    let moved = is_past(best_mark(file_of(db))?, db.mark)
+    for m in marks { if is_past(best_mark(File { fd: db.fd, parts: .Some(m.0) })?, m.1) { moved = true } }
+    moved
+}
+
+priv fn is_past(a: Mark, b: Mark) -> bool { a.t != b.t || a.list != b.list }
+
+/// Gives each database in the file at `half` to `f`: itself, and those of the sessions inside.
+priv fn each_in(half: str, on: Vec<str>, limits: Limits, how: How, f: (Db) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    let inside: Vec<Vec<str>> = []
+    {
+        let db = if on.is_empty() { start_as(half, how, limits, Vec.new_linear(), .None, [], 0)? } else { session_with(on, half, how, limits)? }
+        defer Db.close(move db)
+        for k in db.kept { let below: Vec<str> = [half.clone()]; below.append_move(db.path_to(k.name)); inside.push(below) }
+        f(db)?
+    }
+    for x in inside {
+        let s = inside_with(x.slice(0, x.len() - 1), x[x.len() - 1], how, limits)?
+        defer Db.close(move s)
+        f(s)?
+    }
+}
+
+priv fn damage_in(half: str, on: Vec<str>, limits: Limits) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Damage> = []
+    try { each_in(half, on, limits, .Open) { db => out.append_move(db.verify()?) }? } catch { Error.Corrupt { at, why } => out.push(Damage { at, why }), e => fail e }
+    out
+}
+
+priv fn anew(half: str, on: Vec<str>, limits: Limits) needs { std.sys.Fs } fails { Error } { each_in(half, on, limits, .Again) { _db => () }? }
+
+// ---- What changed ----
+
+/// A fact that began, or ended if not `add`.
+@derive(Eq, Show)
+pub struct Change { pub e: u64, pub attr: str, pub v: Value, pub add: bool }
+
+/// A transaction, for who follows the database from outside. `at` is its time in milliseconds since 1970, and `attrs` the attributes that it declared.
+/// `root` is the hash of all history up to it.
+@derive(Eq, Show)
+pub struct Commit { pub t: u64, pub at: i64, pub root: str, pub attrs: Vec<Attr>, pub changes: Vec<Change> }
+
+/// What came after transaction `after`, in order, and at most `most` transactions of it. With 0 it begins with the first one.
+///
+/// Who goes on from there next time gives the `t` and the `root` of the last one. If this isn't the same history any more, since an older copy
+/// took the place of the file, or a session was moved up, that is an error: without `root` only if it has fewer transactions.
+pub fn Db.changes(db: Db, after: u64, root: str = "", most: u64 = 1000) -> Vec<Commit> needs { std.sys.Fs } fails { Error } {
+    if after > db.mark.t { fail refused("there is no transaction $after: the last one is ${db.mark.t}. This may be an older copy") }
+    if !root.is_empty() && root_at(db, after)? != root { fail refused("transaction $after is another one here: this is not the history that you followed. Begin again from 0") }
+    let out: Vec<Commit> = []
+    let names = db.schemas[db.schemas.len() - 1].attrs.map { a => a.name.clone() }
+    for t in after + 1..std.num.min(db.mark.t, after.saturating_add(most)) + 1 {
+        let .Some(tx) = db.tx(t)? else { break }
+        out.push(Commit { t, at: tx.at, root: root_at(db, t)?, attrs: tx.attrs.clone(), changes: tx.datoms.map { d => Change { e: d.e, attr: names[d.a].clone(), v: d.v.clone(), add: d.add } } })
+    }
+    out
+}
+
+priv fn root_at(db: Db, t: u64) -> str needs { std.sys.Fs } fails { Error } {
+    if db.mark.part { fail Error.NotHere { e: 0, attr: "", why: "the history isn't in a part" } }
+    let b = std.bytes.Bytes.new()
+    for n in hash_after(db, t)? { b.push_u64_le(n) }
+    std.enc.hex_str(b.view_of())
+}
+
+/// The same for a file that somebody else may have open. `on` is as in `backup`.
+pub fn Db.changes_in(path: str, after: u64, root: str = "", most: u64 = 1000, on: Vec<str> = []) -> Vec<Commit> needs { std.sys.Fs } fails { Error } {
+    let all = on.clone()
+    all.push(path.clone())
+    for _i in 0..9u64 { try { return changes_once(all, after, root, most)? } catch { Error.Corrupt { .. } | Error.Moved => continue, e => fail e } }
+    changes_once(all, after, root, most)?
+}
+
+priv fn changes_once(on: Vec<str>, after: u64, root: str, most: u64) -> Vec<Commit> needs { std.sys.Fs } fails { Error } {
+    let db = look_at(on, Limits {}, 0)?
+    defer Db.close(move db)
+    db.changes(after, root, most)?
+}

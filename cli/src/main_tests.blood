@@ -121,6 +121,35 @@ test "a part goes away and comes back" { provide { std.sys.MemFs, std.sys.Clock.
     assert sh("reindex|/t.clot") == "made the indexes of /t.clot again" && sh("reindex|/b.clot|--on|/t.clot").starts_with("made")
 } }
 
+test "a backup, and what changed since" { provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    assert team()
+    assert sh("backup|/t.clot|/b.clot") == "/b.clot has everything up to transaction 2, and no damage"
+    assert sh("backup|/t.clot|/b.clot").ends_with("[1]") && sh("check|/b.clot") == "no damage in 2 transactions"
+    assert sh("--json|backup|/t.clot|/c.clot") == "{\"t\":2,\"damage\":[]}"
+    let all = sh("changes|/t.clot")
+    assert all.contains("  attribute {:name :name, :kind :text, :unique true}") && all.contains("  + 2 :of 1")
+    let place = all[(all.rfind("next ") ?? 0) + 5..all.len()].clone()
+    assert place.starts_with("2:") && sh("changes|/t.clot|--after|$place") == "next $place"
+    assert sh("add|/t.clot|[{:db/id 1, :budget 50}]") == "saved as transaction 3"
+    let new = sh("changes|/t.clot|--after|$place")
+    assert new.starts_with("transaction 3 ") && new.contains("\n  - 1 :budget 100\n  + 1 :budget 50\nnext 3:")
+    assert sh("changes|/t.clot|--after|2") == new
+    assert sh("changes|/t.clot|--limit|1").contains("next 1:")
+    let data = sh("--json|changes|/t.clot|--after|$place|--wait|9")
+    assert data.starts_with("{\"changes\":[{\"t\":3,\"at\":") && data.contains("{\"e\":1,\"attr\":\"budget\",\"v\":50,\"add\":true}") && data.contains("\"next\":\"3:")
+    // The copy went another way since.
+    assert sh("changes|/b.clot|--after|3").contains("there is no transaction 3")
+    assert sh("add|/b.clot|[{:db/id 1, :budget 40}]") == "saved as transaction 3"
+    assert sh("changes|/b.clot|--after|${new[(new.rfind("next ") ?? 0) + 5..new.len()]}").contains("another one here")
+    assert sh("changes|/t.clot|--after|soon").ends_with("[1]") && sh("changes|/t.clot|--after|2:zz").contains("another one here")
+    // Sessions, inside and beside.
+    assert sh("start|#m|--on|/t.clot").starts_with("began")
+    assert sh("add|#m|--on|/t.clot|[{:db/id 1, :budget 7}]") == "saved as transaction 4"
+    assert sh("changes|#m|--on|/t.clot|--after|3").contains("+ 1 :budget 7")
+    assert sh("backup|/t.clot|/d.clot").starts_with("/d.clot has everything") && sh("show|#m|1|--on|/d.clot").contains(":budget 7")
+    assert sh("backup|#m|/e.clot|--on|/t.clot").contains("with the database around it")
+} }
+
 test "every kind of value is JSON" {
     let c = clot.Cell.read("[nil true -5 1.50 \"a\\\"\\n\" {:db/id 7} #inst \"2026-12-25\" #uuid \"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\" #bytes \"0aff\" []]")?
     assert json(c) == "[null,true,-5,\"1.5\",\"a\\\"\\n\",7,\"2026-12-25T00:00:00.000Z\",\"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\",\"0aff\",[]]"

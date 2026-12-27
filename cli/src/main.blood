@@ -64,6 +64,15 @@ priv enum Cmd {
     },
     @cli.Command(help: "Read the whole file and look for damage")
     Check { @cli.Command(positional: true) file: str },
+    @cli.Command(help: "Copy the database to a new file, and check the copy. Others can go on writing it")
+    Backup { @cli.Command(positional: true) file: str, @cli.Command(positional: true, help: "The new file") to: str },
+    @cli.Command(help: "Say what changed, transaction by transaction. Others can go on writing it")
+    Changes {
+        @cli.Command(positional: true) file: str,
+        @cli.Command(value_name: "PLACE", help: "Only what came after this: what `next` said the last time, or the number of a transaction") after: Option<str>,
+        @cli.Command(value_name: "N", help: "At most so many transactions, 1000 if not given") limit: Option<u64>,
+        @cli.Command(value_name: "SECONDS", help: "If there is nothing yet, wait up to so long for it") wait: Option<u64>,
+    },
     @cli.Command(help: "Repair damaged indexes from the log")
     Reindex { @cli.Command(positional: true) file: str },
     @cli.Command(help: "Begin a session on what --on names")
@@ -206,9 +215,41 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             if found.is_empty() { return Said { text: "no damage in ${db.t()} transactions", data: map([("t", number(db.t())), ("damage", .List { items: [] })]) } }
             Said {
                 text: "damaged:\n${std.text.join(found.map { d => "  at byte ${d.at}: ${d.why}" }, "\n")}\nMake a copy of the file first. Then `clot reindex` repairs indexes. A damaged transaction needs a backup.",
-                data: map([("t", number(db.t())), ("damage", .List { items: found.map { d => map([("at", number(d.at)), ("why", word(d.why))]) } })]),
+                data: map([("t", number(db.t())), ("damage", damage_data(found))]),
                 bad: true,
             }
+        },
+        .Backup { file, to } => {
+            let b = clot.Db.backup(file, to, on)?
+            let found = b.mended.map { d => "  at byte ${d.at}: ${d.why}" }
+            Said {
+                text: "$to has everything up to transaction ${b.t}, and no damage${if found.is_empty() { "" } else { ". But $file has, and `clot reindex` repairs it:\n${std.text.join(found, "\n")}" }}",
+                data: map([("t", number(b.t)), ("damage", damage_data(b.mended))]),
+            }
+        },
+        .Changes { file, after, limit, wait } => {
+            let place = after ?? "0"
+            let cut = place.find(":") ?? place.len()
+            let t = try { std.text.parse_u64(place[0..cut])? } catch { _ => fail refused("--after $place: that is not the number of a transaction, nor what `next` said") }
+            let root = if cut < place.len() { place[cut + 1..place.len()].clone() } else { "" }
+            let found = changes_of(on, file, t, root, limit ?? 1000)?
+            for _i in 0..(wait ?? 0).saturating_mul(5) {
+                if !found.is_empty() || limit == .Some(0) { break }
+                std.sys.Clock.sleep(std.time.millis(200))
+                found = changes_of(on, file, t, root, limit ?? 1000)?
+            }
+            let next = if found.is_empty() { place } else { let x: view clot.Commit = found[found.len() - 1]; "${x.t}:${x.root}" }
+            let lines: Vec<str> = []
+            let all: Vec<clot.Cell> = []
+            for c in found {
+                lines.push("transaction ${c.t} ${clot.Cell.Instant { ms: c.at }}")
+                for a in c.attrs { lines.push("  attribute ${a.text()}") }
+                for x in c.changes { lines.push("  ${op_text(if x.add { .Add { e: x.e, attr: x.attr.clone(), v: x.v.clone() } } else { .Del { e: x.e, attr: x.attr.clone(), v: x.v.clone() } })}") }
+                all.push(map([("t", number(c.t)), ("at", .Instant { ms: c.at }), ("attributes", .List { items: c.attrs.map { a => word(a.text()) } }),
+                    ("changes", .List { items: c.changes.map { x => map([("e", number(x.e)), ("attr", word(x.attr)), ("v", clot.Cell.of(x.v)), ("add", .Bool { b: x.add })]) } })]))
+            }
+            lines.push("next $next")
+            Said { text: std.text.join(lines, "\n"), data: map([("changes", .List { items: all }), ("next", word(next))]) }
         },
         .Reindex { file } => {
             if on.is_empty() { clot.Db.reindex(file)? } else { clot.Db.reindex_session(below(on, file)?, file)? }
@@ -283,6 +324,16 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         },
         .TakeBack { file, part, session } => { clot.Db.take_back(whole(on, file)?, part, session)?; done("$session has the work of $part: now `clot preview $file $session`") },
     }
+}
+
+priv fn damage_data(found: Vec<clot.Damage>) -> clot.Cell { .List { items: found.map { d => map([("at", number(d.at)), ("why", word(d.why))]) } } }
+
+/// What changed. A session inside has no file of its own to read beside its writer, so it is opened.
+priv fn changes_of(on: Vec<str>, file: str, after: u64, root: str, most: u64) -> Vec<clot.Commit> needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+    if !file.starts_with("#") { return clot.Db.changes_in(file, after, root, most, on)? }
+    let db = open(on, file)?
+    defer clot.Db.close(move db)
+    db.changes(after, root, most)?
 }
 
 // ---- Files ----
