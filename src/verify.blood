@@ -16,7 +16,9 @@ const MOST: u64 = 1000
 pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
     let out: Vec<Damage> = []
-    let p = Part { from: 0, b: std.bytes.Bytes.new() }
+    // What a part began with has no log.
+    if part_of(db) is .Some(x) { out = x.verify()? }
+    let p = Part { from: 0, b: std.bytes.Bytes.new(), most: db.limits.unpack }
     let size = if db.inside { db.mark.end } else { std.num.min(file_len(file_of(db))?, db.mark.end) }
     if size < db.mark.end { say(mut out, size, "the file ends before its last transaction does") }
     let older = verify_marks(db, mut p, mut out)?
@@ -26,6 +28,12 @@ pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     // For each order whether all its trees can be read.
     let sound: Vec<bool> = [true, true, true]
     let firsts = verify_runs(db, mut sound, mut out)?
+    if db.mark.part {
+        try { let _ = read_foot(file_of(db), db.mark.foot)? } catch { Error.Corrupt { at, why } => say(mut out, at, why), e => fail e }
+        verify_space(db, [], mut out)
+        if sound[BY_ENTITY] && sound[BY_ATTR] && verify_facts(db, BY_ENTITY, [], mut out)? != verify_facts(db, BY_ATTR, [], mut out)? { say(mut out, db.mark.foot.at, "the facts by entity are not the ones by attribute") }
+        return out
+    }
     let events = verify_log(db, mut p, older, firsts, sound[BY_TX], mut out)?
     if events is .Some(want) && sound[BY_TX] {
         for tree in [BY_ENTITY, BY_ATTR] {
@@ -73,7 +81,7 @@ priv fn verify_runs(db: Db, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u
             if tree == BY_TX { first = next_number(mut a) }
             if tree % PAST == BY_ENTITY { low = std.num.min(low, next_number(mut a)); top = std.num.max(top, next_number(mut b)) }
         }
-        if whole && (size != r.size || low != r.low || top != r.top || (first == 0 && top > 0) || bytes != length_of(r.parts)) {
+        if whole && (size != r.size || low != r.low || top != r.top || (first == 0 && top > 0 && !db.mark.part) || bytes != length_of(r.parts)) {
             say(mut out, if r.parts.is_empty() { db.mark.foot.at } else { r.parts[0].from }, "the list of runs is wrong about what is in this one")
         }
         firsts.push(first)
@@ -112,8 +120,8 @@ priv fn verify_tree(fd: File, l: Link, order: u64, from: view str, to: Option<vi
 /// The run that has transaction `t`, or how many there are if it is in memory.
 priv fn run_of(firsts: Vec<u64>, t: u64) -> u64 { let i = firsts.len() - 1; while i > 0 && firsts[i] > t { i -= 1 }; i }
 
-/// Whether what came with `t` can be in run `i`.
-priv fn in_run(firsts: Vec<u64>, t: u64, i: u64, word: bool) -> bool { let r = run_of(firsts, t); r == i || (word && r < i) }
+/// Whether what came with `t` can be in run `i`. Without `firsts` it can be in any.
+priv fn in_run(firsts: Vec<u64>, t: u64, i: u64, word: bool) -> bool { if firsts.is_empty() { return true }; let r = run_of(firsts, t); r == i || (word && r < i) }
 
 /// The run, or the memory, that each source of `walks` is.
 priv fn owners(db: Db, trees: Vec<u64>) -> Vec<u64> {
@@ -184,7 +192,7 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
         if older is .Some(o) && o.t == t { known = o.hash == m.hash && o.end >= m.end }
         if t == db.covered && whole {
             let l = db.mark.foot
-            let want = std.bytes.of_str(foot_of(m, tx.at, top, schemas, db.runs, db.free, db.reach))
+            let want = std.bytes.of_str(foot_of(m, tx.at, top, schemas, db.runs, db.free, db.reach, .None))
             want.push_u64_le(l.len)
             want.push_bytes(l.hash.b)
             if part_at(mut p, file_of(db), l.at, want.len())? != want.view_of() { say(mut out, l.at, "the last list of runs is damaged, or it says something else than the log") }

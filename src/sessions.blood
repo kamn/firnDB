@@ -217,17 +217,18 @@ priv fn with_name(attr: str, vs: Vec<Value>) -> Vec<(str, Value)> { vs.map { v =
 /// Whether `e` had a fact at any time up to transaction `t`.
 priv fn ever(db: Db, t: u64, e: u64) -> bool needs { std.sys.Fs } fails { Error } {
     // The history has all times: one that came later and changed since is there too.
-    let c = scan(State { history: true, ..view_at(db, t) }, true, of_entity(e, .None, .None))
+    let c = scan(State { history: true, ..view_at(db, t) }, true, of_entity(e, .None, .None))?
     while next_hit(mut c)? is .Some(h) { if h.f.t <= t { return true } }
     false
 }
 
-priv fn has_facts(s: State, e: u64) -> bool needs { std.sys.Fs } fails { Error } { let c = scan(s, true, of_entity(e, .None, .None)); next_hit(mut c)? is .Some(_) }
+priv fn has_facts(s: State, e: u64) -> bool needs { std.sys.Fs } fails { Error } { let c = scan(s, true, of_entity(e, .None, .None))?; next_hit(mut c)? is .Some(_) }
 
 /// Says what `merge` would do, and changes nothing. Each value is compared with what it was when the session began, or was last
 /// merged. What only one side changed isn't a clash, and neither is what both changed to the same.
 pub fn Db.preview(mut db: Db, mut session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
     if session.mark.base is .None { fail refused("only a session can be merged, and this is a database") }
+    not_a_part(session)?
     make_ready(mut db)?
     // Who has `db` is the only one who writes it, so once is enough.
     session.refresh()?
@@ -284,6 +285,7 @@ pub fn Db.land(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Clock, s
 
 /// Makes sure that what a session began on can be written, and that it isn't an old version of it.
 priv fn below_is_ours(mut session: Db) needs { std.sys.Fs } fails { Error } {
+    not_a_part(session)?
     if !session.inside { fail refused("only a session inside a file has what it began on with it: open that, and use preview and merge") }
     make_ready(mut session)?
     if session.under[0].back > 0 { fail moved_away() }
@@ -293,6 +295,7 @@ priv fn below_is_ours(mut session: Db) needs { std.sys.Fs } fails { Error } {
 /// Says what `catch_up` would do, and changes nothing. In the plan `main` is what the session began on, as it is now.
 pub fn Db.preview_catch_up(mut session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
     if session.mark.base is .None { fail refused("only a session can catch up, and this is a database") }
+    not_a_part(session)?
     make_ready(mut session)?
     let b = base_of(session.mark)
     let db = look_at(session.on, session.limits, 0)?
@@ -743,14 +746,15 @@ priv fn write_book(mut db: Db, move next: Vec<Kept>, move room: Vec<Piece>) need
 
 /// Finds the sessions inside by the mark. If one of the two lists is damaged, the other one does.
 priv fn read_book(mut db: Db) needs { std.sys.Fs } fails { Error } {
-    db.kept = []
-    let .Some(l) = db.mark.book else { return }
+    db.kept = if db.mark.book is .Some(l) { sessions_at(file_of(db), l)? } else { [] }
+}
+
+priv fn sessions_at(f: File, l: Link) -> Vec<Kept> needs { std.sys.Fs } fails { Error } {
     for k in 0..2u64 {
         let b = std.bytes.Bytes.new()
-        get_at(file_of(db), l.at + k * apart_by(l.len), l.len, mut b)?
+        get_at(f, l.at + k * apart_by(l.len), l.len, mut b)?
         if sum_of(b.view_of()) != l.hash { continue }
-        db.kept = try { std.json.decode_bytes<Vec<Kept>>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of sessions can't be read: $e" } }
-        return
+        return try { std.json.decode_bytes<Vec<Kept>>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of sessions can't be read: $e" } }
     }
     fail Error.Corrupt { at: l.at, why: "both lists of the sessions inside are damaged" }
 }

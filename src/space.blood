@@ -165,12 +165,14 @@ priv fn cut_off(f: File, end: u64) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Where a session ends by its marks. Its bytes behind that were never acknowledged.
-priv fn end_by_marks(f: File) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn end_by_marks(f: File) -> u64 needs { std.sys.Fs } fails { Error } { best_mark(f)?.end }
+
+priv fn best_mark(f: File) -> Mark needs { std.sys.Fs } fails { Error } {
     let b = std.bytes.Bytes.new()
     get_at(f, 0, DATA, mut b)?
     let best: Option<Mark> = .None
     for at in [0u64, SLOT] { if read_mark(b.view_of(), at) is .Some(m) && !(best is .Some(x) && (x.list, x.t) >= (m.list, m.t)) { best = .Some(m) } }
-    if best is .Some(m) { m.end } else { fail Error.Corrupt { at: 0, why: "both marks of the session are damaged" } }
+    if best is .Some(m) { m.clone() } else { fail Error.Corrupt { at: 0, why: "both marks of the session are damaged" } }
 }
 
 priv fn copy_bytes(from: File, to: File, len: u64) needs { std.sys.Fs } fails { Error } {

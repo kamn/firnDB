@@ -1,0 +1,257 @@
+/// A part of a database in a file of its own, for work where the database isn't.
+///
+/// The file has two things. In front is what came along: the facts of some entities, as in a run, without a log. Behind it is a
+/// session inside, as in any other file (sessions.blood), that began on the database when the part was cut. So the log of the
+/// session follows from a frame of the database, and `take_back` only has to copy it out: then it is a session as any other.
+///
+/// A part doesn't know much, and must never take that for "there is none". A number above the highest one of the database was made
+/// here. Any other entity without facts in front didn't come along. `guard` says so, and each question about facts goes through it.
+namespace clot
+
+/// How much of the past comes along with a part. With `From`, `t` is the earliest transaction for `as_of`: `t_at` finds one by its time.
+@derive(Copy, Eq, Show)
+pub enum History { None, From { t: u64 }, All }
+
+/// What a part knows about what it doesn't have. It knows the facts of its entities from right after transaction `from` on. All facts
+/// of the attributes `whole` came along. `open` has, in order, each entity of the part, and attribute, with which somebody points to it who
+/// didn't: the numbers of both, one after the other.
+// ponytail: `open` is one list in memory, and read at each opening. With millions of entities it should be keys, as the facts are.
+@derive(std.Json)
+priv struct Known { from: u64, whole: Vec<u64>, open: Vec<u64> }
+
+/// The most that a transaction of a part can take in JSON. A file from elsewhere could say that it has 40 bytes and mean all memory.
+const UNPACK: u64 = 0x1000_0000
+
+const OF_PART: str = "#part"
+
+/// What came along with the part `db`, or nothing if it is none.
+priv fn part_of(db: Db) -> Option<view Db> from { db } { if !db.under.is_empty() && db.under[0].mark.part { .Some(db.under[0]) } else { .None } }
+
+priv fn not_a_part(db: Db) fails { Error } { if part_of(db) is .Some(_) { fail refused("this is a part: bring it back with take_back, and go on with the session that this makes") } }
+
+/// The view of a part in which only what is in it counts: `db.now().here()`. For a database nothing changes.
+pub fn State.here(s: State) -> State from { s } { State { here: true, ..s } }
+
+/// The same. Of what came along, it has the past from the transaction on that the part was cut with.
+pub fn Past.here(p: Past) -> Past from { p } { Past { s: State { here: true, ..p.s } } }
+
+priv fn here_at(db: Db, t: u64) -> State from { db } { State { here: true, ..view_at(db, t) } }
+
+priv fn no_time(t: u64) -> Error { Error.NotHere { e: 0, attr: "", why: "the time of transaction $t isn't in this part" } }
+
+/// Fails if a part doesn't have all facts whose keys start with `prefix`, now or at the time of `s`.
+priv fn guard(s: State, by_entity: bool, prefix: str) needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return }
+    let .Some(p) = part_of(db) else { return }
+    let .Some(known) = p.known else { return }
+    let r = Reading { k: prefix, at: 0 }
+    let n = if prefix.is_empty() { 0 } else { next_number(mut r) }
+    let came = p.schemas[p.schemas.len() - 1].attrs.len()
+    // What was made here is all here, and so is its past.
+    if !prefix.is_empty() && (if by_entity { n == 0 || n > p.top } else { n >= came }) { return }
+    let (e, attr): (u64, str) = if prefix.is_empty() { (0, "") } else if by_entity { (n, "") } else { (0, s.attrs[n].name.clone()) }
+    if if s.history { known.from > 0 && !s.here } else { s.t < known.from } {
+        fail Error.NotHere { e, attr, why: "this part doesn't have the past ${if s.history { "from the beginning on" } else { "before transaction ${known.from}" }}" }
+    }
+    if s.here { return }
+    if prefix.is_empty() {
+        if known.whole.len() == came { return }
+        fail Error.NotHere { e, attr, why: "this part doesn't have all entities: with here() the question is only about those that it has" }
+    }
+    if by_entity { if came_along(p, n)? { return }; fail Error.NotHere { e, attr, why: "entity $n isn't in this part" } }
+    if known.whole.contains(n) { return }
+    // One byte is only the kind of a value.
+    if prefix.len() - r.at > 1 && !is_word(prefix) {
+        let v = next_value(mut r)
+        if v is .Ref { e: to } {
+            if to == 0 || to > p.top || (came_along(p, to)? && !is_open(known, to, n)) { return }
+            fail Error.NotHere { e: to, attr, why: "not all that point to entity $to with $attr are in this part" }
+        }
+        // Only one can have it, so if somebody here had it when the part was cut, nobody elsewhere did.
+        if s.attrs[n].unique && !s.history {
+            let c = scan(view_at(p, std.num.min(s.t, p.mark.t)), false, prefix)?
+            if next_hit(mut c)? is .Some(_) { return }
+            fail Error.NotHere { e, attr, why: "nobody in this part has ${in_words(v)} as $attr, and somebody else may" }
+        }
+    }
+    fail Error.NotHere { e, attr, why: "this part doesn't have all facts of $attr: with here() the question is only about those that it has" }
+}
+
+/// Whether a part has all facts whose keys start with `prefix`, for the rules that are checked on what is here.
+priv fn knows(s: State, by_entity: bool, prefix: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { guard(State { here: false, ..s }, by_entity, prefix)?; true } catch { Error.NotHere { .. } => false, e => fail e }
+}
+
+/// Whether facts of `e` are in what came along, `p`, of now or of the past.
+priv fn came_along(p: Db, e: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let m = walks(p, [BY_ENTITY, PAST + BY_ENTITY], 0, of_entity(e, .None, .None))
+    next_key(mut m)? is .Some(_)
+}
+
+priv fn is_open(k: Known, e: u64, a: u64) -> bool {
+    let (lo, hi): (u64, u64) = (0, k.open.len() / 2)
+    while lo < hi { let mid = (lo + hi) / 2; if (k.open[2 * mid], k.open[2 * mid + 1]) < (e, a) { lo = mid + 1 } else { hi = mid } }
+    2 * lo < k.open.len() && k.open[2 * lo] == e && k.open[2 * lo + 1] == a
+}
+
+/// `Db.t_at` for a part, which has only the times of some transactions.
+// ponytail: reads all times that there are. A search would have to pass the gaps.
+priv fn t_at_in_part(db: Db, at: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (last, next): (u64, u64) = (0, db.mark.t + 1)
+    let m = walks(db, [BY_TX], 0, "")
+    while next_key(mut m)? is .Some((k, _)) { let x = read_spot(k); if x.at > at { next = x.t; break }; last = x.t }
+    if next > last + 1 { fail no_time(last + 1) }
+    last
+}
+
+/// Copies the entities `ents` with all that is true of them to a new file at `path`, a part, and changes nothing here: this database doesn't
+/// know of it. Of the past comes what `past` says. A query can find `ents`.
+///
+/// Refused if one of them has no facts, in the time that comes along.
+pub fn Db.cut(db: Db, ents: [u64], path: str, past: History = .None) needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    not_a_part(db)?
+    if is_name(path) { fail refused("a part goes to a file of its own, and $path is a name for a session inside") }
+    let from: u64 = match past { .None => db.mark.t, .From { t } => std.num.min(t, db.mark.t), .All => 0 }
+    let half = half_for(path)?
+    errdefer drop_half(half)
+    put_in_front(db, ents, half, from)?
+    {
+        let s = inside_with([half.clone()], OF_PART, .Make, db.limits)?
+        defer Db.close(move s)
+        // From here on it is a part. Twice, so that both marks say so.
+        s.under[0].mark.part = true
+        for _i in 0..2u64 { let m = s.under[0].mark.clone(); put_mark(mut s.under[0], m)? }
+    }
+    put_there(half, path)?
+}
+
+/// The file beside `path` that is written first, empty. What a crash left there goes. Nothing may be at `path`.
+priv fn half_for(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let half = "$path.part"
+    try {
+        if std.sys.Fs.exists(path)? { fail Error.Exists }
+        let x = std.sys.Fs.open(half, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move x)
+        std.sys.Fs.truncate(x, 0)?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
+    half
+}
+
+priv fn drop_half(half: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(half)? } catch { std.sys.IoError { .. } => () } }
+
+/// Gives `half`, which is whole and on the disk, its name.
+priv fn put_there(half: str, path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.rename(half, path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" } }
+}
+
+/// Makes a database without a log at `path` that has the facts of `ents` that were true at any time from `from` on, with their numbers.
+priv fn put_in_front(db: Db, ents: [u64], path: str, from: u64) needs { std.sys.Fs } fails { Error } {
+    let p = start(path, true, db.limits)?
+    defer Db.close(move p)
+    p.schemas = db.schemas.map { s => Schema { t: s.t, attrs: s.attrs.clone() } }
+    p.top = db.top
+    p.at = db.at
+    p.mark = Mark { t: db.mark.t, hash: db.mark.hash, ..p.mark }
+    let who = ents.to_vec()
+    who.sort()
+    who.dedup()
+    let mine: Set<u64> = Set.new()
+    for e in who { let _ = mine.insert(e) }
+    let times: Set<u64> = Set.new()
+    if db.mark.t > 0 { let _ = times.insert(db.mark.t); let x = spot_of(db, db.mark.t)?; let _ = p.tail.txs.insert(spot_key(Spot { from: 0, len: 0, ..x })) }
+    let all = State { history: true, ..view_at(db, db.mark.t) }
+    for e in who {
+        let some = false
+        let c = scan(all, true, of_entity(e, .None, .None))?
+        while next_life(mut c)? is .Some((h, end)) {
+            if end is .Some(x) && x.0 <= from { continue }
+            some = true
+            let words = has_words(p, h.f.a)
+            if end is .None { put_keys(mut p.tail.live, h, end, words) } else { put_keys(mut p.tail.past, h, end, words) }
+            p.tail.bytes += 50 + (match h.f.v { .Text { s } => s.len(), .Bytes { b } => b.hex.len(), _ => 0 })
+            for t in [h.f.t, if end is .Some(x) { x.0 } else { h.f.t }] {
+                // Only when it was. Where it is in the log, and its hash, are nothing to who has the part.
+                if times.insert(t) { let x = spot_of(db, t)?; let _ = p.tail.txs.insert(spot_key(Spot { from: 0, len: 0, hash: [0u64; 4], ..x })) }
+            }
+        }
+        if !some { fail refused("entity $e has no facts${if from == db.mark.t { "" } else { " from transaction $from on" }}") }
+        if is_full(p) { to_run(mut p)? }
+    }
+    let known = Known { from, whole: [], open: [] }
+    for a in 0..all.attrs.len() { if !has_others(all, of_kind(a, all.attrs[a].kind), from, mine)? { known.whole.push(a) } }
+    for e in who { for a in 0..all.attrs.len() {
+        if all.attrs[a].kind == .Ref && !known.whole.contains(a) && has_others(all, of_attr(a, .Some(.Ref { e })), from, mine)? { known.open.push(e); known.open.push(a) }
+    } }
+    p.known = .Some(move known)
+    to_run(mut p)?
+}
+
+/// The next fact of a history with its end, if it has one.
+priv fn next_life(mut c: Scan) -> Option<(Hit, Option<(u64, u64)>)> needs { std.sys.Fs } fails { Error } {
+    let .Some(h) = next_hit(mut c)? else { return .None }
+    let end: Option<(u64, u64)> = if std.mem.take(mut c.end) is .Some(x) { .Some((x.f.t, x.i)) } else { .None }
+    .Some((move h, end))
+}
+
+/// Whether the keys by attribute that start with `prefix` have a fact of somebody who isn't in `mine`, true at any time from `from` on. It reads
+/// no more than one that isn't in the part, but for those that ended before.
+priv fn has_others(all: State, prefix: str, from: u64, mine: Set<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let c = scan(all, false, prefix)?
+    while next_life(mut c)? is .Some((h, end)) { if !mine.contains(h.e) && !(end is .Some(x) && x.0 <= from) { return true } }
+    false
+}
+
+/// Opens a part. It needs no other file. It takes `transact`, and `declare` for attributes that are new.
+pub fn Db.open_part(path: str) -> Db needs { std.sys.Fs } fails { Error } { part_with(path, Limits { unpack: UNPACK })? }
+
+priv fn part_with(path: str, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
+    let front = start_as(path, .Part, limits, Vec.new_linear(), .None, [], 0)?
+    let under: Vec<Db> = Vec.new_linear()
+    under.push_linear(move front)
+    start_as(OF_PART, .Open, limits, move under, .None, [path.clone()], 0)?
+}
+
+/// Makes a session at `to` of the work in the part at `path`, which stays as it is. `on` is what it was cut from, as in `open_session`, and can
+/// have changed since. Then it is a session as any other: `open_session`, `preview` and `merge`.
+///
+/// It takes only the log from the part, and checks all of that. What came along isn't looked at: what it was is read in `on`.
+pub fn Db.take_back(on: Vec<str>, path: str, to: str) needs { std.sys.Fs } fails { Error } { take_with(on, path, to, Limits { unpack: UNPACK })? }
+
+priv fn take_with(on: Vec<str>, path: str, to: str, limits: Limits) needs { std.sys.Fs } fails { Error } {
+    if is_name(to) { fail refused("a part comes back to a file of its own: bring_in moves that one inside") }
+    let half = half_for(to)?
+    errdefer drop_half(half)
+    copy_out(path, half)?
+    let s = session_with(on, half, .Again, limits)?
+    Db.close(move s)
+    put_there(half, to)?
+}
+
+/// Copies the session out of the part at `path`, without what its marks say about runs: those are made again.
+priv fn copy_out(path: str, half: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let x = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move x)
+        let (from, size) = (whole_file(x), std.sys.Fs.size(x)?)
+        let front = best_mark(from)?
+        let .Some(l) = front.book else { fail refused("this is not a part") }
+        if !front.part { fail refused("this is not a part") }
+        // Who made the file is somebody else, so no number in it is taken for granted.
+        if l.at > size || l.len > size { fail Error.Corrupt { at: 0, why: "the part has no session where it says" } }
+        let parts: Vec<Piece> = []
+        for k in sessions_at(from, l)? { if k.name == OF_PART { parts = k.parts.clone() } }
+        for p in parts { if p.from > p.to || p.to > size { fail Error.Corrupt { at: l.at, why: "the part has no session where it says" } } }
+        let inner = File { fd: x, parts: .Some(parts) }
+        let m = best_mark(inner)?
+        if m.base is .None || base_of(m).from != DATA || m.end < DATA || m.end > size { fail Error.Corrupt { at: 0, why: "the session in the part says something that can't be" } }
+        let y = std.sys.Fs.open(half, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move y)
+        copy_bytes(inner, whole_file(y), m.end)?
+        put_at(whole_file(y), 0, new_file(Mark { foot: no_foot(), list: 0, ..m }).view_of())?
+        flushed(y)?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
+}

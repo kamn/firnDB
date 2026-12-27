@@ -138,7 +138,7 @@ priv fn half_done(mut db: Db, datoms: Vec<(Datom, Option<Hit>)>, on: bool) {
 }
 
 /// The fact that `e` has the value `v`.
-priv fn hit_with(db: Db, e: u64, a: u64, v: Value) -> Option<Hit> needs { std.sys.Fs } fails { Error } { let c = scan(db.now(), true, of_entity(e, .Some(a), .Some(v.clone()))); next_hit(mut c)? }
+priv fn hit_with(db: Db, e: u64, a: u64, v: Value) -> Option<Hit> needs { std.sys.Fs } fails { Error } { let c = scan(db.now(), true, of_entity(e, .Some(a), .Some(v.clone())))?; next_hit(mut c)? }
 
 @derive(Copy)
 priv struct Work { found: u64, runs: u64, late: u64, open: u64 }

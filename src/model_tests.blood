@@ -264,7 +264,7 @@ priv fn insides(s: State) -> str needs { std.sys.Fs } fails { Error } {
     let index: Map<str, Vec<u64>> = Map.new()
     let having: Map<u64, Set<u64>> = Map.new()
     for a in 0..s.attrs.len() {
-        let c = scan(s, false, of_attr(a, .None))
+        let c = scan(s, false, of_attr(a, .None))?
         while next_hit(mut c)? is .Some(h) {
             assert h.f.a == a
             index.push_entry(key(a, h.f.v), h.e)

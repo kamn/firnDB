@@ -46,16 +46,17 @@ priv fn tallies(s: State) -> Vec<CountAt> {
 
 /// The first fact of attribute `a` of `e`.
 priv fn one_of(s: State, e: u64, a: u64) -> Option<Fact> needs { std.sys.Fs } fails { Error } {
-    let c = scan(s, true, of_entity(e, .Some(a), .None))
+    let c = scan(s, true, of_entity(e, .Some(a), .None))?
     if next_hit(mut c)? is .Some(h) { .Some(h.f.clone()) } else { .None }
 }
 
 /// Why `v`, a total of `e`, isn't what all who point to `e` add up to. It reads each of them.
 priv fn check_total(s: State, e: u64, v: Value, of: str, by: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
     let (.Some(o), .Some(b)) = (s.attr_id(of), s.attr_id(by)) else { return .None }
+    if !knows(s, false, of_attr(b, .Some(.Ref { e })))? { return .None }
     let sum = big(0)
     // ponytail: a lookup for each. Values read in one walk would be faster for `declare` on a large file.
-    let c = scan(s, false, of_attr(b, .Some(.Ref { e })))
+    let c = scan(s, false, of_attr(b, .Some(.Ref { e })))?
     while next_hit(mut c)? is .Some(h) { if one_of(s, h.e, o)? is .Some(f) { sum = sum.add(exact(f.v)) } }
     wrong_total(v, sum, of, by)
 }
@@ -70,13 +71,13 @@ priv fn wrong_total(v: Value, sum: std.bigint.BigInt, of: str, by: str) -> Optio
 priv fn check_count(s: State, e: u64, by: str, min: u64, max: Option<u64>) -> Option<str> needs { std.sys.Fs } fails { Error } {
     let .Some(b) = s.attr_id(by) else { return .None }
     let n: u64 = 0
-    let c = scan(s, false, of_attr(b, .Some(.Ref { e })))
+    let c = scan(s, false, of_attr(b, .Some(.Ref { e })))?
     while max is .Some(_) || n < min {
         if next_hit(mut c)? is .None { break }
         n += 1
         if max is .Some(m) && n > m { return .Some("breaks Count: no more than $m may point here with $by, and there are more") }
     }
-    if n < min { .Some("breaks Count: at least $min must point here with $by, and $n ${if n == 1 { "does" } else { "do" }}") } else { .None }
+    if n < min && knows(s, false, of_attr(b, .Some(.Ref { e })))? { .Some("breaks Count: at least $min must point here with $by, and $n ${if n == 1 { "does" } else { "do" }}") } else { .None }
 }
 
 /// The totals that one transaction moves, and by how much: for each place in `sums`, and each entity that has or had

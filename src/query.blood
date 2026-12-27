@@ -1619,7 +1619,7 @@ priv fn match_facts(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Ve
     let r = row.clone()
     for i in 0..(if each { s.attrs.len() } else { 1 }) {
         let prefix = if value_in(row, e) is .Ref { e: x } { of_entity(x, want_a, v_known) } else if each { of_attr(i, v_known) } else if want_a is .Some(x) { of_attr(x, v_known) } else { "" }
-        let c = scan(s, of_one || prefix.is_empty(), prefix)
+        let c = scan(s, of_one || prefix.is_empty(), prefix)?
         while next_hit(mut c)? is .Some(h) {
             let val = Cell.of(h.f.v)
             if !(want_v is .Nil) && want_v != val { continue }
@@ -1639,14 +1639,21 @@ priv fn match_times(s: State, t: Term, at: Term, row: Vec<Cell>, mut out: Vec<Ve
     let .Facts { db } = s.of else { return }
     let prefix = ""
     if value_in(row, t) is .Int { n } { if n < 1 { return }; prefix = of_tx(n.to_u64()) }
+    let (from, to): (u64, u64) = (s.after + 1, s.t)
+    if value_in(row, t) is .Int { n } { from = std.num.max(from, n.to_u64()); to = std.num.min(to, n.to_u64()) }
+    let whole = part_of(db) is .None || s.here
     let m = walks(db, [BY_TX], 0, prefix)
     while next_key(mut m)? is .Some((k, _)) {
         let x = read_spot(k)
-        if x.t > s.t { return }
-        if x.t <= s.after { continue }
+        if x.t > to { break }
+        if x.t < from { continue }
+        // The numbers have no gaps, so one that is left out shows.
+        if !whole && x.t > from { break }
+        from = x.t + 1
         let r = row.clone()
         if unify(mut r, t, .Int { n: x.t.to_i64() }) && unify(mut r, at, .Instant { ms: x.at }) { out.push(r) }
     }
+    if !whole && from <= to { fail no_time(from) }
 }
 
 /// The places in `rows` of the rows that have the same in all places `by`.

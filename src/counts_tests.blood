@@ -155,7 +155,7 @@ priv fn half_way(mut db: Db, facts: Vec<Held1>, tx: u64) -> Vec<(Hit, Option<(u6
         let i = done.len()
         if f.to == tx {
             let was: Vec<Hit> = []
-            { let c = scan(db.now(), true, of_entity(f.e, .Some(f.a), .Some(v.clone()))); while next_hit(mut c)? is .Some(h) { was.push(h.clone()) } }
+            { let c = scan(db.now(), true, of_entity(f.e, .Some(f.a), .Some(v.clone())))?; while next_hit(mut c)? is .Some(h) { was.push(h.clone()) } }
             done.push(if was[0].f.t > db.covered { (was[0].clone(), .None, false) } else { (was[0].clone(), .Some((tx, i)), true) })
         }
         if f.from == tx { done.push((Hit { e: f.e, i, f: Fact { a: f.a, v, t: tx, add: true } }, .None, true)) }

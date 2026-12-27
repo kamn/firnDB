@@ -485,7 +485,7 @@ test "a frame is found behind a run of any length" {
             for i in DATA..DATA + n + 8 { if i % 20 == 0 || i + 1 == DATA + n + 8 { b.set(i, 1) } }
             b.push_bytes(prev.hash)
             let _ = std.sys.Fs.write_at(fd, 0, b.view_of())?
-            let p = Part { from: 0, b: std.bytes.Bytes.new() }
+            let p = Part { from: 0, b: std.bytes.Bytes.new(), most: UNPACK }
             assert frame_after(mut p, whole_file(fd), [], prev, b.len())? == .Some(DATA + n) && frame_after(mut p, whole_file(fd), [], prev, b.len() - 1)? is .None
             std.sys.Fs.truncate(fd, 0)?
         }
