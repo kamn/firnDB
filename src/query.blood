@@ -1830,8 +1830,9 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                     let n = next.len()
                     // The result is looked at before it meets a value that is there already.
                     let vs = out_vars(out)
-                    let clean = r.clone()
-                    for v in vs { clean[v] = .Nil }
+                    let blank: Vec<Cell> = if vs.is_empty() { [] } else { r.clone() }
+                    for v in vs { blank[v] = .Nil }
+                    let clean: view Vec<Cell> = if vs.is_empty() { r } else { blank }
                     let got: Vec<Vec<Cell>> = []
                     if name == "q" {
                         if !known.contains(xs) { known.insert(xs.clone(), run_program(p.subs[sub], dbs, xs, mut m)?) }
@@ -1859,14 +1860,14 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
                         let c = make(p, dbs, cl.step, xs, cl.line, mut m)?
                         bind(clean, out, c, cl.line, mut got)?
                     }
-                    for g in got {
+                    for g in move got {
                         let fits = true
                         for v in vs {
                             // A fact with a value of another kind just doesn't match, as in a pattern.
                             if name == "tx-data" { if !takes(want_of(b, asked, v), g[v]) { fits = false } } else { admit(dbs, b, v, want_of(b, asked, v), g[v], cl.line)? }
                             if r[v] != .Nil && r[v] != g[v] { fits = false }
                         }
-                        if fits { next.push(g.clone()) }
+                        if fits { next.push(move g) }
                     }
                     spend(mut m, next.len() - n)?
                 }
