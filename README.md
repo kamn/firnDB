@@ -470,8 +470,8 @@ where the database isn't. Later it comes back as a session, and is merged like a
 fn send() needs { std.sys.Fs } fails { clot.Error } {
     let db = clot.Db.open("team.clot")?
     defer clot.Db.close(move db)
-    db.cut([1, 3], "ana.clot")?                      // without the past. This changes nothing in `db`
-    // With all of it: `db.cut([1, 3], "ana.clot", .All)`. With what was true from Monday on: `.From { t: db.t_at(monday)? }`
+    db.copy_out([1, 3], "ana.clot")?                 // without the past. This changes nothing in `db`
+    // With all of it: `db.copy_out([1, 3], "ana.clot", .All)`. With what was true from Monday on: `.From { t: db.t_at(monday)? }`
 }
 
 fn away() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
@@ -498,10 +498,10 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 }
 ```
 
-- **An answer is what the whole database would have said when the part was cut, or `NotHere`.** That goes for every question: `get`, `find`, `pull`,
+- **An answer is what the whole database would have said when the part was copied, or `NotHere`.** That goes for every question: `get`, `find`, `pull`,
   queries, the past, and the times of transactions. A part knows its entities, everything that is made in it, who has a unique value if that one came along,
   and who points to one of its entities if all of those came along too. For all else it needs `here()`.
-- **The past is as long as you cut it**: none, all, or from a transaction on. A time before that is `NotHere`, and so is `history()` if it doesn't
+- **The past is as long as you asked for**: none, all, or from a transaction on. A time before that is `NotHere`, and so is `history()` if it doesn't
   go back to the beginning. `history().here()` is the past that there is.
 - **The database isn't locked, and doesn't know of the part.** It goes on, and a part may never come back. If both changed a value, that is a clash in the preview.
 - **What a part can't check, the merge does**: whether a unique value is taken elsewhere, whether an entity that isn't here still is there, and a `Total` or `Count` over
@@ -511,7 +511,7 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   256 MB of JSON is refused, and a part doesn't write one.
 - A part that was merged can go on and come back again. As for sessions, an older copy of it is refused.
 - A part has format 7, which older versions refuse. The database and the session that comes back are as always.
-- 100,000 entities with 200,000 facts are cut in 0.4 s and take 13 MB. If 10,000 of them changed, `take_back` takes 0.05 to 0.3 s, and the preview 0.1 to 0.2 s.
+- 100,000 entities with 200,000 facts are copied in 0.4 s and take 13 MB. If 10,000 of them changed, `take_back` takes 0.05 to 0.3 s, and the preview 0.1 to 0.2 s.
 
 ## Limits
 

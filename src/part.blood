@@ -1,7 +1,7 @@
 /// A part of a database in a file of its own, for work where the database isn't.
 ///
 /// The file has two things. In front is what came along: the facts of some entities, as in a run, without a log. Behind it is a
-/// session inside, as in any other file (sessions.blood), that began on the database when the part was cut. So the log of the
+/// session inside, as in any other file (sessions.blood), that began on the database when the part was copied. So the log of the
 /// session follows from a frame of the database, and `take_back` only has to copy it out: then it is a session as any other.
 ///
 /// A part doesn't know much, and must never take that for "there is none". A number above the highest one of the database was made
@@ -32,7 +32,7 @@ priv fn not_a_part(db: Db) fails { Error } { if part_of(db) is .Some(_) { fail r
 /// The view of a part in which only what is in it counts: `db.now().here()`. For a database nothing changes.
 pub fn State.here(s: State) -> State from { s } { State { here: true, ..s } }
 
-/// The same. Of what came along, it has the past from the transaction on that the part was cut with.
+/// The same. Of what came along, it has the past from the transaction on that the part was copied with.
 pub fn Past.here(p: Past) -> Past from { p } { Past { s: State { here: true, ..p.s } } }
 
 priv fn here_at(db: Db, t: u64) -> State from { db } { State { here: true, ..view_at(db, t) } }
@@ -67,7 +67,7 @@ priv fn guard(s: State, by_entity: bool, prefix: str) needs { std.sys.Fs } fails
             if to == 0 || to > p.top || (came_along(p, to)? && !is_open(known, to, n)) { return }
             fail Error.NotHere { e: to, attr, why: "not all that point to entity $to with $attr are in this part" }
         }
-        // Only one can have it, so if somebody here had it when the part was cut, nobody elsewhere did.
+        // Only one can have it, so if somebody here had it when the part was copied, nobody elsewhere did.
         if s.attrs[n].unique && !s.history {
             let c = scan(view_at(p, std.num.min(s.t, p.mark.t)), false, prefix)?
             if next_hit(mut c)? is .Some(_) { return }
@@ -108,7 +108,7 @@ priv fn t_at_in_part(db: Db, at: i64) -> u64 needs { std.sys.Fs } fails { Error 
 /// know of it. Of the past comes what `past` says. A query can find `ents`.
 ///
 /// Refused if one of them has no facts, in the time that comes along.
-pub fn Db.cut(db: Db, ents: [u64], path: str, past: History = .None) needs { std.sys.Fs } fails { Error } {
+pub fn Db.copy_out(db: Db, ents: [u64], path: str, past: History = .None) needs { std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
     not_a_part(db)?
     if is_name(path) { fail refused("a part goes to a file of its own, and $path is a name for a session inside") }
@@ -215,7 +215,7 @@ priv fn part_with(path: str, limits: Limits) -> Db needs { std.sys.Fs } fails { 
     start_as(OF_PART, .Open, limits, move under, .None, [path.clone()], 0)?
 }
 
-/// Makes a session at `to` of the work in the part at `path`, which stays as it is. `on` is what it was cut from, as in `open_session`, and can
+/// Makes a session at `to` of the work in the part at `path`, which stays as it is. `on` is what it was copied from, as in `open_session`, and can
 /// have changed since. Then it is a session as any other: `open_session`, `preview` and `merge`.
 ///
 /// It takes only the log from the part, and checks all of that. What came along isn't looked at: what it was is read in `on`.
@@ -225,14 +225,14 @@ priv fn take_with(on: Vec<str>, path: str, to: str, limits: Limits) needs { std.
     if is_name(to) { fail refused("a part comes back to a file of its own: bring_in moves that one inside") }
     let half = half_for(to)?
     errdefer drop_half(half)
-    copy_out(path, half)?
+    session_out(path, half)?
     let s = session_with(on, half, .Again, limits)?
     Db.close(move s)
     put_there(half, to)?
 }
 
 /// Copies the session out of the part at `path`, without what its marks say about runs: those are made again.
-priv fn copy_out(path: str, half: str) needs { std.sys.Fs } fails { Error } {
+priv fn session_out(path: str, half: str) needs { std.sys.Fs } fails { Error } {
     try {
         let x = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move x)
