@@ -25,12 +25,17 @@ firn declare team.firn '[{:name :user/name, :kind :text, :unique true}
                          {:name :task/percent, :kind :int, :rules [[:range 0 100]]}]'
 firn add team.firn '[{:db/id "ana", :user/name "Ana"} {:db/id "job", :task/owner "ana", :task/percent 40}]'
 firn query team.firn '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
-firn show team.firn 2 --as-of 2026-12-25
+firn add team.firn '[{:db/id 2, :task/percent 90}]'
+firn show team.firn 2 --as-of 2                               # 40, as it was. A time does too
 firn backup team.firn copy.firn                               # also while others write
 firn changes team.firn --after 1
 ```
 
 ## In Blood
+
+```sh
+blood pkg add github:kamn/firnDB@v0.0.1 --name firn --caps Clock,Fs
+```
 
 ```rust
 fn tour() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
