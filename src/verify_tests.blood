@@ -92,7 +92,7 @@ test "verify goes on after damage, and finds all of it" {
         let good = std.sys.Fs.read("/b.clot")?
         // In all trees but the one of the transactions a leaf, and frames next to each other and apart.
         let want: Vec<u64> = []
-        for r in db.runs { for tree in [BY_ENTITY, BY_ATTR] { if r.trees[tree] is .Some(l) { let links = load(db.fd, l)?.links; want.push(if links.is_empty() { l.at } else { links[0].at }) } } }
+        for r in db.runs { for tree in [BY_ENTITY, BY_ATTR] { if r.trees[tree] is .Some(l) { let links = load(file_of(db), l)?.links; want.push(if links.is_empty() { l.at } else { links[0].at }) } } }
         for t in [2u64, 3, 6, 11] { want.push(spot_of(db, t)?.from) }
         for at in want { put_byte(db, at + 50, good[at + 50] ^ 4)? }
         let got: Vec<u64> = db.verify()?.map { d => d.at }
@@ -254,19 +254,19 @@ test "a key that can't be read, or where nobody finds it, is reported and not re
         let fd = open_file()?
         defer std.sys.Fs.close_quiet(move fd)
         for k in keys { for order in [BY_ENTITY, BY_ATTR, BY_TX] {
-            let w = write_run(fd, 0, 1000)
+            let w = write_in(whole_file(fd), [Piece { from: 0, to: std.u64.MAX }], 1000)
             put_key(mut w, k)?
             let .Some(root) = finish(mut w)? else { fail Error.Exists }
             let x = Tree { sound: true, n: 0, first: "", last: "" }
             let out: Vec<Damage> = []
-            verify_tree(fd, root, order, "", .None, mut x, mut out)?
+            verify_tree(whole_file(fd), root, order, "", .None, mut x, mut out)?
             assert !x.sound && out.len() == 1
         } }
         let names: Vec<str> = []
         for i in 1..9u64 { names.push(both_keys(fact_of(i, 1, text("x"), 1, 0), .None).0.clone()) }
         // Two leaves, and the key above the second one: as it is, and a little too low or too high for it.
         for (n, sound) in [(5u64, true), (4, false), (6, false)] {
-            let w = write_run(fd, 0, 1000)
+            let w = write_in(whole_file(fd), [Piece { from: 0, to: std.u64.MAX }], 1000)
             for k in names.slice(0, 4) { put_key(mut w, k)? }
             shut(mut w, 0)?
             for k in names.slice(4, 8) { put_key(mut w, k)? }
@@ -274,7 +274,7 @@ test "a key that can't be read, or where nobody finds it, is reported and not re
             let .Some(root) = finish(mut w)? else { fail Error.Exists }
             let x = Tree { sound: true, n: 0, first: "", last: "" }
             let out: Vec<Damage> = []
-            verify_tree(fd, root, BY_ENTITY, "", .None, mut x, mut out)?
+            verify_tree(whole_file(fd), root, BY_ENTITY, "", .None, mut x, mut out)?
             assert x.sound == sound && out.len() == (if sound { 0 } else { 1 }) && (!sound || x.n == 8)
         }
     }
@@ -486,7 +486,7 @@ test "a frame is found behind a run of any length" {
             b.push_bytes(prev.hash)
             let _ = std.sys.Fs.write_at(fd, 0, b.view_of())?
             let p = Part { from: 0, b: std.bytes.Bytes.new() }
-            assert frame_after(mut p, fd, prev, b.len())? == .Some(DATA + n) && frame_after(mut p, fd, prev, b.len() - 1)? is .None
+            assert frame_after(mut p, whole_file(fd), [], prev, b.len())? == .Some(DATA + n) && frame_after(mut p, whole_file(fd), [], prev, b.len() - 1)? is .None
             std.sys.Fs.truncate(fd, 0)?
         }
     }

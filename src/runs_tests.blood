@@ -10,7 +10,7 @@ priv fn open_file() -> std.os.Fd needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn write_all_keys(fd: std.os.Fd, mut at: u64, keys: Vec<str>) -> Option<Link> needs { std.sys.Fs } fails { Error } {
-    let w = write_run(fd, at, 100)
+    let w = write_in(whole_file(fd), [Piece { from: at, to: std.u64.MAX }], 100)
     for k in keys { put_key(mut w, k)? }
     let root = finish(mut w)?
     at = w.at
@@ -84,7 +84,7 @@ test "a run gives the keys that were written, for any prefix, through a cache of
                     asks.push(k)
                 }
                 for p in asks {
-                    let w = walk_run(fd, cache, r, p)
+                    let w = walk_run(whole_file(fd), cache, r, p)
                     if read_run(mut w)? != starting(keys, p) { std.test.fail_msg("other keys for ${std.text.fmt_quoted(p)}"); return false }
                     if !is_sound(cache) { std.test.fail_msg("the cache is wrong about itself"); return false }
                 }
@@ -101,7 +101,7 @@ test "a run gives the keys that were written, for any prefix, through a cache of
 
 priv fn merge(fd: std.os.Fd, cache: Mutex<Cache>, roots: Vec<Link>, keys: Keys, by_entity: bool, prefix: str) -> Merged from { fd, cache, keys } {
     let m = Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: false }
-    for r in roots { m.runs.push(walk_run(fd, cache, r, prefix)) }
+    for r in roots { m.runs.push(walk_run(whole_file(fd), cache, r, prefix)) }
     m.live = roots.len()
     if by_entity { m.sets.push(walk(keys.by_entity, prefix)) } else { m.sets.push(walk(keys.by_attr, prefix)) }
     m
@@ -210,7 +210,7 @@ priv fn some_keys(n: u64) -> Vec<str> {
 }
 
 /// What a walk says: its keys, or its error.
-priv fn told(fd: std.os.Fd, cache: Mutex<Cache>, r: Link, p: str) -> str needs { std.sys.Fs } { try { let w = walk_run(fd, cache, r, p); "${read_run(mut w)?}" } catch { e => "$e" } }
+priv fn told(fd: std.os.Fd, cache: Mutex<Cache>, r: Link, p: str) -> str needs { std.sys.Fs } { try { let w = walk_run(whole_file(fd), cache, r, p); "${read_run(mut w)?}" } catch { e => "$e" } }
 
 test "each damaged byte of a run is an error for who reads it, and never another answer" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
@@ -260,7 +260,7 @@ test "each failed read of a run is an error, and the same walk goes on after it"
             let cache = Mutex.new(new_cache(SMALL))
             defer { let _ = Mutex.into_inner(move cache) }
                         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
-            let w = walk_run(fd, cache, r, "")
+            let w = walk_run(whole_file(fd), cache, r, "")
             let got: Vec<str> = []
             let failed: u64 = 0
             loop {

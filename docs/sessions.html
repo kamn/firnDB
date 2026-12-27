@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sessions in clot</title>
-<meta name="claude:search" content="An explainer of how sessions (branches) work in the clot fact database: a small file beside the main one, merged back as one transaction. The reader can try merges by choosing what each side changed and sees the result or the clash. White page with red and slate, a timeline drawing, code and measured speeds.">
+<meta name="claude:search" content="An explainer of how sessions (branches) work in the clot fact database: kept inside the main file or in a small one beside it, merged back as one transaction. The reader can try merges by choosing what each side changed and sees the result or the clash. White page with red and slate, a timeline drawing, code and measured speeds.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Source+Serif+4:wght@600&display=swap">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--ink:light-dark(#121212,#eef3f5);--soft:light-dark(#4a5459,#a9b8bf);--red:light-dark(#d30f08,#ff6a5f);--slate:light-dark(#2e6f8e,#7fbcd8);--pale:light-dark(#e3ecf0,#1b2a32);--line:light-dark(#121212,#5b6d76)}
@@ -26,7 +26,7 @@ ul{padding-left:20px;margin:0}li{margin-bottom:9px;max-width:68ch}
 @media(max-width:600px){.bar{grid-template-columns:minmax(0,1fr) 5.5em}.bar span:first-child{grid-column:1/-1;margin-bottom:-8px}.stack thead{display:none}.stack tr{display:block;padding:10px 0;border-bottom:1px solid var(--soft)}.stack td{display:block;border:0;padding:2px 0}.stack td::before{content:attr(data-l)": ";color:var(--soft);font-weight:400}}
 </style></head><body>
 <header class="band"><div class="in"><div class="tab"></div>
-<h1>A session is a small file that builds on your database</h1>
+<h1>A session is work beside your database, until you merge it</h1>
 <p>Start one, change what you like, and look at the result with every query you already have. Your main database isn’t touched until you merge. Then everything goes in as one transaction, or nothing does.</p>
 <figure><div class="scroll"><svg viewBox="0 0 1000 318" role="img" aria-label="Main has transactions 1 to 5. A session begins after 3 and makes three steps. The merge is transaction 6 in main, with the three steps kept behind it." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
@@ -39,20 +39,38 @@ ul{padding-left:20px;margin:0}li{margin-bottom:9px;max-width:68ch}
 <g fill="#e3120b"><circle cx="480" cy="230" r="21"/><circle cx="590" cy="230" r="21"/><circle cx="700" cy="230" r="21"/><circle cx="836" cy="60" r="29"/></g>
 <g fill="#fff" text-anchor="middle" font-weight="600"><text x="190" y="65">1</text><text x="280" y="65">2</text><text x="370" y="65">3</text><text x="520" y="65">4</text><text x="640" y="65">5</text><text x="836" y="66" font-size="18">6</text><text x="480" y="235">4</text><text x="590" y="235">5</text><text x="700" y="235">6</text></g>
 <g font-size="14"><text x="318" y="22">the session starts here</text><text x="455" y="118">others keep working in main</text><text x="455" y="284">its own steps, which only it sees</text><text x="826" y="190">merge</text><text x="876" y="34">one transaction,</text><text x="876" y="100">steps kept</text><text x="876" y="118">inside it</text></g>
-</svg></div><figcaption>The session numbers its steps on from transaction 3, and main goes its own way. After the merge you can delete the session’s file: its steps are in main, behind transaction 6.</figcaption></figure></div></header>
+</svg></div><figcaption>The session numbers its steps on from transaction 3, and main goes its own way. After the merge you can delete the session: its steps are in main, behind transaction 6.</figcaption></figure></div></header>
 
 <section class="band pale"><div class="in"><h2>Try a merge</h2>
 <p>When the session began, Ana lived in Oslo. Choose what happened on each side after that.</p>
 <div class="two"><fieldset id="fm"><legend>In main</legend></fieldset><fieldset id="fs"><legend>In the session</legend></fieldset></div>
 <div id="out" aria-live="polite"></div></div></section>
 
-<section class="band"><div class="in"><h2>Nothing is copied</h2>
-<div class="two"><div><p>The session’s file has only your changes, and a note of where it began: the transaction and the hash of all history up to there. For the rest it reads the main file, and ignores everything that came later.</p>
+<section class="band"><div class="in"><h2>Inside the file, or in one of its own</h2>
+<p>Start a session inside the main file, and there is one file to keep, copy and back up. When many need to write at once, split it off. You can bring it back later. Its history, previews and merges are the same in both places.</p>
+<figure><div class="scroll"><svg viewBox="0 0 1000 250" role="img" aria-label="Left: team.clot holds main, the session monday and the session try-idea on top of it. Right: after try-idea is split off, team.clot holds main and monday, and try-idea.clot is a file of its own that builds on monday." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
+<text x="20" y="28" font-weight="600">All inside</text><text x="470" y="28" font-weight="600">#try-idea split off</text>
+<g fill="none" stroke="currentColor" stroke-width="2.5"><rect x="20" y="44" width="370" height="150"/><rect x="470" y="44" width="260" height="150"/><rect x="800" y="44" width="170" height="150"/></g>
+<g><rect x="36" y="80" width="150" height="98" fill="#2e6f8e"/><rect x="196" y="80" width="86" height="98" fill="#e3120b"/><rect x="292" y="80" width="86" height="98" fill="#e3120b"/><rect x="486" y="80" width="130" height="98" fill="#2e6f8e"/><rect x="626" y="80" width="90" height="98" fill="#e3120b"/><rect x="816" y="80" width="138" height="98" fill="#e3120b"/></g>
+<g fill="#fff" text-anchor="middle" font-weight="600"><text x="111" y="134">main</text><text x="239" y="134">#monday</text><text x="335" y="134">#try-idea</text><text x="551" y="134">main</text><text x="671" y="134">#monday</text><text x="885" y="134">its changes</text></g>
+<g font-size="14"><text x="36" y="68">team.clot</text><text x="486" y="68">team.clot</text><text x="816" y="68">try-idea.clot</text><text x="20" y="222">one writer at a time</text><text x="470" y="222">one writer here</text><text x="800" y="222">and one more here</text></g>
+<path d="M796 128H736" stroke="currentColor" stroke-width="2.5" marker-end="url(#a)"/>
+</svg></div><figcaption>A file outside may need the main file, but nothing inside may need a file outside. So #monday can’t be split off while #try-idea is inside on top of it. The error says which sessions are in the way.</figcaption></figure>
+<pre style="margin-top:26px"><code>let s = clot.Db.start_session(["team.clot"], "#monday")?   // # means inside
+let plan = s.preview_land()?                              // merge from inside
+let t = s.land(plan)?
+
+db.split_off("#monday", "monday.clot")?                   // out
+db.bring_in("monday.clot", "#monday")?                    // and back in
+db.drop_session("#monday")?                               // delete it</code></pre></div></section>
+
+<section class="band pale"><div class="in"><h2>Nothing is copied</h2>
+<div class="two"><div><p>The session has only your changes, and a note of where it began: the transaction and the hash of all history up to there. For the rest it reads the main file, and ignores everything that came later.</p>
 <p>So it needs no special file system, only ordinary reading, which Mac, Windows and Linux all have. So far it has run only on a Mac.</p></div>
-<div><p>Others can write to main while your session reads it. If they reuse the space it was reading, the hash of that block no longer fits. The session notices and looks up where the facts are now. It never gives a wrong answer because of it.</p>
+<div><p>Others can write to main while a session in its own file reads it. If they reuse the space it was reading, the hash of that block no longer fits. The session notices and looks up where the facts are now. It never gives a wrong answer because of it.</p>
 <p>A session does need its main file. Without it, the session can’t be opened.</p></div></div></div></section>
 
-<section class="band pale"><div class="in"><h2>What the merge checks</h2>
+<section class="band"><div class="in"><h2>What the merge checks</h2>
 <div class="two">
 <div><h3>Was it changed since you looked?</h3><p>You merge a preview. If either side changed after it, the merge stops and you preview again.</p></div>
 <div><h3>Is every clash settled?</h3><p>You see all clashes at once, each with the old value, main’s and the session’s. Nothing is written until each has a side.</p></div>
@@ -60,7 +78,7 @@ ul{padding-left:20px;margin:0}li{margin-bottom:9px;max-width:68ch}
 <div><h3>Are two new things the same?</h3><p>If both sides made a number 7, the session’s gets a new number and its links follow. The database never guesses that they are the same person: with the same unique email, the merge is refused.</p></div>
 </div></div></section>
 
-<section class="band"><div class="in"><h2>What history says afterwards</h2>
+<section class="band pale"><div class="in"><h2>What history says afterwards</h2>
 <p>Main shows one change, at the time of the merge. Behind it are the session’s own steps, as they were, with their times. A value that the session tried and dropped is in those steps, but main never says that it was true.</p>
 <p>The session can go on after a merge. The next merge brings in only what is new.</p>
 <pre><code>let s = clot.Db.start_session(["team.clot"], "monday.clot")?
@@ -72,7 +90,7 @@ let t = db.merge(mut s, plan)?                // one transaction, or nothing
 
 db.tx(t)?                                     // .merged has the session’s steps</code></pre></div></section>
 
-<section class="band pale"><div class="in"><h2>A session can catch up with main</h2>
+<section class="band"><div class="in"><h2>A session can catch up with main</h2>
 <figure><div class="scroll"><svg viewBox="0 0 1000 300" role="img" aria-label="Before, the session begins after transaction 3 and has three steps. After catching up it begins after transaction 5 and has one transaction, with the three steps inside." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
 <text x="20" y="28" font-weight="600">Before</text><text x="530" y="28" font-weight="600">After</text>
 <path d="M40 90H440M550 90H950" stroke="currentColor" stroke-width="4"/>
@@ -86,10 +104,10 @@ db.tx(t)?                                     // .merged has the session’s ste
 <div class="two" style="margin-top:28px"><div><h3>What happens to the earlier steps</h3><p>They become one transaction on top of today’s main. They have to: step 4 was made on a main without 4 and 5, so “what was true at step 4” no longer has an answer. The steps and their times are kept inside that transaction.</p></div>
 <div><h3>If the power fails halfway</h3><p>The new version is written behind the old one, and only then does the file point to it. So you find the old session or the new one, and nothing between.</p></div></div></div></section>
 
-<section class="band"><div class="in"><div class="two"><div><h2>Attributes come along</h2><p>A session can add attributes and change their rules. At the merge they are matched by name. A new one goes into main in the same transaction as its values. If both sides changed one, you pick, as with values. A stricter rule is checked against everything in main first.</p></div>
+<section class="band pale"><div class="in"><div class="two"><div><h2>Attributes come along</h2><p>A session can add attributes and change their rules. At the merge they are matched by name. A new one goes into main in the same transaction as its values. If both sides changed one, you pick, as with values. A stricter rule is checked against everything in main first.</p></div>
 <div><h2>A session on a session</h2><p>Start one on another session to try something out. Merge it into that session, and that session into main. It reads through all the files under it, so it needs them all. If the session under it catches up, yours keeps working on the old version, and has to catch up too before you can merge it.</p></div></div></div></section>
 
-<section class="band pale"><div class="in"><h2>How others do it</h2>
+<section class="band"><div class="in"><h2>How others do it</h2>
 <table class="stack"><thead><tr><th>Database</th><th>A branch is</th><th>If both changed one value</th><th>History after a merge</th></tr></thead><tbody>
 <tr class="us"><td data-l="Database">clot</td><td data-l="A branch is">A small file on top of main</td><td data-l="Both changed">Stops, shows all three values</td><td data-l="History">One transaction, steps kept inside</td></tr>
 <tr><td data-l="Database">Datahike</td><td data-l="A branch is">A name in the same store</td><td data-l="Both changed">No check: you say what to write</td><td data-l="History">One transaction, and a link to both parents</td></tr>
@@ -98,16 +116,20 @@ db.tx(t)?                                     // .merged has the session’s ste
 <tr><td data-l="Database">Turso</td><td data-l="A branch is">A separate database</td><td data-l="Both changed">You merge by hand</td><td data-l="History">No link between the two</td></tr>
 </tbody></table></div></section>
 
-<section class="band"><div class="in"><h2>Speed</h2><p>Measured on one Mac with 2 million facts (68 MB) and a session that changed 5,000 values. Reading in the session costs the same as in main. Merging costs about what writing the same changes to main would, and the preview about twice that, because it tries everything first. The session’s file is 34 KB, and opening a session took 7 to 17 ms.</p>
+<section class="band pale"><div class="in"><h2>Speed</h2><p>Measured on one Mac with 2 million facts (68 MB) and a session that changed 5,000 values. Reading in the session costs the same as in main. Merging costs about what writing the same changes to main would, and the preview about twice that, because it tries everything first. The session takes 34 KB, and opening it took 7 to 17 ms.</p>
+<p>Inside the file or outside, reading, writing and merging take the same time. Splitting a session off took 23 ms, and bringing it back about 60 ms. To open a session inside, the main file is opened for writing too, which took about 0.1 s right after a merge.</p>
 <p>Catching up costs about as much as a merge. A session on a session reads almost as fast: with five on top of each other, looking up one value took 10% longer than with one. Each level adds about 35 ms to opening.</p>
 <div id="bars"></div></div></section>
 
-<section class="band pale"><div class="in"><div class="two"><div><h2>How it was tested</h2><ul>
+<section class="band"><div class="in"><div class="two"><div><h2>How it was tested</h2><ul>
 <li><b>Against a full copy.</b> 120 random sessions gave the same answers as a real copy with the same changes: now, at every point in the past, in history and in queries. Main kept changing meanwhile, and about half of them were sessions on a session that caught up now and then.</li>
 <li><b>Against plain sets.</b> 150 random series of merges gave exactly the facts that set arithmetic says, clashes and catching up included.</li>
 <li><b>With power cuts.</b> I cut the power at every write while a session caught up. It was always the old session or the new one.</li>
-<li><b>With planted bugs.</b> I broke the code in 33 ways. The tests now catch 30. The other three change no result. Five of the 30 slipped through at first, and tests that came later catch them. All 168 older tests still pass.</li></ul></div>
+<li><b>With planted bugs.</b> I broke the code in 33 ways. The tests now catch 30. The other three change no result. Five of the 30 slipped through at first, and tests that came later catch them.</li>
+<li><b>In and out of the file.</b> 100 random series started, merged, moved and deleted sessions inside the file. They always matched the same sessions kept as separate files. I also cut the power at every write of each of these moves, and broke that code in 20 more ways: 18 are caught, two of them only after I added a test, and the other two change no result. All 168 older tests still pass.</li></ul></div>
 <div><h2>What it can’t do</h2><ul>
+<li>With sessions inside the file, only one program can write at a time, main included. Split off what must run beside others.</li>
+<li>Deleting a session inside frees its space for later use, but the file doesn’t get shorter.</li>
 <li>A session doesn’t see what comes into main by itself. You decide when it catches up.</li>
 <li>After catching up you can read the session’s earlier steps, but no longer ask what was true between two of them.</li>
 <li>It can’t be merged into just any session, only into the one it began on.</li>

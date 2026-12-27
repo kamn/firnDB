@@ -69,3 +69,131 @@ priv fn end_in(room: Vec<Piece>, end: u64) -> u64 { let x = room[room.len() - 1]
 
 /// The same after `w` was there.
 priv fn end_of(w: Writer, end: u64) -> u64 { if w.i + 1 == w.room.len() { w.at + w.out.len() } else { end_in(w.room, end) } }
+
+/// How far the second list of sessions is behind the first one: one bad sector shouldn't take both.
+priv fn apart_by(len: u64) -> u64 { std.num.max(len, SLOT) }
+
+/// Where the sessions inside are, and the list of them.
+priv fn kept_places(db: Db) -> Vec<Piece> {
+    let out: Vec<Piece> = if db.mark.book is .Some(l) { [Piece { from: l.at, to: l.at + 2 * apart_by(l.len) }] } else { [] }
+    for k in db.kept { out.append_move(k.parts.clone()) }
+    join(out, [])
+}
+
+/// Where no transaction of the log can be, though something there may look like one.
+priv fn not_log(db: Db) -> Vec<Piece> { join(kept_places(db), free_in(db)) }
+
+// ---- A file, or some pieces of one ----
+
+/// What a database reads and writes: a whole file, or for a session inside one its pieces, as if they were a file.
+@derive(Copy)
+priv struct File { fd: view std.os.Fd, parts: Option<view Vec<Piece>> }
+
+priv fn whole_file(fd: std.os.Fd) -> File from { fd } { File { fd, parts: .None } }
+
+priv fn file_of(db: Db) -> File from { db } { File { fd: db.fd, parts: if db.inside { .Some(db.parts) } else { .None } } }
+
+/// Adds up to `len` bytes from `at` on to `b`, or fewer where the file ends.
+priv fn get_at(f: File, at: u64, len: u64, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let .Some(parts) = f.parts else { try { let _ = std.sys.Fs.read_at(f.fd, at, len, mut b)? } catch { e => fail Error.Io { what: "$e" } }; return }
+    let (from, end) = (at, at + len)
+    let start: u64 = 0
+    for p in parts.view_of() {
+        let stop = start + p.to - p.from
+        if from < stop && from < end {
+            let n = std.num.min(end, stop) - from
+            try { let _ = std.sys.Fs.read_at(f.fd, p.from + from - start, n, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+            from += n
+        }
+        start = stop
+    }
+}
+
+/// `Full` if that is more than a session inside has, and then nothing was written.
+priv fn put_at(f: File, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
+    let .Some(parts) = f.parts else { try { let _ = std.sys.Fs.write_at(f.fd, at, b)? } catch { e => fail Error.Io { what: "$e" } }; return }
+    let has: u64 = 0
+    for p in parts.view_of() { has += p.to - p.from }
+    if at + b.len > has { fail Error.Full { need: at + b.len } }
+    let (from, end) = (at, at + b.len)
+    let start: u64 = 0
+    for p in parts.view_of() {
+        let stop = start + p.to - p.from
+        if from < stop && from < end {
+            let n = std.num.min(end, stop) - from
+            try { let _ = std.sys.Fs.write_at(f.fd, p.from + from - start, b[from - at..from - at + n])? } catch { e => fail Error.Io { what: "$e" } }
+            from += n
+        }
+        start = stop
+    }
+}
+
+priv fn flushed(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail Error.Io { what: "$e" } } }
+
+/// How many zeros the last hash in a session inside can end with. So its end is known but for these.
+const ZEROS: u64 = 31
+
+/// How long the file is. A session inside ends with its last byte that isn't 0 behind the marks, or up to `ZEROS` later.
+priv fn file_len(f: File) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(parts) = f.parts else { return try { std.sys.Fs.size(f.fd)? } catch { e => fail Error.Io { what: "$e" } } }
+    let has: u64 = 0
+    for p in parts.view_of() { has += p.to - p.from }
+    let to = has
+    while to > 0 {
+        let from = to - std.num.min(to, 65_536)
+        let b = std.bytes.Bytes.new()
+        get_at(f, from, to - from, mut b)?
+        for i in 0..b.len() { let k = b.len() - 1 - i; if b.byte(k) != 0 { return std.num.min(has, std.num.max(DATA, from + k + 1 + ZEROS)) } }
+        to = from
+    }
+    0
+}
+
+/// Ends the file at `end`, and flushes it.
+priv fn cut_off(f: File, end: u64) needs { std.sys.Fs } fails { Error } {
+    if f.parts is .None { try { std.sys.Fs.truncate(f.fd, end)? } catch { e => fail Error.Io { what: "$e" } } } else {
+        let to = file_len(f)?
+        let at = end
+        while at < to {
+            let b = std.bytes.Bytes.new()
+            b.resize(std.num.min(to - at, 1_000_000), 0)
+            put_at(f, at, b.view_of())?
+            at += b.len()
+        }
+    }
+    flushed(f.fd)?
+}
+
+/// Where a session ends by its marks. Its bytes behind that were never acknowledged.
+priv fn end_by_marks(f: File) -> u64 needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    get_at(f, 0, DATA, mut b)?
+    let best: Option<Mark> = .None
+    for at in [0u64, SLOT] { if read_mark(b.view_of(), at) is .Some(m) && !(best is .Some(x) && (x.list, x.t) >= (m.list, m.t)) { best = .Some(m) } }
+    if best is .Some(m) { m.end } else { fail Error.Corrupt { at: 0, why: "both marks of the session are damaged" } }
+}
+
+priv fn copy_bytes(from: File, to: File, len: u64) needs { std.sys.Fs } fails { Error } {
+    let at: u64 = 0
+    while at < len {
+        let b = std.bytes.Bytes.new()
+        get_at(from, at, std.num.min(len - at, 1_000_000), mut b)?
+        if b.is_empty() { fail Error.Corrupt { at, why: "the session ends before its last transaction does" } }
+        put_at(to, at, b.view_of())?
+        at += b.len()
+    }
+}
+
+/// Whether both begin with the same `len` bytes.
+priv fn is_same(a: File, b: File, len: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let at: u64 = 0
+    while at < len {
+        let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let n = std.num.min(len - at, 1_000_000)
+        get_at(a, at, n, mut x)?
+        get_at(b, at, n, mut y)?
+        if x.len() != n || x.view_of() != y.view_of() { return false }
+        at += n
+    }
+    true
+}

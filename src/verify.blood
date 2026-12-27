@@ -10,15 +10,19 @@ const MOST: u64 = 1000
 
 /// Reads the whole file, and changes nothing. It finds each damaged mark, frame and block of a run that is in use, and
 /// each difference between the log and its indexes, up to 1,000 of them. What needs a damaged part isn't compared.
-/// It also checks that each byte belongs to one thing: the log, a run in use, the last list of runs, or what is free. What
+/// It also checks that each byte belongs to one thing: the log, a run in use, the last list of runs, a session inside, or what is free. A session
+/// inside has its own `verify`. What
 /// is free isn't read, and neither are the versions of a session before it was moved up. `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
 pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
     let out: Vec<Damage> = []
     let p = Part { from: 0, b: std.bytes.Bytes.new() }
-    let size = try { std.num.min(std.sys.Fs.size(db.fd)?, db.mark.end) } catch { e => fail Error.Io { what: "$e" } }
+    let size = if db.inside { db.mark.end } else { std.num.min(file_len(file_of(db))?, db.mark.end) }
     if size < db.mark.end { say(mut out, size, "the file ends before its last transaction does") }
     let older = verify_marks(db, mut p, mut out)?
+    if db.mark.book is .Some(l) { for k in 0..2u64 {
+        if sum_of(part_at(mut p, file_of(db), l.at + k * apart_by(l.len), l.len)?) != l.hash { say(mut out, l.at + k * apart_by(l.len), "one of the two lists of sessions is damaged: the next session that begins or goes repairs it") }
+    } }
     // For each order whether all its trees can be read.
     let sound: Vec<bool> = [true, true, true]
     let firsts = verify_runs(db, mut sound, mut out)?
@@ -37,7 +41,7 @@ priv fn say(mut out: Vec<Damage>, at: u64, why: str) { if out.len() < MOST { out
 
 /// Checks both slots, and gives the older mark.
 priv fn verify_marks(db: Db, mut p: Part, mut out: Vec<Damage>) -> Option<Mark> needs { std.sys.Fs } fails { Error } {
-    let b = part_at(mut p, db.fd, 0, DATA)?
+    let b = part_at(mut p, file_of(db), 0, DATA)?
     let older: Option<Mark> = .None
     for slot in [0u64, SLOT] {
         let .Some(m) = read_mark(b, slot) else { say(mut out, slot, "a mark is damaged: to open the file again repairs it"); continue }
@@ -60,7 +64,7 @@ priv fn verify_runs(db: Db, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u
         let (size, low, top, whole, first, bytes): (u64, u64, u64, bool, u64, u64) = (0, std.u64.MAX, 0, true, 0, 0)
         for tree in 0..r.trees.len() {
             let x = Tree { sound: true, n: 0, first: "", last: "", parts: r.parts.clone() }
-            if r.trees[tree] is .Some(root) { verify_tree(db.fd, root, tree % PAST, "", .None, mut x, mut out)? }
+            if r.trees[tree] is .Some(root) { verify_tree(file_of(db), root, tree % PAST, "", .None, mut x, mut out)? }
             bytes += x.size
             if !x.sound { sound[tree % PAST] = false; whole = false; continue }
             size += if tree % PAST == BY_ATTR { x.words } else { x.n }
@@ -81,7 +85,7 @@ priv fn verify_runs(db: Db, mut sound: Vec<bool>, mut out: Vec<Damage>) -> Vec<u
 }
 
 /// Checks a block and all below it. Its keys must be from `from` on and below `to`: who looks for one finds it by that.
-priv fn verify_tree(fd: std.os.Fd, l: Link, order: u64, from: view str, to: Option<view str>, mut x: Tree, mut out: Vec<Damage>) needs { std.sys.Fs } fails { Error } {
+priv fn verify_tree(fd: File, l: Link, order: u64, from: view str, to: Option<view str>, mut x: Tree, mut out: Vec<Damage>) needs { std.sys.Fs } fails { Error } {
     let n = try { load(fd, l)? } catch { Error.Corrupt { at, why } => { x.sound = false; say(mut out, at, why); return }, e => fail e }
     let count = n.keys.ends.len()
     x.size += l.len
@@ -152,9 +156,9 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
         let spot: Option<Spot> = if key is .Some((k, _)) { .Some(read_spot(k)) } else { .None }
         // Not if it is none in the log.
         if spot is .Some(s) && (s.t != t || s.from < m.end || s.from > db.mark.end || s.len > db.mark.end - s.from) { spot = .None }
-        let at = if spot is .Some(s) { s.from } else { frame_after(mut p, db.fd, m, db.mark.end)? ?? m.end }
+        let at = if spot is .Some(s) { s.from } else { frame_after(mut p, file_of(db), not_log(db), m, db.mark.end)? ?? m.end }
         let end = if spot is .Some(s) { at + s.len } else { db.mark.end }
-        let .Some((tx, next)) = frame_in(mut p, db.fd, Mark { end: at, ..m }, end)? else {
+        let .Some((tx, next)) = frame_in(mut p, file_of(db), Mark { end: at, ..m }, end)? else {
             say(mut out, at, "transaction $t is damaged")
             whole = false
             let .Some(s) = spot else { return .None }
@@ -183,7 +187,7 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
             let want = std.bytes.of_str(foot_of(m, tx.at, top, schemas, db.runs, db.free, db.reach))
             want.push_u64_le(l.len)
             want.push_bytes(l.hash.b)
-            if part_at(mut p, db.fd, l.at, want.len())? != want.view_of() { say(mut out, l.at, "the last list of runs is damaged, or it says something else than the log") }
+            if part_at(mut p, file_of(db), l.at, want.len())? != want.view_of() { say(mut out, l.at, "the last list of runs is damaged, or it says something else than the log") }
         }
     }
     if led && next_raw(mut keys)? is .Some(_) { say(mut out, db.mark.end, "the index has transactions that are not in the log") }
@@ -199,6 +203,7 @@ priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
     for r in db.runs { all.append_move(r.parts.clone()) }
     all.append_move(free_in(db))
     all.append_move(foot_place(db.mark.foot))
+    all.append_move(kept_places(db))
     all.push(Piece { from: db.mark.end, to: db.mark.end })
     all.sort_by { x, y => std.Ord.cmp((x.from, x.to), (y.from, y.to)) }
     let at = base_of(db.mark).from

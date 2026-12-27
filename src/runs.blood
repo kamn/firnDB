@@ -102,16 +102,16 @@ priv fn forget(mut c: Cache, at: u64) {
 // ---- Reading ----
 
 /// Reads the block of `l`, and checks it.
-priv fn read_block(fd: std.os.Fd, l: Link) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+priv fn read_block(fd: File, l: Link) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let raw = std.bytes.Bytes.new()
-    try { let _ = std.sys.Fs.read_at(fd, l.at, l.len, mut raw)? } catch { e => fail Error.Io { what: "$e" } }
+    get_at(fd, l.at, l.len, mut raw)?
     if raw.len() != l.len || sum_of(raw.view_of()) != l.hash { fail bad_block(l) }
     raw
 }
 
 priv fn bad_block(l: Link) -> Error { Error.Corrupt { at: l.at, why: "a block of an index is damaged" } }
 
-priv fn load(fd: std.os.Fd, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
+priv fn load(fd: File, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
     let raw = read_block(fd, l)?
     let block = unpack(raw.view_of())
     if move block is .Some(n) { n } else { fail bad_block(l) }
@@ -266,9 +266,9 @@ priv fn look_up(mut c: Cache, l: Link, lo: str, prefix: str) -> Found {
 
 /// Goes through the keys of one run that start with `prefix`, in order. It holds one leaf at a time, and goes down
 /// from the root again for the next one, which begins with `lo`.
-priv struct RunWalk { fd: view std.os.Fd, cache: view Mutex<Cache>, root: Link, prefix: str, lo: Option<str>, block: Block, i: u64, cap: Option<Cap> = .None }
+priv struct RunWalk { fd: File, cache: view Mutex<Cache>, root: Link, prefix: str, lo: Option<str>, block: Block, i: u64, cap: Option<Cap> = .None }
 
-priv fn walk_run(fd: std.os.Fd, cache: Mutex<Cache>, root: Link, prefix: str) -> RunWalk from { fd, cache } {
+priv fn walk_run(move fd: File, cache: Mutex<Cache>, root: Link, prefix: str) -> RunWalk from { fd, cache } {
     RunWalk { fd, cache, root, prefix: prefix.clone(), lo: .Some(prefix.clone()), block: no_block(), i: 0 }
 }
 
@@ -382,14 +382,12 @@ priv fn next_raw(mut m: Merged) -> Option<(str, u64)> needs { std.sys.Fs } fails
 /// Writes trees of keys, which must come in order, one after the other into the pieces of `room`. It is at `at` in piece
 /// `i`, and the last one has no end. `used` is where blocks are. Nothing points to a tree until somebody keeps the link
 /// that `finish` gives. `stuck`: a write failed.
-priv struct Writer { fd: view std.os.Fd, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open>, stuck: bool, room: Vec<Piece>, i: u64, used: Vec<Piece> }
+priv struct Writer { fd: File, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open>, stuck: bool, room: Vec<Piece>, i: u64, used: Vec<Piece> }
 
 /// The block of one level that isn't full yet. `from` is the key that it gets in the branch above.
 priv struct Open { raw: std.bytes.Bytes, n: u64, from: str, last: str }
 
-priv fn write_run(fd: std.os.Fd, at: u64, limit: u64) -> Writer from { fd } { write_in(fd, [Piece { from: at, to: std.u64.MAX }], limit) }
-
-priv fn write_in(fd: std.os.Fd, room: Vec<Piece>, limit: u64) -> Writer from { fd } {
+priv fn write_in(move fd: File, room: Vec<Piece>, limit: u64) -> Writer from { fd } {
     Writer { fd, at: room[0].from, out: std.bytes.Bytes.new(), limit, last: "", levels: [], stuck: false, room: room.clone(), i: 0, used: [] }
 }
 
@@ -481,7 +479,7 @@ priv fn end_block(mut w: Writer, level: u64) -> Link needs { std.sys.Fs } fails 
 }
 
 priv fn flush(mut w: Writer) needs { std.sys.Fs } fails { Error } {
-    try { let _ = std.sys.Fs.write_at(w.fd, w.at, w.out.view_of())? } catch { e => { w.stuck = true; fail Error.Io { what: "$e" } } }
+    try { put_at(w.fd, w.at, w.out.view_of())? } catch { Error.Full { need } => fail Error.Full { need }, e => { w.stuck = true; fail e } }
     w.at += w.out.len()
     w.out.clear()
 }

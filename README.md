@@ -372,14 +372,44 @@ fails each write, flush and read, also where the space of old runs is used again
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
 that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
-Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts.
+Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts. Sessions that go in and out of the file are compared with ones that never do.
 
 ## Sessions
 
 [Explained with a picture](docs/sessions.html).
 
-A session is work beside the database, in a small file of its own. It sees all that was true when it began and what it has
+A session is work beside the database, inside its file or in a small one of its own. It sees all that was true when it began and what it has
 changed since, and answers every query, also about the past. Nothing is copied: it reads the rest in the main file.
+
+| | Inside the file | In a file of its own |
+|---|---|---|
+| Name | `"#monday"` | `"monday.clot"` |
+| Who can write | One handle for the whole file, so all take turns | Each session on its own, at the same time as the main database |
+| What to carry around | One file | That one, and those it began on |
+| For | Most work | Many that write at once |
+
+Begin inside, and move a session out when it gets in the way of others. Nothing else changes: all else below holds for both.
+
+```rust
+fn inside() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+    {
+        let s = clot.Db.start_session(["team.clot"], "#monday")?   // later `open_session`
+        defer clot.Db.close(move s)
+        let _ = s.transact([.Add { e: 1, attr: "user/name", v: .Text { s: "Anna" } }])?
+        let plan = s.preview_land()?                 // it has the database with it
+        for c in mut plan.clashes { c.pick = .Some(.Session) }
+        let _ = s.land(plan)?
+    }
+    let db = clot.Db.open("team.clot")?
+    defer clot.Db.close(move db)
+    let _names = db.sessions()                       // each with the one that it began on
+    db.split_off("#monday", "monday.clot")?          // out of the file, with all its history
+    db.bring_in("monday.clot", "#monday")?           // and back
+    db.drop_session("#monday")?                      // gone, with what wasn't merged
+}
+```
+
+With a file of its own:
 
 ```rust
 fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
@@ -403,7 +433,7 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 - **`Outdated`** if either side changed after the preview.
 - **New entities stay apart.** If both sides made an entity 7, the session's gets another number, and what points to it follows. `plan.born` says which.
   Nobody guesses that two entities are the same: with a `unique` attribute that is refused.
-- **A merge is one transaction**, with the session's own behind it, so the session's file can be deleted. Or it goes on, and the
+- **A merge is one transaction**, with the session's own behind it, so the session can be deleted. Or it goes on, and the
   next merge brings only what is new.
 - **A session can catch up** with what came into the main database since: `let plan = s.preview_catch_up()?`, picks as for a merge,
   `s.catch_up(plan)?`. It then begins on the main database as it is now, with its work so far as one transaction on top.
@@ -415,7 +445,12 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 - **A session can begin on a session**: `start_session(["team.clot", "monday.clot"], "try.clot")`. Merge it into that one, and that one into the
   database. It needs all the files under it. If the one under it catches up, it goes on as it was, but has to catch up too before
   it can be merged. Each level adds some 3% to a lookup and 35 ms to opening, for sessions of 5,000 changes.
-- Others can write the main database while sessions read it. If they wrote over what a session was reading, the error is `Moved`:
+- **What is inside never needs what is outside.** One outside can begin on one inside: `start_session(["team.clot", "#monday"], "try.clot")`. Not the other way round. And
+  `#monday` can't go out, or be deleted, while another one inside is on it: the error names those. Merge them or move them out first.
+- **A session inside can only reach its own part of the file.** It gets 64 KB at first, and twice as much when that is full. What a deleted one had is used again, but
+  the file doesn't get shorter. If the power goes while one is moved, it is there, or here, or both: do it again and it ends well.
+- The file has another format number (6) while a session is inside, and older versions of clot refuse it. After the last one is out they read it again.
+- Others can write the main database while a session outside reads it. If they wrote over what a session was reading, the error is `Moved`:
   call `refresh`. No answer is ever wrong because of it.
 - Reads are as quick as in the main database. With 2 million facts, a merge of 5,000 changed values takes 0.18 s, as a plain transaction
   does, and its preview 0.33 s. Catching up takes 0.2 s, and its preview 0.4 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
@@ -424,7 +459,7 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 
 ## Limits
 
-- One process at a time, for reading too, except for what sessions read.
+- One process at a time, for reading too, except for what sessions in files of their own read.
 - A transaction has to fit in memory, and so does the answer of a query. Groups are counted while the facts are read if
   no row can come twice, so a million facts take no more than their groups. If one could, or for `median`, `variance` and
   `stddev`, the rows are kept: some 200 MB for a million. A `count` with one pattern, such as

@@ -31,7 +31,7 @@ priv fn told_of(f: Found) -> str {
 /// All blocks below `l`, with it.
 priv fn blocks_of(fd: std.os.Fd, l: Link, mut out: Vec<Link>) needs { std.sys.Fs } fails { Error } {
     out.push(l)
-    for x in load(fd, l)?.links { blocks_of(fd, x, mut out)? }
+    for x in load(whole_file(fd), l)?.links { blocks_of(fd, x, mut out)? }
 }
 
 priv fn random_keys(mut t: std.Tape, most: u64) -> Vec<str> {
@@ -47,7 +47,7 @@ priv fn random_keys(mut t: std.Tape, most: u64) -> Vec<str> {
 }
 
 priv fn write_with(fd: std.os.Fd, limit: u64, keys: Vec<str>) -> Link needs { std.sys.Fs } fails { Error } {
-    let w = write_run(fd, 0, limit)
+    let w = write_in(whole_file(fd), [Piece { from: 0, to: std.u64.MAX }], limit)
     for k in keys { put_key(mut w, k)? }
     finish(mut w)? ?? no_foot()
 }
@@ -64,7 +64,7 @@ test "to look in a block as it is in the file gives what its unpacked keys say" 
                 blocks_of(fd, write_with(fd, [1u64, 100, 400, 4096][t.pick(4)], keys)?, mut blocks)?
                 for _i in 0..40u64 {
                     let l = blocks[t.pick(blocks.len())]
-                    let (raw, n) = (read_block(fd, l)?, load(fd, l)?)
+                    let (raw, n) = (read_block(whole_file(fd), l)?, load(whole_file(fd), l)?)
                     if n.links.is_empty() { leaves += 1 } else { branches += 1 }
                     // From this block, or from anywhere.
                     let k = if t.bool() { key_at(n.keys, t.pick(n.keys.ends.len())).to_owned() } else { keys[t.pick(keys.len())].clone() }
@@ -120,11 +120,11 @@ test "blocks are filled up to their limit, and say the same" {
         assert blocks.len() > 100 && full + 3 >= blocks.len()
         let cache = Mutex.new(new_cache(100_000))
         defer { let _ = Mutex.into_inner(move cache) }
-        let w = walk_run(fd, cache, root, "")
+        let w = walk_run(whole_file(fd), cache, root, "")
         assert read_run(mut w)? == keys && is_sound(cache)
         // One by one, through branches of so many keys that a search begins at a mark.
         for i in 0..keys.len() / 13 {
-            let one = walk_run(fd, cache, root, keys[13 * i])
+            let one = walk_run(whole_file(fd), cache, root, keys[13 * i])
             assert read_run(mut one)? == [keys[13 * i].clone()]
         }
         assert is_sound(cache)
@@ -166,7 +166,7 @@ test "a block that left the cache is checked again" {
             let cache = Mutex.new(new_cache(SMALL))
             defer { let _ = Mutex.into_inner(move cache) }
             assert told(fd, cache, root, "") == "$keys"
-            let b = read_block(fd, l)?
+            let b = read_block(whole_file(fd), l)?
             // The last byte of a leaf is one of a text or a number, so only the hash can tell.
             let last = b.len() - 1
             let _ = std.sys.Fs.write_at(fd, l.at + last, [b.byte(last) ^ 1])?

@@ -1,6 +1,6 @@
 /// Work beside a database, and the way back into it.
 ///
-/// A session is a file of its own that holds only what is changed in it. Its first frame follows a frame of the main
+/// A session holds only what is changed in it, in a file of its own or inside that of its main database (see below). Its first frame follows a frame of the main
 /// database: the hashes and the numbers of the transactions go on from there. So who reads it looks in the main database as
 /// that was at the time, and then at what the session has, just as facts in memory lie over those in runs.
 ///
@@ -62,6 +62,8 @@ pub struct MergePlan {
 
 /// Begins a session at `path`, on what is there now. `on` is the path of the main database, and to begin on a session, then those of all sessions
 /// down to that one. Nothing is copied, and none of them is changed.
+///
+/// If `path` is a name that begins with `#`, the session is inside the file of the main database. Then this handle is the only one that can write that file.
 pub fn Db.start_session(on: Vec<str>, path: str) -> Db needs { std.sys.Fs } fails { Error } { session_with(on, path, .Make, Limits {})? }
 
 /// Opens a session. `on` is as in `start_session`, and can have changed since.
@@ -72,6 +74,7 @@ pub fn Db.reindex_session(on: Vec<str>, path: str) needs { std.sys.Fs } fails { 
 
 priv fn session_with(on: Vec<str>, path: str, how: How, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
     if on.is_empty() { fail refused("a session begins on a database: say which") }
+    if is_name(path) { return inside_with(on, path, how, limits)? }
     let m = look_at(on, limits, 0)?
     let base: Option<Base> = if how == .Make { .Some(Base { t: m.mark.t, hash: m.mark.hash, top: m.top }) } else { .None }
     let under: Vec<Db> = Vec.new_linear()
@@ -109,18 +112,18 @@ priv fn has_base(db: Db, b: Base) -> bool needs { std.sys.Fs } fails { Error } {
 priv fn hash_after(db: Db, t: u64) -> [u64; 4] needs { std.sys.Fs } fails { Error } { if t == 0 { [0u64; 4] } else { spot_of(db, t)?.hash } }
 
 /// The last mark of a session before it was moved up to where `m` says that it begins.
-priv fn mark_before(fd: std.os.Fd, m: Mark) -> Mark needs { std.sys.Fs } fails { Error } {
+priv fn mark_before(fd: File, m: Mark) -> Mark needs { std.sys.Fs } fails { Error } {
     let at = base_of(m).from - MARK_OF_SESSION
     let b = std.bytes.Bytes.new()
-    try { let _ = std.sys.Fs.read_at(fd, at, MARK_OF_SESSION, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+    get_at(fd, at, MARK_OF_SESSION, mut b)?
     let .Some(x) = read_mark(b.view_of(), 0) else { fail Error.Corrupt { at, why: "the mark of a session before it was moved up is damaged" } }
     x.clone()
 }
 
 /// Which list of runs the marks in a file lead to now.
-priv fn last_list(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn last_list(fd: File) -> u64 needs { std.sys.Fs } fails { Error } {
     let b = std.bytes.Bytes.new()
-    try { let _ = std.sys.Fs.read_at(fd, 0, DATA, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+    get_at(fd, 0, DATA, mut b)?
     let n: u64 = 0
     for at in [0u64, SLOT] { if read_mark(b.view_of(), at) is .Some(m) { n = std.num.max(n, m.list) } }
     n
@@ -131,7 +134,8 @@ priv fn last_list(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Error } {
 pub fn Db.refresh(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if db.under.is_empty() { return }
     db.under[0].refresh()?
-    if last_list(db.under[0].fd)? == db.under[0].seen { return }
+    if db.under[0].inside { let to = pieces_of(db.under[0].under, db.on[db.on.len() - 1])?; db.under[0].parts = move to }
+    if last_list(file_of(db.under[0]))? == db.under[0].seen { return }
     let b = base_of(db.mark)
     for i in 0..9u64 {
         try { look_again(mut db.under[0])?; if !has_base(db.under[0], b)? { find_base(mut db, b)? }; return } catch { Error.Corrupt { at, why } => { if i == 8 { fail Error.Corrupt { at, why } }; continue }, Error.Moved => { db.under[0].refresh()?; continue }, e => fail e }
@@ -168,6 +172,8 @@ priv fn clear_all(mut db: Db) {
     db.at = 0
     db.top = 0
 }
+
+priv fn moved_away() -> Error { refused("the session didn't begin on this one as it is now. If this is a session that was moved up, catch up with it first") }
 
 priv fn refused(why: str) -> Error { Error.Rejected { broken: [Broken { e: 0, attr: "", why: why.clone() }] } }
 
@@ -225,12 +231,17 @@ pub fn Db.preview(mut db: Db, mut session: Db) -> MergePlan needs { std.sys.Fs }
     make_ready(mut db)?
     // Who has `db` is the only one who writes it, so once is enough.
     session.refresh()?
-    if !has_base(db, base_of(session.mark))? { fail refused("the session didn't begin on this one as it is now. If this is a session that was moved up, catch up with it first") }
-    let names = Names { map: Map.new(), born: [] }
-    let from = last_merge(db, session, mut names)?
-    let p = compare_with(db, session, from, move names)?
+    let p = plan_for(db, session)?
     p.broken = broken_by(mut db, p.attrs, p.ops)?
     p
+}
+
+/// Without the rules.
+priv fn plan_for(db: Db, session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
+    if !has_base(db, base_of(session.mark))? { fail moved_away() }
+    let names = Names { map: Map.new(), born: [] }
+    let from = last_merge(db, session, mut names)?
+    compare_with(db, session, from, move names)?
 }
 
 /// Brings into the database what `plan` says that is new in `session`, as one transaction or not at all. It has the session's own transactions in
@@ -242,10 +253,41 @@ pub fn Db.merge(mut db: Db, mut session: Db, plan: MergePlan) -> u64 needs { std
     if plan.from > plan.to { return db.mark.t }
     let (attrs, ops) = with_picks(plan)?
     session.refresh()?
+    let m = record_of(session, plan)?
+    merge_in(mut db, attrs, ops, move m)?
+}
+
+priv fn merge_in(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move m: FromSession) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     make_ready(mut db)?
     let bad = no_change_for(db, attrs)
     if !bad.is_empty() { fail Error.Rejected { broken: bad } }
-    change_from(mut db, attrs, ops, .Some(record_of(session, plan)?), true)?
+    change_from(mut db, attrs, ops, .Some(move m), true)?
+}
+
+/// `preview` for a session inside: it has what it began on with it.
+pub fn Db.preview_land(mut session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
+    below_is_ours(mut session)?
+    let p = plan_for(session.under[0], session)?
+    p.broken = broken_by(mut session.under[0], p.attrs, p.ops)?
+    p
+}
+
+/// `merge` for a session inside, into what it began on. The session stays and can go on: `drop_session` takes it out.
+pub fn Db.land(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    below_is_ours(mut session)?
+    if session.under[0].mark.hash != plan.roots.0 || session.mark.hash != plan.roots.1 { fail Error.Outdated }
+    if plan.from > plan.to { return session.under[0].mark.t }
+    let (attrs, ops) = with_picks(plan)?
+    let m = record_of(session, plan)?
+    merge_in(mut session.under[0], attrs, ops, move m)?
+}
+
+/// Makes sure that what a session began on can be written, and that it isn't an old version of it.
+priv fn below_is_ours(mut session: Db) needs { std.sys.Fs } fails { Error } {
+    if !session.inside { fail refused("only a session inside a file has what it began on with it: open that, and use preview and merge") }
+    make_ready(mut session)?
+    if session.under[0].back > 0 { fail moved_away() }
+    make_ready(mut session.under[0])?
 }
 
 /// Says what `catch_up` would do, and changes nothing. In the plan `main` is what the session began on, as it is now.
@@ -298,8 +340,9 @@ pub fn Db.catch_up(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Cloc
     if session.under[0].mark.hash != plan.roots.0 { if !has_base(session.under[0], b)? { find_base(mut session, b)? }; fail Error.Outdated }
     if plan.roots.0 == b.hash { return old.t }
     let begins = Base { t: session.under[0].mark.t, hash: session.under[0].mark.hash, top: session.under[0].top, from: old.end + MARK_OF_SESSION }
+    make_room(mut session, begins.from)?
     session.poisoned = true
-    try { let _ = std.sys.Fs.write_at(session.fd, old.end, bytes_of(old).view_of())? } catch { e => fail Error.Io { what: "$e" } }
+    put_at(file_of(session), old.end, bytes_of(old).view_of())?
     session.poisoned = false
     // Until the first mark, the file means what it meant, and what is behind its end is cut off.
     clear_all(mut session)
@@ -312,7 +355,7 @@ pub fn Db.catch_up(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Cloc
         change_from(mut session, attrs, ops, .Some(m.clone()), true)?
     } catch { e => {
         if session.poisoned { fail e }
-        cut_off(session.fd, old.end)?
+        cut_off(file_of(session), old.end)?
         look_again(mut session)?
         fail e
     } }
@@ -443,3 +486,259 @@ priv fn values_in(s: State, n: Names, e: u64, attr: str) -> Vec<Value> needs { s
 priv fn names_none() -> Names { Names { map: Map.new(), born: [] } }
 
 priv fn values_of(xs: Vec<(str, Value)>) -> Vec<Value> { xs.map { x => x.1.clone() } }
+
+// ---- Sessions inside the file ----
+
+/// A session inside: its name, that of the session it began on or nothing, and the pieces of the file that it has. In them
+/// it is as it would be in a file of its own, one piece after the other, and behind its end all is 0.
+@derive(std.Json, Eq, Show)
+priv struct Kept { name: str, on: str, parts: Vec<Piece> }
+
+/// Names begin with `#`. So `./#a` is a file.
+priv fn is_name(path: str) -> bool { path.starts_with("#") }
+
+/// The sessions inside the file, each with the one that it began on, or nothing for the database.
+pub fn Db.sessions(db: Db) -> Vec<(str, str)> { db.kept.map { k => (k.name.clone(), k.on.clone()) } }
+
+/// The names from the first session down to `name`. With the path of the database before them, it is what `on` is for one that begins on `name`.
+pub fn Db.path_to(db: Db, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let next = name.clone()
+    while db.kept.find({ k => k.name == next }) is .Some(k) { out.push(k.name.clone()); next = k.on.clone() }
+    out.reverse()
+    out
+}
+
+/// What is in the way of taking `name` out of the file.
+priv fn may_go(db: Db, name: str) fails { Error } {
+    if !db.kept.any({ k => k.name == name }) { fail refused("there is no session $name in the file") }
+    let above: Vec<str> = []
+    for k in db.kept { if k.on == name { above.push(k.name.clone()) } }
+    if !above.is_empty() { fail refused("${std.text.join(above, ", ")} began on $name: merge that first, or split it off") }
+}
+
+/// Moves the session `name` out of the file, to a file of its own at `path`. Its history stays the same. Refused if another one inside
+/// began on it. If this was cut off by a crash, do it again.
+pub fn Db.split_off(mut db: Db, name: str, path: str) needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    may_go(db, name)?
+    if is_name(path) { fail refused("that is a name for a session inside, and not a path") }
+    let parts = db.kept.find({ k => k.name == name }).map({ move k => k.parts.clone() }) ?? []
+    let from = File { fd: db.fd, parts: .Some(parts) }
+    let end = end_by_marks(from)?
+    let half = "$path.part"
+    try {
+        if std.sys.Fs.exists(path)? {
+            // The crash was right after the file got its name.
+            let there = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move there)
+            if !is_same(from, whole_file(there), end)? || file_len(whole_file(there))? != end { fail Error.Exists }
+        } else {
+            {
+                let to = std.sys.Fs.open(half, .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move to)
+                std.sys.Fs.truncate(to, 0)?
+                copy_bytes(from, whole_file(to), end)?
+                flushed(to)?
+            }
+            std.sys.Fs.rename(half, path)?
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
+    take_out(mut db, name)?
+}
+
+/// Deletes the session `name` in the file, with all in it that wasn't merged. Refused if another one inside began on it.
+pub fn Db.drop_session(mut db: Db, name: str) needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    may_go(db, name)?
+    take_out(mut db, name)?
+}
+
+/// Moves the session at `path` into the file, as `name`, and deletes it there. It began on the database, or on the session `below` inside.
+/// If this was cut off by a crash, do it again.
+pub fn Db.bring_in(mut db: Db, path: str, name: str, below: str = "") needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    if !is_name(name) || name == "#" { fail refused("the name of a session inside begins with #, as in #monday") }
+    let file = db.name.clone()
+    let on: Vec<str> = [file]
+    if !below.is_empty() { let names = db.path_to(below); if names.is_empty() { fail refused("there is no session $below in the file") }; on.append_move(move names) }
+    {
+        // It is checked and locked as when it is opened.
+        let s = session_with(on, path, .Open, db.limits)?
+        defer Db.close(move s)
+        if db.kept.find({ k => k.name == name }) is .Some(k) {
+            let parts = k.parts.clone()
+            let there = File { fd: db.fd, parts: .Some(parts) }
+            if end_by_marks(there)? != s.mark.end || !is_same(file_of(s), there, s.mark.end)? { fail Error.Exists }
+        } else { keep_inside(mut db, name, below, std.bytes.Bytes.new(), .Some(file_of(s)), s.mark.end)? }
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" } }
+}
+
+/// Opens or begins a session inside. All below it is opened to be written too, by this one handle.
+priv fn inside_with(on: Vec<str>, name: str, how: How, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
+    if is_name(on[0]) || name == "#" { fail refused("a session inside begins with the path of its file, and its name with #, as in #monday") }
+    for i in 1..on.len() { if !is_name(on[i]) { fail refused("a session inside a file can't begin on one outside of it") } }
+    let m = own_chain(on, limits)?
+    let below: str = if on.len() > 1 { on[on.len() - 1].clone() } else { "" }
+    try {
+        if how == .Make {
+            let first = Mark { base: .Some(Base { t: m.mark.t, hash: m.mark.hash, top: m.top }), ..genesis(false) }
+            begin_inside(mut m, name, below, new_file(origin(first)))?
+        }
+        if on_of(m, name) != .Some(below.clone()) { fail refused("there is no session $name in the file that began on ${if below.is_empty() { "the database" } else { below }}") }
+    } catch { e => { Db.close(move m); fail e } }
+    let under: Vec<Db> = Vec.new_linear()
+    under.push_linear(move m)
+    start_as(name, if how == .Make { .Open } else { how }, limits, move under, .None, on, 0)?
+}
+
+priv fn own_chain(on: Vec<str>, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
+    let n = on.len() - 1
+    if n == 0 { return start_as(on[0], .Open, limits, Vec.new_linear(), .None, [], 0)? }
+    let m = own_chain(on.slice(0, n), limits)?
+    let under: Vec<Db> = Vec.new_linear()
+    under.push_linear(move m)
+    start_as(on[n], .Open, limits, move under, .None, on.slice(0, n), 0)?
+}
+
+priv fn begin_inside(mut db: Db, name: str, below: str, first: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if !db.under.is_empty() { return begin_inside(mut db.under[0], name, below, first)? }
+    keep_inside(mut db, name, below, first, .None, first.len())?
+}
+
+priv fn on_of(db: Db, name: str) -> Option<str> { if !db.under.is_empty() { on_of(db.under[0], name) } else { db.kept.find({ k => k.name == name }).map({ move k => k.on.clone() }) } }
+
+/// The pieces of the session `name`, from the database at the bottom of `under`.
+priv fn pieces_of(under: Vec<Db>, name: str) -> Vec<Piece> fails { Error } {
+    if under.is_empty() { fail refused("$name is the name of a session inside a file: open it with the path of the file before it") }
+    if !under[0].under.is_empty() { return pieces_of(under[0].under, name)? }
+    if under[0].kept.find({ k => k.name == name }) is .Some(k) { return k.parts.clone() }
+    fail refused("there is no session $name in the file")
+}
+
+/// Before a session inside writes up to `end`: gives it more of the file if it needs that, and as much again as it has. No more than
+/// 16 MB, since who opens it reads the zeros at its end.
+priv fn make_room(mut db: Db, end: u64) needs { std.sys.Fs } fails { Error } {
+    let has = length_of(db.parts)
+    if !db.inside || end <= has { return }
+    let name = db.name.clone()
+    db.parts = add_room(mut db.under[0], name, std.num.max(end - has, std.num.min(has, 16_000_000)))?
+}
+
+priv fn add_room(mut db: Db, name: str, n: u64) -> Vec<Piece> needs { std.sys.Fs } fails { Error } {
+    if !db.under.is_empty() { return add_room(mut db.under[0], name, n)? }
+    keep_inside(mut db, name, "", std.bytes.Bytes.new(), .None, n)?
+    if db.kept.find({ k => k.name == name }) is .Some(k) { k.parts.clone() } else { [] }
+}
+
+/// Gives the session `name` `n` more bytes of the file, or begins it with what is in `first` or `from`. All that is new is written and
+/// flushed before a mark leads to it.
+priv fn keep_inside(mut db: Db, name: str, below: str, first: std.bytes.Bytes, from: Option<File>, n: u64) needs { std.sys.Fs } fails { Error } {
+    if db.poisoned { fail .Poisoned }
+    if db.mark.old { fail refused("a file of format 1 can't have sessions inside") }
+    let i = db.kept.find_index({ k => k.name == name })
+    let new = !first.is_empty() || from is .Some(_)
+    if new && i is .Some(_) { fail Error.Exists }
+    let room = room_in(db, db.mark.end)
+    let parts = take_room(mut room, std.num.max(n, db.limits.inside), db.limits.inside / 16)
+    db.poisoned = true
+    let to = File { fd: db.fd, parts: .Some(parts) }
+    // What was there before is no part of the session.
+    let zeros = std.bytes.Bytes.new()
+    zeros.resize(std.num.min(length_of(parts), 1_000_000), 0)
+    let at: u64 = 0
+    while at < length_of(parts) { let k = std.num.min(zeros.len(), length_of(parts) - at); put_at(to, at, zeros.view_of()[0..k])?; at += k }
+    if !first.is_empty() { put_at(to, 0, first.view_of())? }
+    if from is .Some(f) { copy_bytes(f, to, n)? }
+    db.poisoned = false
+    let next = db.kept.clone()
+    if i is .Some(k) { next[k].parts.append_move(parts.clone()) } else { next.push(Kept { name: name.clone(), on: below.clone(), parts: parts.clone() }) }
+    write_book(mut db, move next, move room)?
+}
+
+priv fn take_out(mut db: Db, name: str) needs { std.sys.Fs } fails { Error } {
+    let next = db.kept.filter({ k => k.name != name }).map { k => k.clone() }
+    let gone: Vec<Piece> = []
+    for k in db.kept { if k.name == name { gone.append_move(k.parts.clone()) } }
+    let room = room_in(db, db.mark.end)
+    write_book(mut db, move next, move room)?
+    // Nobody finds the log of the session any more, also not who looks for that of the database without a list of what is free.
+    cut_off(File { fd: db.fd, parts: .Some(gone) }, 0)?
+}
+
+/// Takes `n` bytes out of `room`, in pieces that aren't tiny.
+priv fn take_room(mut room: Vec<Piece>, n: u64, least: u64) -> Vec<Piece> {
+    let (out, left): (Vec<Piece>, u64) = ([], n)
+    for i in 0..room.len() {
+        let p = room[i]
+        if left == 0 { break }
+        if p.to - p.from < std.num.min(least, left) { continue }
+        let k = std.num.min(left, p.to - p.from)
+        out.push(Piece { from: p.from, to: p.from + k })
+        room[i].from += k
+        left -= k
+    }
+    let last = room.len() - 1
+    let some: Vec<Piece> = []
+    for i in 0..room.len() { if i == last || room[i].from < room[i].to { some.push(room[i]) } }
+    room = some
+    out
+}
+
+/// Makes `next` the list of sessions, with a new list of runs that knows of it. The old one is there until both marks lead to the new one.
+priv fn write_book(mut db: Db, move next: Vec<Kept>, move room: Vec<Piece>) needs { std.sys.Fs } fails { Error } {
+    let (kept, book) = (db.kept.clone(), db.mark.book)
+    let before = kept_places(db)
+    let json = std.bytes.Bytes.new()
+    json.push_str(std.json.encode<Vec<Kept>>(next))
+    db.poisoned = true
+    let stuck = false
+    let s = try {
+        db.mark.book = .None
+        if !next.is_empty() {
+            let l = Link { at: 0, len: json.len(), hash: sum_of(json.view_of()) }
+            // Two of them: without it, nobody finds the sessions.
+            let gap = apart_by(l.len)
+            for i in 0..room.len() { if room[i].to - room[i].from >= 2 * gap { l.at = room[i].from; room[i].from += 2 * gap; break } }
+            json.resize(gap, 0)
+            try { for k in 0..2u64 { put_at(whole_file(db.fd), l.at + k * gap, json.view_of())? } } catch { e => { stuck = true; fail e } }
+            db.mark.book = .Some(l)
+        }
+        db.kept = move next
+        db.loose = without(before, kept_places(db))
+        db.merge = no_merge()
+        write_index(db, room, db.mark.end, true, .None, no_merge(), mut stuck)?
+    } catch { e => {
+        db.kept = move kept
+        db.mark.book = move book
+        db.loose = []
+        if !stuck { cut_off(file_of(db), db.mark.end)?; db.poisoned = false }
+        fail e
+    } }
+    // Twice: the older mark knows nothing of what is new, and would take it for the rest of a crash.
+    put_mark(mut db, s.mark)?
+    put_mark(mut db, s.mark)?
+    db.loose = []
+    db.mark = s.mark.clone()
+    go_to(mut db, move s)
+    db.poisoned = false
+}
+
+/// Finds the sessions inside by the mark. If one of the two lists is damaged, the other one does.
+priv fn read_book(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    db.kept = []
+    let .Some(l) = db.mark.book else { return }
+    for k in 0..2u64 {
+        let b = std.bytes.Bytes.new()
+        get_at(file_of(db), l.at + k * apart_by(l.len), l.len, mut b)?
+        if sum_of(b.view_of()) != l.hash { continue }
+        db.kept = try { std.json.decode_bytes<Vec<Kept>>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of sessions can't be read: $e" } }
+        return
+    }
+    fail Error.Corrupt { at: l.at, why: "both lists of the sessions inside are damaged" }
+}

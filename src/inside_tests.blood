@@ -1,0 +1,411 @@
+/// Sessions inside the file, compared with the same ones that always were files of their own.
+namespace clot
+
+/// A session of the random test: which one it began on, whether it is inside now, and whether it is over.
+@derive(Copy)
+priv struct Room { on: Option<u64>, inside: bool, gone: bool = false }
+
+priv fn spot_for(all: Vec<Room>, i: u64) -> str { if all[i].inside { "#s$i" } else { "/s$i.clot" } }
+
+/// What it began on, as `open_session` wants it, for the one that is tested and for the one that it is compared with.
+priv fn paths_of(all: Vec<Room>, i: Option<u64>) -> (Vec<str>, Vec<str>) {
+    let .Some(k) = i else { return (["/m.clot"], ["/c.clot"]) }
+    let (a, b) = paths_of(all, all[k].on)
+    a.push(spot_for(all, k))
+    b.push("/r$k.clot")
+    (a, b)
+}
+
+priv fn open_at(on: Vec<str>, l: Limits) -> Db needs { std.sys.Fs } fails { Error } {
+    let n = on.len() - 1
+    if n == 0 { start(on[0], false, l)? } else { session_with(on.slice(0, n), on[n], .Open, l)? }
+}
+
+priv fn choose(mut p: MergePlan, bits: u64) {
+    let n: u64 = 0
+    for c in mut p.clashes { c.pick = .Some(if (bits >> (n % 8)) & 1 == 0 { .Main } else { .Session }); n += 1 }
+    for c in mut p.attr_clashes { c.pick = .Some(if (bits >> (n % 8)) & 1 == 0 { .Main } else { .Session }); n += 1 }
+}
+
+priv fn moves_up(mut s: Db, bits: u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    try { let p = s.preview_catch_up()?; choose(mut p, bits); "${s.catch_up(p)?}" } catch { Error.Rejected { broken } => sorted(broken), e => fail e }
+}
+
+priv fn lands(mut s: Db, bits: u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    try { let p = s.preview_land()?; choose(mut p, bits); "${s.land(p)?}" } catch { Error.Rejected { broken } => sorted(broken), e => fail e }
+}
+
+priv fn joins(on: Vec<str>, path: str, bits: u64, l: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = open_at(on, l)?
+    defer Db.close(move db)
+    let s = session_with(on, path, .Open, l)?
+    defer Db.close(move s)
+    try { let p = db.preview(mut s)?; choose(mut p, bits); "${db.merge(mut s, p)?}" } catch { Error.Rejected { broken } => sorted(broken), e => fail e }
+}
+
+/// Compares one, and checks its file. The main database is `.None`.
+priv fn odd_at(all: Vec<Room>, i: Option<u64>, l: Limits) -> str needs { std.sys.Fs } fails { Error } {
+    let (a, b) = paths_of(all, i)
+    let x = open_at(a, l)?
+    defer Db.close(move x)
+    let y = open_at(b, Limits {})?
+    defer Db.close(move y)
+    let odd = differ(x, y)?
+    if !odd.is_empty() { return "$a: $odd" }
+    let harm = x.verify()?
+    if !harm.is_empty() { return "$a: $harm" }
+    if i is .None && (std.sys.Fs.size(x.fd) ?? 0) != x.mark.end { return "bytes behind the end" }
+    ""
+}
+
+/// `n`: how often each step was done, and how often one was refused.
+priv fn in_and_out(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = Limits { inside: [8192u64, 9000, 20000][t.pick(3)], ..some_limits(mut t) }
+    for path in ["/m.clot", "/c.clot"] { let db = start(path, true, l)?; defer Db.close(move db); let _ = db.declare(searched())? }
+    let all: Vec<Room> = []
+    for step in 0..30u64 {
+        let live: Vec<u64> = []
+        for i in 0..all.len() { if !all[i].gone { live.push(i) } }
+        let who: Option<u64> = if live.is_empty() || t.pick(4) == 0 { .None } else { .Some(live[t.pick(live.len())]) }
+        let (a, b) = paths_of(all, who)
+        let what = t.pick(12)
+        let bits = t.pick(256)
+        if what < 4 {
+            // Work, now and then with a new attribute.
+            let x = open_at(a, l)?
+            defer Db.close(move x)
+            let y = open_at(b, l)?
+            defer Db.close(move y)
+            for _j in 0..1 + t.pick(6) {
+                let ops = some_ops(mut t)
+                let p = try { let _ = x.transact(ops)?; "" } catch { e => reasons(e) }
+                let q = try { let _ = y.transact(ops)?; "" } catch { e => reasons(e) }
+                if p != q { return "said $p\n and not $q" }
+            }
+            if t.pick(4) == 0 { for db in [0u64, 1] { let d: Vec<Attr> = [Attr { name: "new/$step", kind: .Int }, Attr { name: "user/name", kind: .Text, fulltext: true }]; let _ = if db == 0 { x.declare(d)? } else { y.declare(d)? } } }
+            n[0] += 1
+        } else if what < 6 && live.len() < 5 {
+            let k = all.len()
+            let inside = t.bool() && (who is .None || (who is .Some(w) && all[w].inside))
+            all.push(Room { on: who, inside })
+            for (on, path) in [(a.clone(), spot_for(all, k)), (b.clone(), "/r$k.clot")] { let s = session_with(on, path, .Make, l)?; Db.close(move s) }
+            n[if inside { 1u64 } else { 2 }] += 1
+        } else if what == 6 {
+            { let db = if a.len() == 1 { start_as(a[0], .Again, l, Vec.new_linear(), .None, [], 0)? } else { session_with(a.slice(0, a.len() - 1), a[a.len() - 1], .Again, l)? }; Db.close(move db) }
+            n[3] += 1
+        } else if who is .Some(i) {
+            let (up, back) = paths_of(all, all[i].on)
+            let above: Vec<u64> = []
+            for k in live { if all[k].on == .Some(i) { above.push(k) } }
+            if what == 7 || what == 8 {
+                let p = if what == 7 { let s = open_at(a, l)?; defer Db.close(move s); moves_up(mut s, bits)? } else if all[i].inside { let s = open_at(a, l)?; defer Db.close(move s); lands(mut s, bits)? } else { joins(up, a[a.len() - 1], bits, l)? }
+                let q = if what == 7 { let s = open_at(b, l)?; defer Db.close(move s); moves_up(mut s, bits)? } else { joins(back, "/r$i.clot", bits, l)? }
+                if p != q { return "said $p\n and not $q" }
+                n[what - 3] += 1
+            } else if what == 9 && above.is_empty() && all[i].inside {
+                let main = start("/m.clot", false, l)?
+                defer Db.close(move main)
+                main.drop_session("#s$i")?
+                all[i].gone = true
+                n[6] += 1
+            } else {
+                // Out, or in.
+                let below: str = if all[i].on is .Some(k) { spot_for(all, k) } else { "" }
+                let main = start("/m.clot", false, l)?
+                defer Db.close(move main)
+                let told = try { if all[i].inside { main.split_off("#s$i", "/s$i.clot")? } else { main.bring_in("/s$i.clot", "#s$i", if is_name(below) || below.is_empty() { below } else { "#none" })? }; "" } catch { Error.Rejected { broken } => sorted(broken), e => fail e }
+                let bars = if all[i].inside { above.any({ k => all[k].inside }) } else { !below.is_empty() && !is_name(below) }
+                if bars != !told.is_empty() { return "moved $i though it can't be, or not though it can: $told" }
+                if bars { for k in above { if all[k].inside && !told.contains("#s$k") { return "doesn't name $k: $told" } }; n[9] += 1 } else { n[if all[i].inside { 7u64 } else { 8 }] += 1; all[i].inside = !all[i].inside }
+            }
+        }
+        let odd = odd_at(all, .None, l)?
+        if !odd.is_empty() { return "step $what: $odd" }
+        for i in 0..all.len() { if !all[i].gone { let odd = odd_at(all, .Some(i), l)?; if !odd.is_empty() { return "step $what of $who: $odd" } } }
+        let main = start("/m.clot", false, l)?
+        defer Db.close(move main)
+        let inside: Vec<str> = []
+        for i in 0..all.len() { if !all[i].gone && all[i].inside { inside.push("#s$i") } }
+        let names: Vec<str> = main.sessions().map { x => x.0.clone() }
+        names.sort()
+        inside.sort()
+        if names != inside { return "the file has $names and not $inside" }
+    }
+    ""
+}
+
+priv fn assert_in_and_out(seed: u64) needs { std.test.Asserts } {
+    let n: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let proof = verify.check(name: "in and out", seed: seed, trials: 25) { mut t => provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let wrong = try { in_and_out(mut t, mut n)? } catch { e => "$e" }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        wrong.is_empty()
+    } }
+    proof.assert_ok()
+    for k in n { assert k > 3 }
+}
+
+test "a session inside is as one in a file of its own, and goes in and out, 1 of 4" { assert_in_and_out(41) }
+test "a session inside is as one in a file of its own, and goes in and out, 2 of 4" { assert_in_and_out(42) }
+test "a session inside is as one in a file of its own, and goes in and out, 3 of 4" { assert_in_and_out(43) }
+test "a session inside is as one in a file of its own, and goes in and out, 4 of 4" { assert_in_and_out(44) }
+
+/// A database with `#a`, `#b` on it, and one outside. Each has something of its own.
+priv fn filled(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    { let db = start("/db/m.clot", true, l)?; defer Db.close(move db); ana_and_ben(mut db)? }
+    for (on, path, name) in [("/db/m.clot", "#a", "Al"), ("/db/m.clot #a", "#b", "Bo"), ("/db/m.clot", "/db/o.clot", "Ole")] {
+        let s = session_with(on.split(" "), path, .Make, l)?
+        defer Db.close(move s)
+        for i in 0..3u64 { let _ = s.transact([add(5, "name", text(name)), add(1, "city", text("$name $i"))])? }
+    }
+}
+
+priv fn only_text(v: Option<Value>) -> str { if v is .Some(.Text { s }) { s.clone() } else { "nothing" } }
+
+/// What a session says it is, or that it isn't there.
+priv fn told_at(on: Vec<str>, path: str, l: Limits) -> str needs { std.sys.Fs } fails { Error } {
+    let s = try { session_with(on, path, .Open, l)? } catch { Error.Rejected { .. } => return "none", Error.Io { .. } => return "none", e => fail e }
+    defer Db.close(move s)
+    if !s.verify()?.is_empty() { return "damage: ${s.verify()?}" }
+    "${only_text(s.now().get(5, "name")?)} ${only_text(s.now().get(1, "city")?)}"
+}
+
+/// A text that zstd can't make much shorter.
+priv fn noise(n: u64) -> str {
+    let out = ""
+    for k in 0..100u64 { for x in std.hash.blake3(std.bytes.of_str("$n $k").view_of()) { out = "$out${x.to_u64()}" } }
+    out
+}
+
+/// `kind`: begin one, let one grow, move one out, move one in, delete one, or merge one.
+priv fn room_step(kind: u64, l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if kind == 0 {
+        let s = session_with(["/db/m.clot"], "#n", .Make, l)?
+        defer Db.close(move s)
+        let _ = s.transact([add(5, "name", text("New"))])?
+    } else if kind == 1 {
+        let s = session_with(["/db/m.clot", "#a"], "#b", .Open, l)?
+        defer Db.close(move s)
+        for i in 0..4u64 { let _ = s.transact([add(5, "tag", text(noise(i)))])? }
+    } else if kind == 5 {
+        let s = session_with(["/db/m.clot"], "#a", .Open, l)?
+        defer Db.close(move s)
+        let p = s.preview_land()?
+        let _ = s.land(p)?
+        for x in ["x", "y"] { let _ = s.transact([add(5, "tag", text(x))])? }
+    } else {
+        let db = start("/db/m.clot", false, l)?
+        defer Db.close(move db)
+        if kind == 2 { db.split_off("#b", "/db/b.clot")? } else if kind == 3 { db.bring_in("/db/o.clot", "#o")? } else { db.drop_session("#b")? }
+    }
+}
+
+priv fn room_verify(kind: u64, l: Limits) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let acked = std.sys.Fs.exists(ACK)?
+    for again in [false, true] {
+        // What was cut off is done again, and then all is as if nothing had happened.
+        let _said = if again { try { room_step(kind, l)?; "" } catch { Error.Rejected { .. } | Error.Exists | Error.Io { .. } => "it was done", e => fail e } } else { "" }
+        let done = acked || again
+        {
+            let db = start("/db/m.clot", false, l)?
+            defer Db.close(move db)
+            let landed = db.now().get(5, "name")? is .Some(_)
+            if !db.verify()?.is_empty() || db.now().get(2, "name")? != .Some(text("Ben")) || (landed && kind != 5) || (kind == 5 && done && !landed) { return false }
+            if std.sys.Fs.size(db.fd)? != db.mark.end { return false }
+        }
+        let (a, b, o) = (told_at(["/db/m.clot"], "#a", l)?, told_at(["/db/m.clot", "#a"], "#b", l)?, told_at(["/db/m.clot"], "/db/o.clot", l)?)
+        if a != "Al Al 2" { return false }
+        let (bo, ole) = ("Bo Bo 2", "Ole Ole 2")
+        if kind == 2 {
+            let out = told_at(["/db/m.clot", "#a"], "/db/b.clot", l)?
+            if (b != bo && out != bo) || (b != bo && b != "none") || (done && (b != "none" || out != bo)) { return false }
+        } else if kind == 4 { if b != "none" && (b != bo || done) { return false } } else if b != bo { return false }
+        if kind == 3 {
+            let there = told_at(["/db/m.clot"], "#o", l)?
+            if (o != ole && there != ole) || (o != ole && o != "none") || (done && (o != "none" || there != ole)) { return false }
+        } else if o != ole { return false }
+        if kind == 0 && done && told_at(["/db/m.clot"], "#n", l)? == "none" { return false }
+    }
+    true
+}
+
+priv layer RoomCuts(kind: u64, l: Limits): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all("/db")?; try { filled(l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") } }
+    fn run() fails { std.sys.IoError } { try { room_step(kind, l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") }; std.sys.Fs.write(ACK, [1u8])? }
+    fn verify() -> bool fails { std.sys.IoError } { try { room_verify(kind, l)? } catch { Error.Corrupt { .. } | Error.Rejected { .. } | Error.Exists => false, _ => fail std.sys.io(.Invalid, "it can't be read") } }
+}
+
+test "a power cut while a session inside begins" {
+    for l in [Limits { inside: 9000 }, Limits { inside: 12000, ..tiny() }] { swept("step 0", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, RoomCuts(0, l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+test "a power cut while a session inside grows" {
+    for l in [Limits { inside: 9000 }, Limits { inside: 12000, ..tiny() }] { swept("step 1", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, RoomCuts(1, l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+test "a power cut while a session goes out of the file" {
+    for l in [Limits { inside: 9000 }, Limits { inside: 12000, ..tiny() }] { swept("step 2", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, RoomCuts(2, l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+test "a power cut while a session comes into the file" {
+    for l in [Limits { inside: 9000 }, Limits { inside: 12000, ..tiny() }] { swept("step 3", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, RoomCuts(3, l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+test "a power cut while a session inside is deleted" {
+    for l in [Limits { inside: 9000 }, Limits { inside: 12000, ..tiny() }] { swept("step 4", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, RoomCuts(4, l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+test "a power cut while a session inside is merged" {
+    for l in [Limits { inside: 9000 }, Limits { inside: 12000, ..tiny() }] { swept("step 5", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, RoomCuts(5, l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+
+test "damage in a session inside is told, and is no matter for the rest" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    std.sys.Fs.make_dir_all("/db")?
+    let l = Limits { inside: 9000, block: 200 }
+    filled(l)?
+    let (all, book): (Vec<(str, Piece)>, Link) = ([], no_foot())
+    { let db = start("/db/m.clot", false, l)?; defer Db.close(move db); for k in db.kept { for p in k.parts { all.push((k.name.clone(), p)) } }; book = db.mark.book ?? no_foot() }
+    let good = std.sys.Fs.read("/db/m.clot")?
+    let met: Vec<u64> = [0, 0]
+    assert all.len() == 2 && book.len > 0
+    for (name, p) in all {
+        for i in p.from..p.to {
+            if i % 7 > 0 { continue }
+            let b = good.clone()
+            b[i] = b[i] ^ [1u8, 128, 255][(i / 7) % 3]
+            std.sys.Fs.write("/db/m.clot", b)?
+            { let db = start("/db/m.clot", false, l)?; defer Db.close(move db); assert db.verify()?.is_empty() }
+            let (a, b) = (try { told_at(["/db/m.clot"], "#a", l)? } catch { e => "$e" }, try { told_at(["/db/m.clot", "#a"], "#b", l)? } catch { e => "$e" })
+            // It is as it was, or it says that it isn't.
+            if a == "Al Al 2" && b == "Bo Bo 2" { met[0] += 1; continue }
+            met[1] += 1
+            for x in [a, b] { if x.contains("Al 2") || x.contains("Bo 2") || x.starts_with("Error.Corrupt") || x.starts_with("damage") { continue }; std.test.fail_msg("byte $i of $name: $x") }
+        }
+    }
+    assert met[0] > 100 && met[1] > 100
+    // One list of the sessions is enough, `verify` tells, and the next change repairs it.
+    let far = apart_by(book.len)
+    for at in [book.at, book.at + far] {
+        let b = good.clone()
+        b[at + 5] ^= 1
+        std.sys.Fs.write("/db/m.clot", b)?
+        let db = start("/db/m.clot", false, l)?
+        defer Db.close(move db)
+        assert db.sessions().len() == 2 && "${db.verify()?}".contains("one of the two lists of sessions is damaged")
+        db.drop_session("#b")?
+        assert db.verify()?.is_empty() && db.sessions().len() == 1
+    }
+    let b = good.clone()
+    for at in [book.at, book.at + far] { b[at + 5] ^= 1 }
+    std.sys.Fs.write("/db/m.clot", b)?
+    assert (try { let db = start("/db/m.clot", false, l)?; Db.close(move db); "" } catch { e => "$e" }).contains("both lists of the sessions inside are damaged")
+} }
+
+test "a session inside has a name, and what isn't possible is said" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    std.sys.Fs.make_dir_all("/db")?
+    let before = { let db = start("/db/x.clot", true, Limits {})?; defer Db.close(move db); ana_and_ben(mut db)?; std.sys.Fs.read("/db/x.clot")? }
+    assert before[4] == 4
+    filled(Limits {})?
+    let on: Vec<str> = ["/db/m.clot"]
+    let told: Vec<str> = []
+    {
+        let db = Db.open("/db/m.clot")?
+        defer Db.close(move db)
+        assert db.sessions() == [("#a", ""), ("#b", "#a")] && db.path_to("#b") == ["#a", "#b"] && db.path_to("#c").is_empty()
+        told.push(try { db.split_off("#a", "/db/a.clot")?; "" } catch { e => reasons(e) })
+        told.push(try { db.drop_session("#a")?; "" } catch { e => reasons(e) })
+        told.push(try { db.drop_session("#c")?; "" } catch { e => reasons(e) })
+        told.push(try { db.split_off("#b", "#d")?; "" } catch { e => reasons(e) })
+        told.push(try { db.bring_in("/db/o.clot", "o")?; "" } catch { e => reasons(e) })
+        told.push(try { db.bring_in("/db/o.clot", "#o", "#c")?; "" } catch { e => reasons(e) })
+        told.push(try { db.bring_in("/db/o.clot", "#a")?; "" } catch { e => reasons(e) })
+        told.push(try { db.bring_in("/db/x.clot", "#x")?; "" } catch { e => reasons(e) })
+        told.push(try { db.split_off("#b", "/db/x.clot")?; "" } catch { e => reasons(e) })
+        // The file has one writer.
+        told.push(try { Db.close(move Db.open_session(on, "#a")?); "" } catch { e => reasons(e) })
+        assert db.sessions().len() == 2 && db.verify()?.is_empty()
+    }
+    told.push(try { Db.close(move Db.start_session(on, "#a")?); "" } catch { e => reasons(e) })
+    told.push(try { Db.close(move Db.open_session(on, "#c")?); "" } catch { e => reasons(e) })
+    told.push(try { Db.close(move Db.open_session(on, "#b")?); "" } catch { e => reasons(e) })
+    told.push(try { Db.close(move Db.start_session(["/db/m.clot", "/db/o.clot"], "#c")?); "" } catch { e => reasons(e) })
+    told.push(try { Db.close(move Db.start_session(on, "#")?); "" } catch { e => reasons(e) })
+    let want = ["#b began on #a", "#b began on #a", "no session #c", "not a path", "begins with #", "no session #c", "Exists", "this is a database", "Exists", "Locked", "Exists", "no session #c", "that began on the database", "can't begin on one outside", "begins with"]
+    assert told.len() == want.len()
+    for i in 0..want.len() { if !told[i].contains(want[i]) { std.test.fail_msg("$i: ${told[i]}") } }
+    // Without any inside, the file is again one that older versions read.
+    let db = Db.open("/db/m.clot")?
+    defer Db.close(move db)
+    assert std.sys.Fs.read("/db/m.clot")?[4] == 6
+    db.drop_session("#b")?
+    db.drop_session("#a")?
+    assert std.sys.Fs.read("/db/m.clot")?[4] == 4 && db.sessions().is_empty() && db.verify()?.is_empty()
+    // The next one takes the room of those before.
+    let size = std.sys.Fs.size(db.fd)?
+    for i in 0..5u64 { begin_inside(mut db, "#t", "", new_file(origin(Mark { base: .Some(Base { t: db.mark.t, hash: db.mark.hash, top: db.top }), ..genesis(false) })))?; if i < 4 { db.drop_session("#t")? } }
+    assert std.sys.Fs.size(db.fd)? == size && db.verify()?.is_empty()
+} }
+
+test "a session outside reads one inside while that grows, moves and goes" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    std.sys.Fs.make_dir_all("/db")?
+    let l = Limits { inside: 8192, ..tiny() }
+    filled(l)?
+    let x = session_with(["/db/m.clot"], "/db/x.clot", .Make, l)?
+    Db.close(move x)
+    let y = session_with(["/db/m.clot", "#a"], "/db/y.clot", .Make, l)?
+    defer Db.close(move y)
+    let _ = y.transact([add(6, "name", text("Yan"))])?
+    let want = insides(y.now())?
+    for round in 0..6u64 {
+        {
+            let a = session_with(["/db/m.clot"], "#a", .Open, l)?
+            defer Db.close(move a)
+            for i in 0..20u64 { let _ = a.transact([add(7 + i, "name", text("n$i $round")), add(1, "city", text("$i $round"))])? }
+            if round == 3 { let _ = a.under[0].transact([add(2, "city", text("Kiel"))])?; let p = a.preview_catch_up()?; let _ = a.catch_up(p)? }
+        }
+        { let db = start_as("/db/m.clot", .Again, l, Vec.new_linear(), .None, [], 0)?; defer Db.close(move db); if round == 4 { db.drop_session("#b")? } }
+        y.refresh()?
+        assert insides(y.now())? == want && y.verify()?.is_empty()
+        let _ = y.transact([add(6, "city", text("y$round"))])?
+        want = insides(y.now())?
+    }
+    let p = y.preview_catch_up()?
+    let _ = y.catch_up(p)?
+    assert y.now().get(2, "city")? == .Some(text("Kiel")) && y.now().get(6, "name")? == .Some(text("Yan")) && y.verify()?.is_empty()
+    { let db = start("/db/m.clot", false, l)?; defer Db.close(move db); db.split_off("#a", "/db/a.clot")? }
+    assert (try { y.refresh()?; "" } catch { e => reasons(e) }).contains("no session #a")
+    let z = session_with(["/db/m.clot", "/db/a.clot"], "/db/y2.clot", .Make, l)?
+    Db.close(move z)
+} }
+
+test "a session inside opens also if its last byte is 0" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    { let db = start("/m.clot", true, Limits {})?; defer Db.close(move db); ana_and_ben(mut db)? }
+    let met: u64 = 0
+    for i in 0..2000u64 {
+        let s = session_with(["/m.clot"], "#a", if i == 0 { .Make } else { .Open }, Limits {})?
+        defer Db.close(move s)
+        for k in 0..100u64 { let _ = s.transact([add(1, "city", text("$i $k"))])?; if s.mark.hash[31] == 0 { met += 1; break } }
+        let end = s.mark.end
+        let again = file_len(file_of(s))?
+        assert again >= end && again <= end + ZEROS
+        if met == 3 { return }
+    }
+    std.test.fail_msg("no hash ended with 0")
+} }
+
+test "a session doesn't take the place of another one of its length" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    { let db = start("/m.clot", true, Limits {})?; defer Db.close(move db); ana_and_ben(mut db)? }
+    for (path, name) in [("#a", "Q77"), ("/a.clot", "Q78"), ("/same.clot", "Q77")] { let s = session_with(["/m.clot"], path, .Make, Limits {})?; defer Db.close(move s); let _ = s.transact([add(5, "name", text(name))])? }
+    // zstd makes some of the names shorter than others.
+    for i in 10..77u64 {
+        if std.sys.Fs.read("/a.clot")?.len() == std.sys.Fs.read("/same.clot")?.len() { break }
+        std.sys.Fs.remove("/a.clot")?
+        let s = session_with(["/m.clot"], "/a.clot", .Make, Limits {})?
+        defer Db.close(move s)
+        let _ = s.transact([add(5, "name", text("Q$i"))])?
+    }
+    let db = start("/m.clot", false, Limits {})?
+    defer Db.close(move db)
+    assert std.sys.Fs.read("/a.clot")?.len() == std.sys.Fs.read("/same.clot")?.len()
+    assert (try { db.bring_in("/a.clot", "#a")?; "" } catch { e => "$e" }) == "Error.Exists"
+    assert (try { db.split_off("#a", "/a.clot")?; "" } catch { e => "$e" }) == "Error.Exists"
+    assert std.sys.Fs.exists("/a.clot")? && db.sessions().len() == 1
+    // The same one is what a crash leaves, and then it is only here.
+    db.bring_in("/same.clot", "#a")?
+    assert !std.sys.Fs.exists("/same.clot")? && db.sessions().len() == 1 && db.verify()?.is_empty()
+} }

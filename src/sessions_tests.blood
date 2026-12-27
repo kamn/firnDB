@@ -92,7 +92,7 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
                 if a.is_empty() { n[5] += 1 }
             }
             let ops = some_ops(mut t)
-            if last_list(s.under[0].fd)? != s.under[0].seen { n[3] += 1 }
+            if last_list(file_of(s.under[0]))? != s.under[0].seen { n[3] += 1 }
             let a = try { let _ = s.transact(ops)?; "" } catch { e => reasons(e) }
             let b = try { let _ = copy.transact(ops)?; "" } catch { e => reasons(e) }
             if a != b { return "said $a\n and not $b" }
