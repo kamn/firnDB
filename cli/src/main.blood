@@ -344,7 +344,9 @@ priv fn text_of(arg: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { fir
         return try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch { std.sys.IoError { kind, .. } => fail firn.Error.Io { what: "standard input: $kind" }, std.Malformed { at } => fail firn.Error.Io { what: "standard input: not UTF-8 at byte $at" } }
     }
     let t = arg.trim()
-    if t.starts_with("[") || t.starts_with("{") { arg.clone() } else { read_file(arg)? }
+    if t.starts_with("[") || t.starts_with("{") { return arg.clone() }
+    if !(try { std.sys.Fs.exists(arg)? } catch { std.sys.IoError { .. } => true }) { fail refused("$arg: that is no file, and no text in EDN either, which begins with [ or {. A query is Datalog, not SQL: [:find ?name :where [?e :user/name ?name]]") }
+    read_file(arg)?
 }
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { firn.Error } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { kind, .. } => fail firn.Error.Io { what: "$path: $kind" }, std.Malformed { at } => fail firn.Error.Io { what: "$path: not UTF-8 at byte $at" } } }

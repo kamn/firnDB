@@ -25,6 +25,7 @@ test "commands on a database" { provide { std.sys.MemFs, std.sys.Clock.Test, std
     assert sh("query|/t.firn|--json|[:find ?n ?e :where [?e :name ?n]]") == "[[\"Blue\",2],[\"Red\",1]]"
     assert sh("query|/t.firn|[:find ?e :where [?e :nam]]") == "firn: line 1: :nam is not in the schema [1]"
     assert sh("query|/t.firn|[:find ?e :where [?e :name]]|--as-of|2|--since|1").ends_with("[2]")
+    assert sh("query|/t.firn|select name from t").starts_with("firn: select name from t: that is no file, and no text in EDN either")
     assert sh("add|/t.firn|[{:db/id 1, :budget 101}]") == "firn: entity 1, budget: 101 breaks Range: it must be from 0 to 100 [1]"
     assert sh("--json|add|/t.firn|[{:db/id 1, :budget 101}]") == "{\"error\":\"refused\",\"why\":\"entity 1, budget: 101 breaks Range: it must be from 0 to 100\",\"broken\":[{\"e\":1,\"attr\":\"budget\",\"why\":\"101 breaks Range: it must be from 0 to 100\"}]} [1]"
     // From standard input and from a file.
