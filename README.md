@@ -4,7 +4,8 @@ An immutable fact database in one file, written in Blood. Like Datomic, it keeps
 can show the database as it was at any transaction, and answers Datalog queries. Unlike Datomic, the rules of the data are in the file, and no
 commit can skip them.
 
-**This is a first version, on a pre-alpha language. Don't keep the only copy of anything in it.**
+**This is version 0.0.x, on a pre-alpha language. Don't keep the only copy of anything in it.** Any version can change the code interface and the form of the file, and
+nothing promises that it opens the files of the one before.
 
 ```rust
 fn tour() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
@@ -33,6 +34,8 @@ fn tour() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
 ```
 
 ## In a terminal
+
+Each release has `firn` for Linux (x86-64), macOS (Apple silicon) and Windows (x86-64, the least tested). To build it, take Blood 0.0.25:
 
 ```sh
 blood build firn_cli.main --release -o ~/.local/bin/firn      # any folder that is in your PATH
@@ -241,7 +244,7 @@ fn fifths(s: firn.State) -> firn.Cell needs { std.sys.Fs } fails { firn.Error } 
 It gives a value, or `.Nil`, which drops the row, or says why it can't, which is an error with the line of the call. As a test,
 `[(big? ?p)]`, it must give true or false. The same arguments must always give the same: how often it is called isn't fixed.
 Each call counts for `:max-rows`, but one call that never ends isn't stopped. The names of firnDB's own functions are taken.
-Blood 0.0.23 has no functions with captures in a struct, so what it needs has to be an argument: `(tax ?price ?rate)`.
+Blood has no functions with captures in a struct yet, so what it needs has to be an argument: `(tax ?price ?rate)`.
 `:xform` gets the whole value: a list for an attribute with many, a map for a nested pull, and isn't called without a value.
 
 ### Searching for words
@@ -611,3 +614,7 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
   are for the first or last ones if a line can end the query with an error. If the rows that fit are rare, firnDB gives up after a while and goes the usual way.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.
+
+## License
+
+[MIT](LICENSE)

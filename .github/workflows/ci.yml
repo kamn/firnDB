@@ -1,0 +1,106 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  BLOOD: "0.0.25"
+  BLOOD_TOOLCHAIN: local
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  # All tests on Linux. Elsewhere those of the command, which use most of the library: minutes there cost more.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-x86_64, tests: all }
+          - { os: macos-15, target: macos-arm64, tests: firn_cli }
+          - { os: windows-2025, target: windows-x86_64, tests: firn_cli }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          gh release download "v$BLOOD" -R anomalyco/blood -p "blood-$BLOOD-${{ matrix.target }}.*" -p SHA256SUMS.txt
+          grep "blood-$BLOOD-${{ matrix.target }}\." SHA256SUMS.txt | tr -d '\r' > sum.txt
+          if command -v sha256sum; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+          if [ "$RUNNER_OS" = Windows ]; then 7z x -y ./*.zip > /dev/null; else tar xzf ./*.tar.gz; fi
+          bin=$(dirname "$(find . -name blood -o -name blood.exe | head -1)")
+          cd "$bin"
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD" >> "$GITHUB_PATH"; else echo "$PWD" >> "$GITHUB_PATH"; fi
+      - name: Visual Studio tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64" | Out-Null
+          foreach ($v in "INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir") {
+            "$v=$([Environment]::GetEnvironmentVariable($v))" >> $env:GITHUB_ENV
+          }
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+      - run: blood --version && blood check
+      - name: Lint
+        if: matrix.tests == 'all'
+        run: blood lint
+      - name: Test
+        run: blood test ${{ matrix.tests != 'all' && matrix.tests || '' }} --engine native --timeout 1200 --slowest 5
+      - name: Build
+        run: |
+          mkdir dist
+          exe=dist/firn; [ "$RUNNER_OS" = Windows ] && exe=dist/firn.exe
+          blood build firn_cli.main --release -o "$exe"
+          cp LICENSE README.md dist/
+      - name: Try it on a real disk
+        run: |
+          firn=$PWD/dist/firn; cd "$RUNNER_TEMP"
+          "$firn" create t.firn
+          "$firn" declare t.firn '[{:name :user/name, :kind :text, :unique true} {:name :task/owner, :kind :ref}]'
+          "$firn" add t.firn '[{:db/id "ana", :user/name "Ana"} {:db/id "job", :task/owner "ana"}]'
+          [ "$("$firn" query t.firn '[:find ?n . :where [_ :task/owner ?u] [?u :user/name ?n]]' | tr -d '\r')" = '"Ana"' ]
+          "$firn" start m.firn --on t.firn
+          "$firn" add m.firn --on t.firn '[{:db/id "bo", :user/name "Bo"}]'
+          "$firn" merge t.firn m.firn
+          "$firn" backup t.firn copy.firn
+          "$firn" check copy.firn
+          [ "$("$firn" query copy.firn '[:find (count ?u) . :where [?u :user/name]]' | tr -d '\r')" = 2 ]
+      - name: Pack
+        run: |
+          name=firn-${{ matrix.target }}
+          mv dist "$name"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$name.zip" "$name" > /dev/null; else tar czf "$name.tar.gz" "$name"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firn-${{ matrix.target }}
+          path: firn-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true }
+      - run: |
+          sha256sum firn-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" firn-* SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --prerelease --generate-notes
