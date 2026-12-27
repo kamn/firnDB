@@ -76,10 +76,10 @@ test "to look in a block as it is in the file gives what its unpacked keys say" 
                         let (got, want) = (told_of(look(raw.view_of(), lo, prefix)), looked(n, lo, prefix))
                         if got != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} ${std.text.fmt_quoted(prefix)}: $got\n and not $want"); return false }
                         if !got.starts_with("[]") { hits += 1 }
-                        // The second time a cache begins further on.
+                        // After some times a cache begins further on.
                         let c = new_cache(100_000)
                         keep(mut c, l, raw.clone())
-                        for _j in 0..2u64 { if told_of(look_up(mut c, l, lo, prefix)) != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} from a mark"); return false } }
+                        for _j in 0..MARKED { if told_of(look_up(mut c, l, lo, prefix)) != want { std.test.fail_msg("${std.text.fmt_quoted(lo)} from a mark"); return false } }
                         let _ = c.slots.modify(l.at) { s => if s.starts.len() > 0 { marks += 1 } }
                     }
                 }
@@ -192,7 +192,7 @@ test "a block that can't be read is an error, also with the right hash" {
         let _ = std.sys.Fs.write_at(fd, 0, raw.view_of())?
         let cache = Mutex.new(new_cache(SMALL))
         defer { let _ = Mutex.into_inner(move cache) }
-        for _i in 0..2u64 { assert told(fd, cache, Link { at: 0, len: raw.len(), hash: sum_of(raw.view_of()) }, "").starts_with("Error.Corrupt") }
+        for _i in 0..MARKED { assert told(fd, cache, Link { at: 0, len: raw.len(), hash: sum_of(raw.view_of()) }, "").starts_with("Error.Corrupt") }
     }
 }
 
