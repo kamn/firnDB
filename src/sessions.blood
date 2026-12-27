@@ -464,7 +464,7 @@ priv fn compare_with(db: Db, session: Db, from: u64, move names: Names) -> Merge
         for a in parts.get_cloned(e) ?? [] {
             let attr = then.attrs[a].name.clone()
             if out.contains(attr) { continue }
-            let (x, y, z) = (values_in(was, names, e, attr)?, values_in(now, names_none(), to, attr)?, values_in(then, names, e, attr)?)
+            let (x, y, z) = (values_in(old, attr), values_in(here, attr), values_in(new, attr))
             if (attr_named(now, attr) ?? then.attrs[a].clone()).many {
                 // A set: what the session added or took out, whatever else is there.
                 for v in less(less(x, z), less(x, y)) { p.ops.push(.Del { e: to, attr: attr.clone(), v: v.clone() }) }
@@ -480,8 +480,8 @@ priv fn compare_with(db: Db, session: Db, from: u64, move names: Names) -> Merge
     p
 }
 
-/// The values that an entity has under an attribute, if there is one of that name.
-priv fn values_in(s: State, n: Names, e: u64, attr: str) -> Vec<Value> needs { std.sys.Fs } fails { Error } { if s.attr_id(attr) is .None { [] } else { in_main(n, s.all(e, attr)?) } }
+/// The values under an attribute.
+priv fn values_in(xs: Vec<(str, Value)>, attr: str) -> Vec<Value> { xs.filter({ x => x.0 == attr }).map { x => x.1.clone() } }
 
 priv fn names_none() -> Names { Names { map: Map.new(), born: [] } }
 

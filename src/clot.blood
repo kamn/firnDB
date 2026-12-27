@@ -349,15 +349,18 @@ priv fn next_hit(mut c: Scan) -> Option<Hit> needs { std.sys.Fs } fails { Error 
 priv fn State.any(s: State, by_entity: bool, prefix: str) -> bool needs { std.sys.Fs } fails { Error } { let c = scan(s, by_entity, prefix); next_hit(mut c)? is .Some(_) }
 
 /// The facts of `e`, or those of one attribute of it, in the order in which they came.
-priv fn State.facts_of(s: State, e: u64, a: Option<u64>) -> Vec<Fact> needs { std.sys.Fs } fails { Error } {
+priv fn State.facts_of(s: State, e: u64, a: Option<u64>) -> Vec<Fact> needs { std.sys.Fs } fails { Error } { as_they_came(s.hits_of(e, a, .None)?) }
+
+/// The same with the place of each, or only the one with the value `v`.
+priv fn State.hits_of(s: State, e: u64, a: Option<u64>, v: Option<Value>) -> Vec<Hit> needs { std.sys.Fs } fails { Error } {
     let hits: Vec<Hit> = []
-    let c = scan(s, true, of_entity(e, a, .None))
+    let c = scan(s, true, of_entity(e, a, v))
     while next_hit(mut c)? is .Some(h) { hits.push(move h) }
-    as_they_came(move hits)
+    hits.sort_by { x, y => std.Ord.cmp((x.f.t, x.i), (y.f.t, y.i)) }
+    hits
 }
 
 priv fn as_they_came(move hits: Vec<Hit>) -> Vec<Fact> {
-    hits.sort_by { x, y => std.Ord.cmp((x.f.t, x.i), (y.f.t, y.i)) }
     let out: Vec<Fact> = []
     for h in move hits { out.push(move h.f) }
     out
@@ -423,12 +426,18 @@ priv fn Db.apply(mut db: Db, d: Datom, t: u64, i: u64, mut ended: Vec<Ended>) ->
     }
     if was is .Some(h) {
         if d.add { return false }
-        if h.f.t > db.covered { take_keys(mut db.tail.live, h, .None, words) } else { put_keys(mut db.tail.live, h, .Some((t, i)), words) }
-        ended.push(Ended { was: h.clone(), i })
+        db.end_fact(h, t, i, mut ended)
         return true
     }
     if d.add { put_keys(mut db.tail.live, hit_of(d, t, i), .None, words) }
     d.add
+}
+
+/// Datom `i` of transaction `t` ends the fact `h`.
+priv fn Db.end_fact(mut db: Db, h: Hit, t: u64, i: u64, mut ended: Vec<Ended>) {
+    let words = has_words(db, h.f.a)
+    if h.f.t > db.covered { take_keys(mut db.tail.live, h, .None, words) } else { put_keys(mut db.tail.live, h, .Some((t, i)), words) }
+    ended.push(Ended { was: h.clone(), i })
 }
 
 /// Takes the datoms of transaction `t` out again. A fact that comes back is as old as it was.
@@ -492,8 +501,8 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
 }
 
 /// Every rule that entity `e`, which has `facts`, breaks in an attribute of `only`. It reads whom it points to, and the
-/// index. With `sums` it adds up its totals too, from all who point to it.
-priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, sums: bool, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
+/// index. With `sums` it adds up its totals too, from all who point to it. Only a unique attribute in `new` can have a value twice.
+priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, new: Vec<bool>, sums: bool, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
     for f in facts {
         if !only[f.a] { continue }
         let attr: view Attr = s.attrs[f.a]
@@ -504,7 +513,7 @@ priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, sums: b
             for g in facts { if g.a == f.a { n += 1 } }
             if n > 1 { say.push("has $n values, and one is allowed") }
         }
-        if attr.unique && s.taken(e, f)? {
+        if attr.unique && new[f.a] && s.taken(e, f)? {
             say.push("${in_words(f.v)} is taken")
         }
         if f.v is .Ref { e: to } && !s.any(true, of_entity(to, .None, .None))? { say.push("points to $to, which has no facts") }
@@ -557,7 +566,7 @@ priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs
         let next = next_hit(mut c)?
         if !hits.is_empty() && !(next is .Some(h) && h.e == hits[0].e) {
             let e = hits[0].e
-            s.check(e, as_they_came(std.mem.take(mut hits)), only, true, mut out)?
+            s.check(e, as_they_came(std.mem.take(mut hits)), only, only, true, mut out)?
         }
         let .Some(h) = move next else { return out }
         if out.len() >= 1000 { return out }
@@ -570,9 +579,13 @@ priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs
 /// counts of whom they point to, or did.
 priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
     let todo: Set<u64> = Set.new()
+    // The attributes that got a value, and which of them of whom.
+    let new: Vec<bool> = s.attrs.to_vec().map { _a => false }
+    let got: Set<(u64, u64)> = Set.new()
+    for d in datoms { if d.add { new[d.a] = true; let _ = got.insert((d.e, d.a)) } }
     for d in datoms {
         let _ = todo.insert(d.e)
-        if d.add { continue }
+        if d.add || got.contains((d.e, d.a)) { continue }
         if s.any(true, of_entity(d.e, .Some(d.a), .None))? { continue }
         let empty = !s.any(true, of_entity(d.e, .None, .None))?
         let lost: Rule = .Target { attr: s.attrs[d.a].name.clone() }
@@ -587,7 +600,7 @@ priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs {
     let m = moves_of(s, datoms)
     for e in todo.items_view() {
         let facts = s.facts(e)?
-        s.check(e, facts, all, false, mut out)?
+        s.check(e, facts, all, new, false, mut out)?
         add_moves(s, mut m, e, facts)
     }
     check_moves(s, m, mut out)?
@@ -596,11 +609,11 @@ priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs {
 }
 
 /// Turns `ops` into datoms. They are one set of changes, with no order: ops that contradict each
-/// other are refused, not settled by which came last.
-priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> needs { std.sys.Fs } fails { Error } {
+/// other are refused, not settled by which came last. The facts that end come first, and are given as they were too.
+priv fn State.plan(s: State, ops: Vec<Op>) -> (Vec<Datom>, Vec<Hit>) needs { std.sys.Fs } fails { Error } {
     let bad: Vec<Broken> = []
     let adds: Vec<Datom> = []
-    let dels: Vec<Datom> = []
+    let (dels, ended, old): (Vec<Datom>, Vec<Hit>, Vec<Hit>) = ([], [], [])
     let seen: Map<str, bool> = Map.new()
     let ones: Set<(u64, u64)> = Set.new()
     for op in ops {
@@ -618,32 +631,30 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> Vec<Datom> needs { std.sys.Fs } fa
             continue
         }
         seen.insert(id.clone(), add)
-        let there = s.any(true, id)?
+        // A new value of a single attribute ends the old one.
+        let single = add && !s.attrs[a].many
+        let was = s.hits_of(e, .Some(a), if single { .None } else { .Some(v.clone()) })?
+        let there = was.any { h => h.f.v == v }
         if e == 0 {
             bad.push(Broken { e, attr: name.clone(), why: "0 is not an entity" })
         } else if !add {
-            if there { dels.push(Datom { e, a, v: v.clone(), add }) }
+            if there { dels.push(Datom { e, a, v: v.clone(), add }); ended.append_move(move was) }
             else { bad.push(Broken { e, attr: name.clone(), why: "${in_words(v)} is not there to remove" }) }
         } else {
-            if !s.attrs[a].many {
+            if single {
                 if !ones.insert((e, a)) { bad.push(Broken { e, attr: name.clone(), why: "gets two values" }) }
             }
-            if !there { adds.push(Datom { e, a, v: v.clone(), add }) }
+            if !there { adds.push(Datom { e, a, v: v.clone(), add }); old.append_move(move was) }
         }
     }
     if !bad.is_empty() { fail .Rejected { broken: bad } }
-    // A new value of a single attribute ends the old one.
-    for d in adds {
-        if !s.attrs[d.a].many {
-            for f in s.facts_of(d.e, .Some(d.a))? {
-                if !seen.contains(of_entity(d.e, .Some(f.a), .Some(f.v.clone()))) {
-                    dels.push(Datom { e: d.e, a: f.a, v: f.v.clone(), add: false })
-                }
-            }
-        }
+    for h in move old {
+        if seen.contains(of_entity(h.e, .Some(h.f.a), .Some(h.f.v.clone()))) { continue }
+        dels.push(Datom { e: h.e, a: h.f.a, v: h.f.v.clone(), add: false })
+        ended.push(move h)
     }
     dels.append_move(move adds)
-    dels
+    (dels, ended)
 }
 
 // ---- The file ----
@@ -1222,8 +1233,11 @@ priv fn Db.try_out(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, mut ended: Vec<En
     let new = add_attrs(mut db.schemas, without_words(db, attrs), t)
     let datoms: Vec<Datom> = []
     try {
-        datoms = view_at(db, t).plan(ops)?
-        for i in 0..datoms.len() { let _ = db.apply(datoms[i], t, i, mut ended)? }
+        let (all, old) = view_at(db, t).plan(ops)?
+        datoms = move all
+        for i in 0..datoms.len() {
+            if i < old.len() { db.end_fact(old[i], t, i, mut ended) } else { put_keys(mut db.tail.live, hit_of(datoms[i], t, i), .None, has_words(db, datoms[i].a)) }
+        }
         let broken: Vec<Broken> = if new || !attrs.is_empty() { view_at(db, t).check_new(db.schemas[depth - 1].attrs.view_of())? } else { [] }
         if !datoms.is_empty() { for b in view_at(db, t).check_changed(datoms)? { if !broken.contains(b) { broken.push(b.clone()) } } }
         if !broken.is_empty() { fail Error.Rejected { broken } }

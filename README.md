@@ -444,7 +444,9 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   move them to another name there first. A stricter rule is checked on all facts of the main database.
 - **A session can begin on a session**: `start_session(["team.clot", "monday.clot"], "try.clot")`. Merge it into that one, and that one into the
   database. It needs all the files under it. If the one under it catches up, it goes on as it was, but has to catch up too before
-  it can be merged. Each level adds some 3% to a lookup and 35 ms to opening, for sessions of 5,000 changes.
+  it can be merged. Each level adds some 3% to a lookup. Opening takes 35 ms
+  for each level with 5,000 changes, since they are read from its log. Once a
+  later commit has written them as a run, five levels open in some 10 ms.
 - **What is inside never needs what is outside.** One outside can begin on one inside: `start_session(["team.clot", "#monday"], "try.clot")`. Not the other way round. And
   `#monday` can't go out, or be deleted, while another one inside is on it: the error names those. Merge them or move them out first.
 - **A session inside can only reach its own part of the file.** It gets 64 KB at first, and twice as much when that is full. What a deleted one had is used again, but
@@ -452,8 +454,8 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 - The file has another format number (6) while a session is inside, and older versions of clot refuse it. After the last one is out they read it again.
 - Others can write the main database while a session outside reads it. If they wrote over what a session was reading, the error is `Moved`:
   call `refresh`. No answer is ever wrong because of it.
-- Reads are as quick as in the main database. With 2 million facts, a merge of 5,000 changed values takes 0.18 s, as a plain transaction
-  does, and its preview 0.33 s. Catching up takes 0.2 s, and its preview 0.4 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
+- Reads are as quick as in the main database. With 2 million facts, a merge of 5,000 changed values takes 0.07 s, as a plain transaction
+  does, and its preview 0.17 s. Catching up takes 0.1 s, and its preview 0.25 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
 - A session can't be opened without what it began on. If that is lost, so is what the session read there.
 - It can't merge a pair of rules that only a person knows, such as "one of these two is on call". Make it a `Rule`.
 

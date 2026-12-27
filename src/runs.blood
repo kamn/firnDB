@@ -35,8 +35,11 @@ priv struct Unpacked { keys: Block, links: Vec<Link> }
 // ---- The cache ----
 
 /// A block as it is in the file, and the hash that it was checked against. A search can begin at `starts[i]`, which comes
-/// right after key `i` of `marks`. These are made when somebody asks for the block again, since most are asked for once.
-priv struct Slot { raw: std.bytes.Bytes, hash: Sum, used: bool, marks: Block, starts: Vec<u64> }
+/// right after key `i` of `marks`. These cost as much as some searches, and most blocks are asked for only a few times, so they
+/// are made when `asks` gets to `MARKED`.
+priv struct Slot { raw: std.bytes.Bytes, hash: Sum, used: bool, marks: Block, starts: Vec<u64>, asks: u64 = 0 }
+
+const MARKED: u64 = 5
 
 /// Blocks that were checked, by their place. The lines have the next one to drop in front: `lines[0]` is of leaves, and
 /// `lines[1]` of branches. `sizes` is about how many bytes each takes, and together never more than `max`.
@@ -256,7 +259,8 @@ priv fn look_up(mut c: Cache, l: Link, lo: str, prefix: str) -> Found {
     let out: Found = .Miss
     let _ = c.slots.modify(l.at) { s =>
         if s.hash != l.hash { return }
-        if !s.used && s.starts.is_empty() { let (marks, starts) = marks_of(s.raw.view_of()); s.marks = move marks; s.starts = move starts }
+        s.asks += 1
+        if s.asks == MARKED { let (marks, starts) = marks_of(s.raw.view_of()); s.marks = move marks; s.starts = move starts }
         s.used = true
         let i = lower(s.marks, lo)
         out = if i == 0 { look(s.raw.view_of(), lo, prefix) } else { look_after(s.raw.view_of(), s.starts[i - 1], key_at(s.marks, i - 1), lo, prefix) }
