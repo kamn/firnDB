@@ -623,7 +623,7 @@ test "rows are counted while they are read, unless one could come twice" {
             // With an attribute that isn't known.
             ("[:find (count ?v) . :with ?e :where [?e ?k ?v]]", "t", "21"), ("[:find (count ?v) . :with ?e ?k :where [?e ?k ?v]]", "g", "23"), ("[:find (count ?e) . :with ?v :where [?e _ ?v]]", "t", "21"), ("[:find (count ?k) . :with ?e :where [?e ?k _]]", "t", "21"),
             // A clause that adds nothing takes one match.
-            ("[:find (count ?e) . :where [?e :p/age ?a] [?e :p/tag _]]", "g", "2"), ("[:find (count ?e) . :where [?e :p/name ?n] (not [?e :p/tag])]", "g", "3"),
+            ("[:find (count ?e) . :where [?e :p/ok ?a] [?e :p/tag _]]", "g", "2"), ("[:find (count ?e) . :where [?e :p/name ?n] (not [?e :p/tag])]", "g", "3"),
             // Transactions, functions and calls.
             ("[:find (count ?t) . :where [?t :db/txInstant]]", "g", "4"), ("[:find (count ?w) . :where [_ :db/txInstant ?w]]", "t", "1"), ("[:find (count ?t) . :where [_ :p/age _ ?t]]", "t", "2"),
             ("[:find (count ?b) . :with ?e :where [?e :p/age ?a] [(+ ?a 1) ?b]]", "g", "3"), ("[:find (count ?b) . :where [?e :p/age ?a] [(+ ?a 1) ?b]]", "t", "2"), ("[:find (count ?x) . :where [(ground [1 1 2]) [?x ...]]]", "t", "2"), ("[:find (count ?x) . :where [(ground [[1 2] [1 2]]) [[?x _]]]]", "t", "1"),
@@ -654,7 +654,7 @@ test "rows are counted while they are read, unless one could come twice" {
         if !wrong.is_empty() { std.test.fail_msg(wrong) }
         // What counts for the budget: the rows of each step, and then each row that is kept, or that brings a new group or value.
         // Not those of a single pattern if nobody keeps them.
-        for c in [("[:find ?a (count ?e) :where [?e :p/age ?a]", 2u64), ("[:find ?a (count ?e) :where [?e :p/age ?a] [(> ?a 0)]", 8), ("[:find (count-distinct ?a) . :where [?e :p/age ?a]", 2), ("[:find ?a ?e :where [?e :p/age ?a]", 6), ("[:find ?a :where [?e :p/age ?a]", 5), ("[:find (count ?n) . :where [?e :p/age ?a] [?e :p/name ?n]", 7)] {
+        for c in [("[:find ?a (count ?e) :where [?e :p/age ?a]", 2u64), ("[:find ?a (count ?e) :where [?e :p/age ?a] [(> ?a 0)]", 8), ("[:find (count-distinct ?a) . :where [?e :p/age ?a]", 2), ("[:find ?a ?e :where [?e :p/age ?a]", 6), ("[:find ?a :where [?e :p/age ?a]", 5), ("[:find (count ?n) . :where [?e :p/ok ?a] [?e :p/name ?n]", 5)] {
             let m = Meter {}
             let _ = answer("${c.0} :max-rows ${c.1}]", [.Now { s }], [], mut m)?
             if m.used != c.1 || !ask(s, "${c.0} :max-rows ${c.1 - 1}]", []).contains("more than ${c.1 - 1} rows") { std.test.fail_msg("${c.0} used ${m.used}") }
@@ -741,7 +741,7 @@ test "a rule that ends in its own call goes on in one table" {
         let two = "[[(path ?a ?b) [?a :next ?b]] [(path ?a ?b) [?a :next ?c] (via ?c ?b)] [(path ?a ?b) [?a :next ?c] (path ?c ?b)] [(via ?a ?b) [?a :next ?c] (path ?c ?b)]]"
         let limits: Vec<(str, str, u64, u64, u64)> = [
             (path.clone(), "(path 2001 ?b)", 96, 0, 350), (path.clone(), "(path 980 ?a) (path ?a ?b)", 687, 44, 690), (path.clone(), "(path 2001 ?b) (path ?b 2001)", 126, 39, 387), (mix, "(path 985 ?b)", 980, 3, 981), (two, "(path 980 ?b)", 1066, 50, 1073),
-            (path.clone(), "[?b :root] (not (path ?b 4))", 30, 22, 41), (path.clone(), "(path 980 ?b) (not-join [?b] (path ?b ?z) [?z :stop])", 764, 0, 1144),
+            (path.clone(), "[?b :root] (not (path ?b 4))", 30, 22, 41), (path.clone(), "(path 980 ?b) (not-join [?b] (path ?b ?z) [?z :stop])", 242, 0, 1144),
         ]
         for c in limits {
             let m = Meter {}

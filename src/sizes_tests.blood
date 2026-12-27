@@ -1,0 +1,136 @@
+namespace clot
+
+priv const MANY_THERE: u64 = 1200
+
+/// Many entities, most of them alike. `rare` is an attribute of few, `team` has 3 values and `spot` 300.
+priv fn crowd(l: Limits) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start("/crowd.clot", true, l)?
+    try {
+        let _ = db.declare([Attr { name: "id", kind: .Int, unique: true }, Attr { name: "team", kind: .Int }, Attr { name: "spot", kind: .Int }, Attr { name: "rare", kind: .Bool }, Attr { name: "note", kind: .Text, fulltext: true }, Attr { name: "of", kind: .Ref, many: true }])?
+        for k in 0..6u64 {
+            let ops: Vec<Op> = []
+            for i in 1..MANY_THERE / 6 + 1 {
+                let e = k * MANY_THERE / 6 + i
+                for (a, v) in [("id", int(e.to_i64())), ("team", int((e % 3).to_i64())), ("spot", int((e % 300).to_i64())), ("note", text(if e % 400 == 1 { "odd one" } else { "one" })), ("of", .Ref { e: 1 + e % 2 })] { ops.push(add(e, a, v)) }
+                if e % 400 == 1 { ops.push(add(e, "rare", .Bool { b: true })) }
+            }
+            let _ = db.transact(ops)?
+        }
+    } catch { e => { Db.close(move db); fail e } }
+    db
+}
+
+/// Runs of small blocks, so that the trees are high, or all in memory.
+priv fn crowds() -> [Limits; 3] { [Limits { facts: 500, cache: 20_000, block: 300 }, Limits { facts: 500, cache: 60_000, block: 900 }, Limits {}] }
+
+test "a few blocks tell about how many facts there are" {
+    for l in crowds() { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = crowd(l)?
+        defer Db.close(move db)
+        let s = db.now()
+        for a in 0..s.attrs.len() {
+            let all: Vec<Value> = []
+            let c = scan(s, false, of_attr(a, .None))?
+            while next_hit(mut c)? is .Some(h) { all.push(h.f.v.clone()) }
+            let asks: Vec<(str, u64)> = [(of_attr(a, .None), all.len())]
+            for v in [int(0), int(7), int(299), int(5000), .Bool { b: true }, .Bool { b: false }, text("one"), .Ref { e: 1 }, .Ref { e: 2 }] { asks.push((of_attr(a, .Some(v.clone())), all.count { x => x == v })) }
+            for (k, n) in asks {
+                let (m, one) = about(s, k)?
+                // Close enough, and exact for what fits in a block.
+                if m * 2 < n || m > 2 * n || (n < 5 && m != n) || (n > 0) != one.starts_with(k) { std.test.fail_msg("${s.attrs[a].name}: $m for $n") }
+            }
+        }
+        let (team, spot, of): (u64, u64, u64) = (usual_size(s, 1)?, usual_size(s, 2)?, usual_size(s, 5)?)
+        assert team > 133 && team < 1200 && spot > 1 && spot < 12 && of > 200 && of < 1800
+    } }
+}
+
+test "a query begins with what has the fewest facts, whatever is written first" {
+    for l in crowds() { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = crowd(l)?
+        defer Db.close(move db)
+        let rules = word("[[(odd ?e ?t) [?e :team ?t] [?e :rare true]] [(mate ?a ?b) [?a :team ?t] [?a :spot ?s] [?b :team ?t] [?b :spot ?s]]]")
+        // The lines in both orders, and how many rows that may take: the wrong order takes hundreds.
+        let cases: Vec<(str, Vec<str>, Vec<Cell>, u64, str)> = [
+            ("$$", ["[?e :team ?t]", "[?e :rare ?r]"], [], 20, "3"),
+            ("$$", ["[?e :team 1]", "[?e :spot 7]"], [], 20, "4"),
+            ("$$ ?t ?s", ["[?e :team ?t]", "[?e :spot ?s]"], [.Int { n: 1 }, .Int { n: 7 }], 20, "4"),
+            ("$$ [?t ...] [[?s _]]", ["[?e :team ?t]", "[?e :spot ?s]"], [.List { items: [.Int { n: 1 }] }, .List { items: [.List { items: [.Int { n: 7 }, .Int { n: 0 }] }] }], 20, "4"),
+            ("$$", ["[?e :note]", "[(fulltext $$ :note \"odd one\") [[?e]]]"], [], 20, "3"),
+            ("$$", ["[?x :id 7]", "[?x :team ?t]", "[?x :spot ?s]", "[?e :team ?t]", "[?e :spot ?s]"], [], 30, "4"),
+            ("$$ [[?e]]", ["[?e :spot 7]", "[?e :team 1]"], [.List { items: [.List { items: [.Ref { e: 7 }] }] }], 10, "1"),
+            ("$$ $$r", ["[?e :team 1]", "[$$r ?e]"], [.List { items: [.List { items: [.Ref { e: 7 }] }] }], 10, "1"),
+            // Most have the same note, and this one not. Then what ties two lines together, and what stands apart.
+            ("$$ ?t ?n", ["[?e :team ?t]", "[?e :note ?n]"], [.Int { n: 1 }, word("odd one")], 20, "1"),
+            ("$$", ["[?a :id 7]", "[?a :of ?b]", "[?e :of ?b]", "[?e :spot 7]"], [], 30, "4"),
+            ("$$", ["[?a :id 7]", "[?a :of ?b]", "[?e :of ?b]", "[?e :id ?i]", "[(< ?i 5)]", "[?x :rare ?r]"], [], 1500, "2"),
+            ("$$", ["[?e :note ?n]", "[(int? ?n) ?b]", "[?y :rare ?b]"], [], 3000, "nil"),
+            ("$$ %", ["(odd ?e ?t)"], [rules.clone()], 30, "3"),
+            ("$$ %", ["(mate 7 ?e)"], [rules], 40, "4"),
+        ]
+        for (ins, lines, given, most, want) in cases {
+            for back in [false, true] {
+                let ls = lines.clone()
+                if back { ls.reverse() }
+                let q = "[:find (count-distinct ?e) . :in $ins :where ${std.text.join(ls, " ")} :max-rows $most]"
+                let got = ask(db.now(), q, given)
+                if got != want { std.test.fail_msg("$q: $got") }
+            }
+        }
+    } }
+}
+
+test "a look at the sizes isn't a question, and what it can't read is no error" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = crowd(crowds()[0])?
+        {
+            defer Db.close(move db)
+            // A block with facts of `id`, and none of `rare`, is damaged. This looks at how many there are, and then reads others.
+            let q = "[:find [?t ...] :where [?e :id ?t] [?e :rare ?r]]"
+            let prefix = of_kind(0, .Int)
+            let .Some(root) = db.runs[0].trees[BY_ATTR] else { std.test.fail_msg("no tree"); return }
+            let raw = read_block(file_of(db), root)?
+            let .Some(span) = span_of(raw.view_of(), prefix) else { std.test.fail_msg("no block"); return }
+            assert span.before > 0 && about(db.now(), prefix)?.0 < REFUSED
+            let at = link_at(raw.view_of(), span.before).at
+            let was = std.sys.Fs.read("/crowd.clot")?[at + 5]
+            put_byte(db, at + 5, was ^ 1)?
+            db.cache.with({ mut c => forget(mut c, at) })
+            assert about(db.now(), prefix)?.0 == REFUSED
+            assert ask(db.now(), q, []) == "[1 401 801]"
+            assert ask(db.now(), "[:find (count ?e) . :where [?e :id ?t]]", []).contains("Corrupt")
+            put_byte(db, at + 5, was)?
+        }
+        let s = Db.start_session(["/crowd.clot"], "/s.clot")?
+        defer Db.close(move s)
+        let _ = s.now().q("[:find ?e :where [?e :team ?t] [?e :rare ?r]]", [])?
+        // All of `rare`, and `team` only of those who have it.
+        let asked = if reads_of(s)? is .Some(r) { r.all.clone() } else { [] }
+        assert asked.len() == 4 && asked.all { r => (r.attr == .Some("rare") && r.e is .None) || (r.attr == .Some("team") && r.e is .Some(_)) }
+    }
+}
+
+test "whether a query ends with an error doesn't depend on how many facts there are" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = crowd(Limits {})?
+        defer Db.close(move db)
+        // Nobody rare has the number 7, but what is written after a division doesn't protect it. What is before it does.
+        let q = ["[?e :id ?i]", "[(- ?i 7) ?d] [(/ 6 ?d) ?x]"]
+        assert ask(db.now(), "[:find ?e :where ${q[0]} ${q[1]} [?e :rare ?r]]", []).contains("error")
+        assert ask(db.now(), "[:find (count ?e) . :where ${q[0]} [?e :rare ?r] ${q[1]} :max-rows 60]", []) == "3"
+    }
+}
+
+test "in a part a query begins with what the part has" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = crowd(Limits {})?
+        defer Db.close(move db)
+        let mine: Vec<u64> = [i for i in 1..200u64]
+        // All who are rare, but not all who have a spot. Only one here has this one.
+        mine.append_move([401, 801])
+        db.copy_out(mine, "/part.clot")?
+        let p = Db.open_part("/part.clot")?
+        defer Db.close(move p)
+        for q in ["[?e :rare ?r] [?e :spot 1]", "[?e :spot 1] [?e :rare ?r]"] { assert ask(p.now(), "[:find ?e :where $q]", []) == "[[1]]" }
+    }
+}

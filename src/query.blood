@@ -714,7 +714,7 @@ priv fn Compiler.function(mut c: Compiler, dbs: Vec<view State>, mut vars: Vec<s
         }
         let around = c.around.clone()
         around.append_cloned(c.doing)
-        c.subs.push(compile(rest[0], dbs, given, c.fns, line, .Some(around))?)
+        c.subs.push(compile(rest[0], dbs, given, c.fns, line, .Some(around), [])?)
         sub = c.subs.len() - 1
     } else if name == "get-else" || name == "get-some" || name == "missing?" {
         let want: u64 = if name == "get-else" { 4 } else { 3 }
@@ -1210,7 +1210,8 @@ priv fn comes_once(dbs: Vec<view State>, b: Body, order: Vec<u64>, n_in: u64) ->
     true
 }
 
-priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)> }
+/// `sizes`: see `Planner.size`.
+priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)>, sizes: Map<(u64, bool, str), u64> }
 
 /// The variables that still keep `cl` from running. A call may have none and be stuck: see `ready`.
 priv fn Planner.lacks(p: Planner, rules: Vec<Pred>, bound: Vec<bool>, cl: Clause) -> Vec<u64> {
@@ -1244,7 +1245,7 @@ priv fn Planner.unblock(p: Planner, rules: Vec<Pred>, b: Body, bound: Vec<bool>,
     .None
 }
 
-/// How much a clause that can run now is likely to make of one row. Less is better.
+/// How much a clause that can run now is likely to make of one row, by its form alone. Less is better.
 priv fn cost(rules: Vec<Pred>, dbs: Vec<view State>, bound: Vec<bool>, cl: Clause) -> u64 {
     match cl.step {
         .Fn { .. } => 0,
@@ -1266,8 +1267,68 @@ priv fn cost(rules: Vec<Pred>, dbs: Vec<view State>, bound: Vec<bool>, cl: Claus
     }
 }
 
-/// An order for the clauses of `b`, when the slots in `bound` have a value at the start.
-priv fn Planner.order(p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Body, move bound: Vec<bool>) -> Vec<u64> fails { Error } {
+/// What no plan should begin with if there is another way: a rule called without any value, a clause with what a function is about
+/// to compute, and one that shares nothing with the rows so far. The last two are added to the size.
+priv const ALL_OF_A_RULE: u64 = 0x80_0000_0000
+priv const TOO_EARLY: u64 = 0x100_0000_0000
+priv const APART: u64 = 0x200_0000_0000
+
+/// About how many rows a clause that can run now makes of one, if that shows without a look at the facts. It goes before all that needs one. What only
+/// leaves rows out comes before what looks up a value.
+priv fn few(rules: Vec<Pred>, dbs: Vec<view State>, bound: Vec<bool>, cl: Clause) -> Option<u64> {
+    match cl.step {
+        .Fn { .. } => .Some(0),
+        .Time { t, .. } => if has_value(bound, t) { .Some(1) } else { .None },
+        .Row { at, .. } => if at.all({ t => t is .Any || has_value(bound, t) }) { .Some(1) } else { .None },
+        .Call { rule, args, neg } => if neg { .Some(0) } else if args.all({ a => has_value(bound, a) }) && rules[rule].arity > 0 { .Some(3) } else { .None },
+        .Fact { src, e, attr, v, .. } => {
+            let one = if attr is .Some(i) { !dbs[src].attrs[i].many } else { false }
+            if has_value(bound, e) { return .Some(if has_value(bound, v) { 1 } else if one { 2 } else { 3 }) }
+            if attr is .Some(i) && dbs[src].attrs[i].unique && has_value(bound, v) { .Some(1) } else { .None }
+        },
+    }
+}
+
+/// What `t` stands for if that is known before the query runs, or nil.
+priv fn known_in(row: Vec<Cell>, t: Term) -> Cell { match t { .Const { c } => c.clone(), .Var { i } if i < row.len() => row[i].clone(), _ => .Nil } }
+
+/// The same for the others. `row` has what is known of the first variables before the query runs.
+priv fn Planner.many(mut p: Planner, dbs: Vec<view State>, bound: Vec<bool>, row: Vec<Cell>, cl: Clause) -> u64 needs { std.sys.Fs } fails { Error } {
+    match cl.step {
+        .Fn { .. } => 0,
+        .Time { src, .. } => dbs[src].t,
+        .Row { src, at, .. } => {
+            let n = if dbs[src].of is .Rows { r } { r.rows.len() } else { 0 }
+            if at.any({ t => has_value(bound, t) }) { n / 10 + 1 } else { n }
+        },
+        .Call { args, .. } => if args.any({ a => has_value(bound, a) }) { 20 } else { ALL_OF_A_RULE },
+        .Fact { src, attr, v, ask, .. } => {
+            let s: view State = dbs[src]
+            let .Some(a) = attr else { return p.size(s, src, "", .None)? }
+            if ask is .Some(x) {
+                let least = REFUSED
+                if known_in(row, x.words) is .Text { s: words } { for w in each_once(words_of(words)) { least = std.num.min(least, p.size(s, src, of_word(a, w), .None)?) } }
+                return if least == REFUSED { 10 } else { least }
+            }
+            if known_in(row, v).value() is .Some(x) { return p.size(s, src, of_attr(a, .Some(x)), .None)? }
+            p.size(s, src, of_attr(a, .None), if has_value(bound, v) { .Some(a) } else { .None })?
+        },
+    }
+}
+
+/// How many facts have a key that starts with `prefix`, or the usual number for one value of attribute `each`. The same is asked at
+/// each step of each plan, and looked up once.
+priv fn Planner.size(mut p: Planner, s: State, src: u64, prefix: str, each: Option<u64>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let key = (src, each is .Some(_), prefix.clone())
+    if p.sizes.lookup(key) is .Some(n) { return n }
+    let n = if each is .Some(a) { usual_size(s, a)? } else { about(s, prefix)?.0 }
+    p.sizes.insert(key, n)
+    n
+}
+
+/// An order for the clauses of `b`, when the slots in `bound` have a value at the start. It doesn't depend on the facts, and so
+/// neither does what runs before a clause that can fail.
+priv fn Planner.order_by_form(p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Body, move bound: Vec<bool>) -> Vec<u64> fails { Error } {
     let out: Vec<u64> = []
     let left: Vec<u64> = []
     for i in 0..b.clauses.len() { left.push(i) }
@@ -1300,9 +1361,68 @@ priv fn Planner.order(p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Bod
     out
 }
 
-/// Plans the query, and each rule for each shape of call that it can come to.
-priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>) -> Planner fails { Error } {
-    let p = Planner { plans: [], shapes: Map.new(), stuck: Map.new() }
+/// The same, by about how many facts there are. A clause that can fail stays where it is, and what runs before it too: whether a query
+/// ends with an error must not depend on how much there is of what.
+priv fn Planner.order(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Body, move bound: Vec<bool>, row: Vec<Cell>) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let by_form = p.order_by_form(rules, dbs, b, bound.clone())?
+    let out: Vec<u64> = []
+    let left: Vec<u64> = []
+    for i in 0..by_form.len() {
+        let last = i + 1 == by_form.len()
+        let stays = can_fail(rules, b.clauses[by_form[i]])
+        if !stays { left.push(by_form[i]) }
+        if !stays && !last { continue }
+        left.sort()
+        while !left.is_empty() {
+            let next = p.next(rules, dbs, b, bound, row, left)? ?? (by_form.find { c => left.contains(c) } ?? left[0])
+            out.push(next)
+            left.retain { c => c != next }
+            for v in clause_vars(b.clauses[next].step, false) { bound[v] = true }
+        }
+        if stays { out.push(by_form[i]); for v in clause_vars(b.clauses[by_form[i]].step, false) { bound[v] = true } }
+    }
+    out
+}
+
+/// The one of `left` that makes the fewest rows, or nothing if none can run.
+priv fn Planner.next(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Body, bound: Vec<bool>, row: Vec<Cell>, left: Vec<u64>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let can = left.filter { c => p.ready(rules, bound, b.clauses[c]) }
+    if can.len() < 2 { return can.get_cloned(0) }
+    let (best, least): (Option<u64>, u64) = (.None, std.u64.MAX)
+    for looks in [false, true] {
+        if best is .Some(_) { break }
+        for c in can {
+            let cl: view Clause = b.clauses[c]
+            let quick = few(rules, dbs, bound, cl)
+            let n = quick ?? (if looks { p.many(dbs, bound, row, cl)? } else { continue })
+            // What shares nothing with the rows so far multiplies them, unless another clause ties the two together.
+            let vs = clause_vars(cl.step, false)
+            if n > 1 && !vs.is_empty() && !(vs.any { v => bound[v] }) && (bound.any { x => x })
+                && !(left.any { d => let us = clause_vars(b.clauses[d].step, false); (us.any { v => bound[v] }) && (us.any { v => vs.contains(v) }) }) { n += APART }
+            // What a function is about to compute is better known first. Without it, this can multiply the rows too.
+            if quick is .None && (left.any { d => b.clauses[d].step is .Fn { .. } && (clause_vars(b.clauses[d].step, false).any { v => !bound[v] && vs.contains(v) }) }) { n += TOO_EARLY }
+            if n < least && (looks || n < APART) { least = n; best = .Some(c) }
+        }
+    }
+    best
+}
+
+/// A row with the first of all values that are given. What doesn't fit is refused when the query runs.
+priv fn first_row(ins: Vec<Out>, values: Vec<Cell>, n: u64) -> Vec<Cell> fails { Error } {
+    let row: Vec<Cell> = Vec.filled(n, Cell.Nil)
+    for i in 0..values.len() {
+        let c: view Cell = values[i]
+        let one: Vec<Vec<Cell>> = []
+        let cut: Cell = if (ins[i] is .Each { .. } || ins[i] is .Rows { .. }) && c is .List { items } && !items.is_empty() { .List { items: [items[0].clone()] } } else { values[i].clone() }
+        try { bind(row, ins[i], cut, 0, mut one)? } catch { Error.Query { .. } => continue, e => fail e }
+        if one.try_pop() is .Some(r) { row = r }
+    }
+    row
+}
+
+/// Plans the query, and each rule for each shape of call that it can come to. `row` has the values of the inputs that are known.
+priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>, row: Vec<Cell>) -> Planner needs { std.sys.Fs } fails { Error } {
+    let p = Planner { plans: [], shapes: Map.new(), stuck: Map.new(), sizes: Map.new() }
     let main = Shape { rule: 0, bound: given.clone() }
     loop {
         p.plans = []
@@ -1318,7 +1438,7 @@ priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>) -> Pl
                 if at.rule == 0 { for i in 0..given.len() { bound[i] = given[i] } }
                 else { for i in 0..b.head.len() { bound[b.head[i]] = at.bound[i] } }
                 let start = bound.clone()
-                let order = try { p.order(rules, dbs, b, bound)? } catch {
+                let order = try { p.order(rules, dbs, b, bound, if at.rule == 0 { row } else { [] })? } catch {
                     Error.Query { line, why } => { let _ = p.stuck.put(at.clone(), (line, why)); break },
                     e => fail e,
                 }
@@ -1380,7 +1500,7 @@ priv fn number(parts: Map<str, Vec<Form>>, name: str, or: u64, line: u64) -> u64
 }
 
 /// `given` is what stands behind the names of `:in`, in turn. `around` is for a query in a query.
-priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>, or_line: u64, around: Option<Vec<str>>) -> Program needs { std.sys.Fs } fails { Error } {
+priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>, or_line: u64, around: Option<Vec<str>>, values: Vec<Cell>) -> Program needs { std.sys.Fs } fails { Error } {
     let line = line_of(f, or_line)
     let parts = query_parts(f, line)?
     let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], regexes: Map.new(), fns: fns.clone(), doing: [], around: around.clone() ?? [] }
@@ -1446,7 +1566,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
     settle(mut c.rules, dbs)?
     check_not(c.rules)?
     let start: Vec<bool> = Vec.filled(n_in, true)
-    let p = plan_all(c.rules, dbs, start)?
+    let p = plan_all(c.rules, dbs, start, first_row(inputs, values, n_in)?)?
 
     let keys: Vec<str> = []
     let maps: u64 = 0
@@ -2559,7 +2679,7 @@ priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -
         let list: view State = states[i]
         dbs.push(if i < srcs.len() { state_of(srcs[i], list) } else { list })
     }
-    let p = compile(f, dbs, given, names_of_fns(m.fns)?, 1, .None)?
+    let p = compile(f, dbs, given, names_of_fns(m.fns)?, 1, .None, values)?
     m.max = p.max_rows
     run_program(p, dbs, values, mut m)?
 }

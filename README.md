@@ -278,7 +278,7 @@ fn search(mut db: clot.Db) -> clot.Cell needs { std.sys.Clock, std.sys.Fs } fail
 |---|---|---|
 | A value of the wrong kind | An empty answer, or in a `not` every row | An error with its line, also through rules, inputs and results of functions. A misspelt attribute too |
 | A transaction number used as an entity | Fits | An error |
-| Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order. A filter written before a division protects it |
+| Order of the clauses | Changes the speed, and what `/` sees | A plan picks the order, by how many facts there are. A filter written before a division protects it |
 | nil as an input | Refused, or matches nothing | An error |
 | `?x .` or `[?x ?y]` with several answers | Takes one of them | An error |
 | A recursive rule or a cross product without end | Runs until a timeout or the memory is full | An error after `:max-rows` rows, 5,000,000 if not given. Each step counts the rows it finds, and then each answer, or if groups are counted on the way each row that brings a new group or a new value for `count-distinct` and the like. What a query with a single pattern only counts or adds up is free, however many facts that are, and only what it keeps counts. A rule that has to start again gets back what it spent, up to the limit once in all. Only the outer query can set it |
@@ -571,6 +571,9 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   common word is added. A word in 600,000 titles takes 1 s to count, since each text is read. The best ten of those take 1 s and 8 MB.
 - A search reads all texts that an entity has or had under the attribute, not only those with the words.
 - Should a later version know more letters than this one, `reindex` makes the words again.
-- The plan doesn't know how many facts there are, so a query can be slower than it must be.
+- **You needn't put the lines of a query in a good order.** Before a query runs, clot estimates from a few blocks of the index how many facts each line has, and begins with
+  the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
+  0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query
+  with an error, such as a division, keeps its place, and so do the lines that run before it: whether there is an error never depends on how many facts there are.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.

@@ -321,13 +321,18 @@ priv fn scan(s: State, by_entity: bool, prefix: str) -> Scan from { s } needs { 
     guard(s, by_entity, prefix)?
     let .Facts { db } = s.of else { return Scan { s, by_entity, keys: Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: true }, end: .None } }
     keep_asked(s, db, by_entity, prefix)
+    Scan { s, by_entity, keys: in_view(s, db, by_entity, prefix), end: .None }
+}
+
+/// The keys of the facts in view that start with `prefix`, and maybe some of facts that aren't.
+priv fn in_view(s: State, db: view Db, by_entity: bool, prefix: str) -> Merged from { s, db } {
     let tree = if by_entity { BY_ENTITY } else { BY_ATTR }
     // All facts of an attribute, and not its words.
     let r = Reading { k: prefix, at: 0 }
     let of_all: Option<u64> = if by_entity || prefix.is_empty() { .None } else { .Some(next_number(mut r)) }
     let first = if of_all is .Some(a) && r.at == prefix.len() { of_kind(a, s.attrs[a].kind) } else { prefix.clone() }
     let trees: Vec<u64> = if s.t < db.mark.t || s.history { [tree, PAST + tree] } else { [tree] }
-    Scan { s, by_entity, keys: walks(db, trees, 0, first), end: .None }
+    walks(db, trees, 0, first)
 }
 
 /// Goes on with the first key that isn't below `lo`.

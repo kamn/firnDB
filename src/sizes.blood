@@ -1,0 +1,98 @@
+/// About how many facts there are, from a few blocks of the index. Only for the order in which a query looks things up: it
+/// can be wrong, and then the query is slower and its answer is the same.
+namespace clot
+
+/// How many keys in memory are counted one by one.
+const COUNTED: u64 = 1000
+
+/// More than any number of facts: what a part has to refuse, or what can't be read. If the query needs it, it will say so.
+const REFUSED: u64 = 0x400_0000_0000
+
+priv fn block_at(w: RunWalk, l: Link) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let out: Option<std.bytes.Bytes> = .None
+    w.cache.with({ mut c => let _ = c.slots.modify(l.at) { s => if s.hash == l.hash { s.used = true; out = .Some(s.raw.clone()) } } })
+    if move out is .Some(b) { return b }
+    let raw = read_for(w, l)?
+    let rest: Option<std.bytes.Bytes> = .Some(raw.clone())
+    w.cache.with({ mut c => let .Some(x) = std.mem.take(mut rest) else { return }; keep(mut c, l, move x) })
+    raw
+}
+
+/// The keys of a block that start with some prefix: how many, and in a branch where the links of the one before them, of the
+/// first, of one from the middle and of the last are. `one` is the first of them.
+priv struct Span { n: u64, before: u64, first: u64, mid: u64, last: u64, one: str }
+
+/// Goes through the keys without unpacking them, as `look` does. `same` is how much the last one has in common with `prefix`.
+priv fn span_of(b: [u8], prefix: [u8]) -> Option<Span> {
+    if b.len < 2 || b[0] > 1 { return .None }
+    let link: u64 = if b[0] == 1 { 48 } else { 0 }
+    let s = Span { n: 0, before: 0, first: 0, mid: 0, last: 0, one: "" }
+    let (at, same): (u64, u64) = (1, 0)
+    while at < b.len {
+        let .Some(x) = entry_at(b, at) else { return .None }
+        if at == 1 && x.shared > 0 { return .None }
+        at = x.end + link
+        // A key can share less with the last one than they have in common: see `fill_up`.
+        if x.shared <= same {
+            let n = x.shared + std.bytes.common_prefix_len(b[x.rest..x.end], prefix[x.shared..prefix.len])
+            let rest = x.rest + n - x.shared
+            if n < prefix.len && (s.n > 0 || (rest < x.end && b[rest] > prefix[n])) { break }
+            same = n
+            if n == prefix.len && s.n == 0 {
+                let k = std.bytes.Bytes.new()
+                k.push_bytes(prefix[0..x.shared])
+                k.push_bytes(b[x.rest..x.end])
+                s = Span { n: 1, first: x.end, last: x.end, one: k.to_str() ?? "", ..s }
+                continue
+            }
+        }
+        if s.n > 0 { s.n += 1; s.last = x.end; if s.n.popcount() == 1 { s.mid = x.end } } else { s.before = x.end }
+    }
+    .Some(s)
+}
+
+/// About how many keys below `l` start with `prefix`, and one of them.
+priv fn size_below(w: RunWalk, l: Link, prefix: str) -> (u64, str) needs { std.sys.Fs } fails { Error } {
+    let raw = block_at(w, l)?
+    let b = raw.view_of()
+    let .Some(s) = span_of(b, prefix) else { fail bad_block(l) }
+    if b[0] == 0 || s.n + s.before == 0 { return (s.n, s.one) }
+    // The first block of many is like the others. Of a few, the one before can end with some, and the last can have others too.
+    if s.n > 3 { let (n, one) = size_below(w, link_at(b, s.mid), "")?; return (s.n * n, one) }
+    let (sum, one) = if s.before == 0 { (0u64, "") } else { size_below(w, link_at(b, s.before), prefix)? }
+    if s.n > 0 { let (n, k) = size_below(w, link_at(b, s.last), prefix)?; sum += n; if !k.is_empty() { one = k } }
+    if s.n > 1 { sum += (s.n - 1) * size_below(w, link_at(b, s.first), "")?.0 }
+    (sum, one)
+}
+
+/// About how many facts have a key by attribute that starts with `prefix`, and the key of one of them.
+priv fn about(s: State, prefix: str) -> (u64, str) needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return (0, "") }
+    try {
+        guard(s, false, prefix)?
+        let m = in_view(s, db, false, prefix)
+        let (sum, most, one): (u64, u64, str) = (0, 0, "")
+        for w in m.runs {
+            let (n, k) = size_below(w, w.root, w.prefix)?
+            sum += n
+            if n > most { most = n; one = k }
+        }
+        for w in m.sets {
+            let n: u64 = 0
+            let _ = try { w.set.for_each_range(.Included { value: w.prefix.clone() }, .Unbounded, { k =>
+                if !k.starts_with(w.prefix) || n == COUNTED { fail Stop {} }
+                if one.is_empty() { one = k.clone() }
+                n += 1
+            }); false } catch { Stop {} => true }
+            sum += n
+        }
+        (sum, one)
+    } catch { Error.NotHere { .. } | Error.Corrupt { .. } => (REFUSED, ""), e => fail e }
+}
+
+/// About how many entities have the same value of `a`: as many as have one that was found.
+priv fn usual_size(s: State, a: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (n, k) = about(s, of_kind(a, s.attrs[a].kind))?
+    if n < 10 || k.is_empty() { return n }
+    about(s, of_attr(a, .Some(value_in_key(k))))?.0
+}
