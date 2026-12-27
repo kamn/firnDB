@@ -750,11 +750,15 @@ priv fn read_book(mut db: Db) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn sessions_at(f: File, l: Link) -> Vec<Kept> needs { std.sys.Fs } fails { Error } {
+    in_file(f, l)?
     for k in 0..2u64 {
         let b = std.bytes.Bytes.new()
         get_at(f, l.at + k * apart_by(l.len), l.len, mut b)?
         if sum_of(b.view_of()) != l.hash { continue }
-        return try { std.json.decode_bytes<Vec<Kept>>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of sessions can't be read: $e" } }
+        let kept = try { std.json.decode_bytes<Vec<Kept>>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of sessions can't be read: $e" } }
+        let size = file_len(whole_file(f.fd))?
+        for k in kept { for p in k.parts { if p.from > p.to || p.to > size { fail Error.Corrupt { at: l.at, why: "session ${k.name} is not where the list says" } } } }
+        return kept
     }
     fail Error.Corrupt { at: l.at, why: "both lists of the sessions inside are damaged" }
 }

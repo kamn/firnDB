@@ -138,7 +138,7 @@ priv fn half_for(path: str) -> str needs { std.sys.Fs } fails { Error } {
     half
 }
 
-priv fn drop_half(half: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(half)? } catch { std.sys.IoError { .. } => () } }
+priv fn drop_half(half: str) needs { std.sys.Fs } { let _gone = try { std.sys.Fs.remove(half)?; true } catch { std.sys.IoError { .. } => false } }
 
 /// Gives `half`, which is whole and on the disk, its name.
 priv fn put_there(half: str, path: str) needs { std.sys.Fs } fails { Error } {
@@ -241,10 +241,8 @@ priv fn copy_out(path: str, half: str) needs { std.sys.Fs } fails { Error } {
         let .Some(l) = front.book else { fail refused("this is not a part") }
         if !front.part { fail refused("this is not a part") }
         // Who made the file is somebody else, so no number in it is taken for granted.
-        if l.at > size || l.len > size { fail Error.Corrupt { at: 0, why: "the part has no session where it says" } }
         let parts: Vec<Piece> = []
         for k in sessions_at(from, l)? { if k.name == OF_PART { parts = k.parts.clone() } }
-        for p in parts { if p.from > p.to || p.to > size { fail Error.Corrupt { at: l.at, why: "the part has no session where it says" } } }
         let inner = File { fd: x, parts: .Some(parts) }
         let m = best_mark(inner)?
         if m.base is .None || base_of(m).from != DATA || m.end < DATA || m.end > size { fail Error.Corrupt { at: 0, why: "the session in the part says something that can't be" } }

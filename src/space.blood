@@ -109,6 +109,12 @@ priv fn get_at(f: File, at: u64, len: u64, mut b: std.bytes.Bytes) needs { std.s
     }
 }
 
+/// Fails if `l` says that something is behind the end of the file. A file from elsewhere can say anything.
+priv fn in_file(f: File, l: Link) needs { std.sys.Fs } fails { Error } {
+    let size = file_len(whole_file(f.fd))?
+    if l.at > size || l.len > size { fail Error.Corrupt { at: 0, why: "what a mark leads to is not in the file" } }
+}
+
 /// `Full` if that is more than a session inside has, and then nothing was written.
 priv fn put_at(f: File, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
     let .Some(parts) = f.parts else { try { let _ = std.sys.Fs.write_at(f.fd, at, b)? } catch { e => fail Error.Io { what: "$e" } }; return }

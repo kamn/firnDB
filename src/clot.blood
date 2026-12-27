@@ -974,9 +974,10 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
     let apart = s0 is .Some(x) && s1 is .Some(y) && base_of(x).from != base_of(y).from
     for _i in 0..db.back { best = mark_before(file_of(db), best)? }
     if size < best.end { fail Error.Corrupt { at: size, why: "the file ends before transaction ${best.t} does" } }
+    if base_of(best).from > best.end { fail Error.Corrupt { at: 0, why: "the log ends before it begins" } }
+    if best.part != (how == .Part) { fail refused(if best.part { "this is a part: open it with open_part, or bring it back with take_back" } else { "this is not a part" }) }
     if best.base is .Some(_) && db.under.is_empty() { fail Error.Corrupt { at: 0, why: "this is a session: open it with open_session and what it began on, or merge it" } }
     if best.base is .None && !db.under.is_empty() { fail Error.Corrupt { at: 0, why: "this is a database and not a session" } }
-    if best.part != (how == .Part) { fail refused(if best.part { "this is a part: open it with open_part, or bring it back with take_back" } else { "this is not a part" }) }
     // What comes behind the last mark is nobody's yet, and only the writer may cut it off.
     if how == .Look { size = best.end }
     db.mark = Mark { foot: best.foot, list: best.list, ..origin(best) }
@@ -1092,6 +1093,7 @@ priv fn Db.replay(mut db: Db, last: Mark, mut stuck: bool) -> Mark needs { std.s
 }
 
 priv fn read_foot(fd: File, l: Link) -> Foot needs { std.sys.Fs } fails { Error } {
+    in_file(fd, l)?
     let b = std.bytes.Bytes.new()
     get_at(fd, l.at, l.len, mut b)?
     if sum_of(b.view_of()) != l.hash { fail Error.Corrupt { at: l.at, why: "the list of indexes is damaged" } }
