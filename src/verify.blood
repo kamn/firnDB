@@ -189,6 +189,7 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
             top = std.num.max(top, d.e)
             count_in(mut sum, d.e, d.a, d.v, t, i, d.add)
         }
+        top = std.num.max(top, top_erased(tx))
         if older is .Some(o) && o.t == t { known = o.hash == m.hash && o.end >= m.end }
         if t == db.covered && whole {
             let l = db.mark.foot

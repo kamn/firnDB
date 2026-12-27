@@ -73,6 +73,13 @@ priv enum Cmd {
         @cli.Command(value_name: "N", help: "At most so many transactions, 1000 if not given") limit: Option<u64>,
         @cli.Command(value_name: "SECONDS", help: "If there is nothing yet, wait up to so long for it") wait: Option<u64>,
     },
+    @cli.Command(help: "Take entities out of all history, for good")
+    Erase {
+        @cli.Command(positional: true) file: str,
+        @cli.Command(positional: true, help: "Their numbers") entities: Vec<u64>,
+        @cli.Command(value_name: "NAME", help: "Only what they have or had under this attribute") attribute: Option<str>,
+        @cli.Command(help: "Do it. Nothing brings it back") yes: bool,
+    },
     @cli.Command(help: "Repair damaged indexes from the log")
     Reindex { @cli.Command(positional: true) file: str },
     @cli.Command(help: "Begin a session on what --on names")
@@ -251,13 +258,23 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             let all: Vec<firn.Cell> = []
             for c in found {
                 lines.push("transaction ${c.t} ${firn.Cell.Instant { ms: c.at }}")
+                if c.erased is .Some(ms) { lines.push("  something was erased here at ${firn.Cell.Instant { ms }}") }
                 for a in c.attrs { lines.push("  attribute ${a.text()}") }
                 for x in c.changes { lines.push("  ${op_text(if x.add { .Add { e: x.e, attr: x.attr.clone(), v: x.v.clone() } } else { .Del { e: x.e, attr: x.attr.clone(), v: x.v.clone() } })}") }
-                all.push(map([("t", number(c.t)), ("at", .Instant { ms: c.at }), ("attributes", .List { items: c.attrs.map { a => word(a.text()) } }),
+                all.push(map([("t", number(c.t)), ("at", .Instant { ms: c.at }), ("erased", if c.erased is .Some(ms) { .Instant { ms } } else { .Nil }), ("attributes", .List { items: c.attrs.map { a => word(a.text()) } }),
                     ("changes", .List { items: c.changes.map { x => map([("e", number(x.e)), ("attr", word(x.attr)), ("v", firn.Cell.of(x.v)), ("add", .Bool { b: x.add })]) } })]))
             }
             lines.push("next $next")
             Said { text: std.text.join(lines, "\n"), data: map([("changes", .List { items: all }), ("next", word(next))]) }
+        },
+        .Erase { file, entities, attribute, yes } => {
+            if !on.is_empty() { fail refused("erase in the database itself, after its sessions were merged") }
+            if !yes { fail refused("nothing brings back what is erased, and sessions that weren't merged may not fit any more. If you are sure, add --yes") }
+            let gone = erased(file, entities, if attribute is .Some(x) { x.strip_prefix(":") ?? x } else { "" })?
+            Said {
+                text: "erased ${gone.facts} facts from ${gone.transactions} transactions of $file. Backups, sessions and parts can still have them",
+                data: map([("facts", number(gone.facts)), ("transactions", number(gone.transactions))]),
+            }
         },
         .Reindex { file } => {
             if on.is_empty() { firn.Db.reindex(file)? } else { firn.Db.reindex_session(below(on, file)?, file)? }
@@ -394,6 +411,11 @@ priv fn unkept(file: str, why: str) needs { std.sys.Stdio } { std.sys.Stdio.epri
 priv fn opened(on: Vec<str>, path: str, make: bool) -> firn.Db needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
     for _i in 0..100u64 { try { return once(on, path, make)? } catch { firn.Error.Locked => std.sys.Clock.sleep(std.time.millis(50)), e => fail e } }
     once(on, path, make)?
+}
+
+priv fn erased(file: str, who: Vec<u64>, attr: str) -> firn.Erased needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    for _i in 0..100u64 { try { return firn.Db.erase(file, who, attr)? } catch { firn.Error.Locked => std.sys.Clock.sleep(std.time.millis(50)), e => fail e } }
+    firn.Db.erase(file, who, attr)?
 }
 
 priv fn once(on: Vec<str>, path: str, make: bool) -> firn.Db needs { std.sys.Fs } fails { firn.Error } {

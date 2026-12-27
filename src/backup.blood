@@ -110,9 +110,9 @@ priv fn anew(half: str, on: Vec<str>, limits: Limits) needs { std.sys.Fs } fails
 pub struct Change { pub e: u64, pub attr: str, pub v: Value, pub add: bool }
 
 /// A transaction, for who follows the database from outside. `at` is its time in milliseconds since 1970, and `attrs` the attributes that it declared.
-/// `root` is the hash of all history up to it.
+/// `root` is the hash of all history up to it, and `erased` is when `erase` last took something out of it.
 @derive(Eq, Show)
-pub struct Commit { pub t: u64, pub at: i64, pub root: str, pub attrs: Vec<Attr>, pub changes: Vec<Change> }
+pub struct Commit { pub t: u64, pub at: i64, pub root: str, pub attrs: Vec<Attr>, pub changes: Vec<Change>, pub erased: Option<i64> = .None }
 
 /// What came after transaction `after`, in order, and at most `most` transactions of it. With 0 it begins with the first one.
 ///
@@ -125,7 +125,7 @@ pub fn Db.changes(db: Db, after: u64, root: str = "", most: u64 = 1000) -> Vec<C
     let names = db.schemas[db.schemas.len() - 1].attrs.map { a => a.name.clone() }
     for t in after + 1..std.num.min(db.mark.t, after.saturating_add(most)) + 1 {
         let .Some(tx) = db.tx(t)? else { break }
-        out.push(Commit { t, at: tx.at, root: root_at(db, t)?, attrs: tx.attrs.clone(), changes: tx.datoms.map { d => Change { e: d.e, attr: names[d.a].clone(), v: d.v.clone(), add: d.add } } })
+        out.push(Commit { t, at: tx.at, root: root_at(db, t)?, attrs: tx.attrs.clone(), changes: tx.datoms.map { d => Change { e: d.e, attr: names[d.a].clone(), v: d.v.clone(), add: d.add } }, erased: if tx.erased is .Some(x) { .Some(x.at) } else { .None } })
     }
     out
 }

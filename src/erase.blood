@@ -1,0 +1,163 @@
+/// Takes facts out of all history, for good.
+///
+/// Each frame of the log has the hash of the one before, so nothing can be taken out in place. A new file gets each transaction without the erased
+/// facts, with its number and its time. Then its indexes are made from its log, as `reindex` does, and it takes the place of the old file in one step.
+namespace firn
+
+/// Something was erased from this transaction, last at `at` (milliseconds since 1970).
+@derive(std.Json, Eq, Show, Copy)
+pub struct Erasure {
+    pub at: i64,
+    /// The highest entity then. Its number isn't given to another one, although nothing here has it any more.
+    @std.Json(omit_empty)
+    priv top: Option<u64> = .None,
+}
+
+/// The highest entity that there was, by what `erase` left in `tx`.
+priv fn top_erased(tx: Tx) -> u64 { if tx.erased is .Some(x) { x.top ?? 0 } else { 0 } }
+
+/// How many facts went, and from how many transactions.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Erased { pub facts: u64, pub transactions: u64 }
+
+/// What goes. `values` and `words` are what the facts had, for the lists of what was read.
+priv struct Doomed { a: Option<u64>, values: Set<str>, words: Set<str>, at: i64, top: u64 }
+
+/// Erases the entities `ents` from the whole history: all that was ever true of them, or only what they had under `attr`. Nothing brings it back.
+///
+/// The transactions stay, with their numbers and times, and `Tx.erased` says when something was taken out. `root` changes. A session that began after
+/// the first of these transactions doesn't fit any more: merge it first. What is outside of this file, such as backups, sessions and parts, isn't changed.
+///
+/// `Rejected` if a rule would be broken, if something still points to one of `ents`, or if there is nothing to erase. Then nothing was changed. Nobody else may
+/// have the file open to write it. Who reads it sees the old one until `refresh`.
+pub fn Db.erase(path: str, ents: [u64], attr: str = "") -> Erased needs { std.sys.Clock, std.sys.Fs } fails { Error } { erase_with(path, ents, attr, Limits {})? }
+
+priv fn erase_with(path: str, ents: [u64], attr: str, limits: Limits) -> Erased needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    // The file itself gets the new name, and not a link to it.
+    let (file, mode) = try { let x = std.sys.Fs.resolve(path)?; let s = std.sys.Fs.stat(x)?; (x, s.mode.to_u32() & 0o777) } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" } }
+    // It has the lock until the new file is there.
+    let db = start(file, false, limits)?
+    defer Db.close(move db)
+    if !db.kept.is_empty() { fail refused("there are sessions inside: ${std.text.join(db.kept.map { k => k.name.clone() }, ", ")}. Merge them and drop them, or split them off") }
+    let who: Set<u64> = Set.new()
+    for e in ents { let _ = who.insert(e) }
+    let a: Option<u64> = if attr.is_empty() { .None } else { db.now().attr_id(attr) }
+    if !attr.is_empty() && a is .None { fail refused(":$attr is not in the schema") }
+    if a is .None { still_pointed_to(db, who)? }
+    let x = Doomed { a, values: Set.new(), words: Set.new(), at: std.sys.Clock.wall().ns / 1_000_000, top: db.top }
+    let gone = Erased { facts: 0, transactions: 0 }
+    for t in 1..db.mark.t + 1 { if db.tx(t)? is .Some(tx) { let n = doom(mut x, who, tx, false); gone.facts += n } }
+    if x.values.len() == 0 { fail refused("there is nothing to erase") }
+    let half = "$file.part"
+    errdefer drop_half(half)
+    write_without(db, x, who, half, mode, mut gone)?
+    reindex_with(half, limits)?
+    {
+        let new = start(half, false, limits)?
+        defer Db.close(move new)
+        if new.verify()?.get_cloned(0) is .Some(d) { fail Error.Corrupt { at: d.at, why: "the new file isn't right, and the old one stays: ${d.why}" } }
+        let before = db.now().check_all()?
+        let broken = new.now().check_all()?.filter({ b => !before.contains(b) }).map { b => Broken { e: b.e, attr: b.attr.clone(), why: b.why.clone() } }
+        if !broken.is_empty() { fail Error.Rejected { broken } }
+    }
+    put_there(half, file)?
+    gone
+}
+
+/// What is true now must not point to nothing.
+priv fn still_pointed_to(db: Db, who: Set<u64>) needs { std.sys.Fs } fails { Error } {
+    let s = db.now()
+    let broken: Vec<Broken> = []
+    for a in s.attrs { if a.kind == .Ref { for e in who.items_view() { for x in s.find(a.name, .Ref { e })? {
+        if !who.contains(x) { broken.push(Broken { e: x, attr: a.name.clone(), why: "it points to entity $e: take that out first" }) }
+    } } } }
+    if !broken.is_empty() { fail Error.Rejected { broken } }
+}
+
+/// The numbers that the entities `who` have in a session that was merged, by what the merge says.
+priv fn who_inside(who: Set<u64>, born: Vec<Born>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in who.items_view() { let _ = out.insert(e) }
+    for b in born { if b.session != b.main { let _ = out.remove(b.session) } }
+    for b in born { if who.contains(b.main) { let _ = out.insert(b.session) } }
+    out
+}
+
+// ponytail: in the record of a merge all of the entity goes, also if only one attribute was asked for: the attributes there have the numbers of the session.
+priv fn is_doomed(x: Doomed, who: Set<u64>, d: Datom, inside: bool) -> bool { who.contains(d.e) && (inside || x.a is .None || x.a == .Some(d.a)) }
+
+/// Keeps what the facts that go from `tx` have, and gives how many began there.
+priv fn doom(mut x: Doomed, who: Set<u64>, tx: Tx, inside: bool) -> u64 {
+    let n: u64 = 0
+    for d in tx.datoms { if is_doomed(x, who, d, inside) {
+        if d.add { n += 1 }
+        let _ = x.values.insert(of_attr(0, .Some(d.v.clone())))
+        if d.v is .Text { s } { for w in words_of(s) { let _ = x.words.insert(w.clone()) } }
+    } }
+    if tx.merged is .Some(m) { let there = who_inside(who, m.born); for y in m.steps { let _ = doom(mut x, there, y, true) } }
+    n
+}
+
+/// Whether a question has a value in it that goes, or asks for one of who goes.
+priv fn tells(x: Doomed, who: Set<u64>, r: Read) -> bool {
+    if r.v is .None && r.word is .None { return false }
+    if r.e is .Some(e) && who.contains(e) { return true }
+    (r.v is .Some(v) && x.values.contains(of_attr(0, .Some(v.clone())))) || (r.word is .Some(w) && x.words.contains(w))
+}
+
+/// `tx` without what goes, or nothing if it stays as it is.
+priv fn spared(x: Doomed, who: Set<u64>, tx: Tx, inside: bool) -> Option<Tx> {
+    let datoms = tx.datoms.filter({ d => !is_doomed(x, who, d, inside) }).map { d => Datom { e: d.e, a: d.a, v: d.v.clone(), add: d.add } }
+    let changed = datoms.len() != tx.datoms.len()
+    let merged = tx.merged.clone()
+    if tx.merged is .Some(m) {
+        let there = who_inside(who, m.born)
+        let steps: Vec<Tx> = []
+        for y in m.steps { if spared(x, there, y, true) is .Some(z) { changed = true; steps.push(z.clone()) } else { steps.push(y.clone()) } }
+        merged = .Some(FromSession { base: m.base, from: m.from, to: m.to, root: m.root, born: m.born.clone(), steps })
+    }
+    let read = tx.read.clone()
+    if tx.read is .Some(r) {
+        let (all, here) = (r.all.filter({ q => !tells(x, who, q) }).map { q => q.clone() }, r.here.filter({ q => !tells(x, who, q) }).map { q => q.clone() })
+        if all.len() != r.all.len() || here.len() != r.here.len() { changed = true; read = .Some(Reads { all, here, who: r.who.clone() }) }
+    }
+    if !changed { return .None }
+    .Some(Tx { t: tx.t, at: tx.at, attrs: tx.attrs.clone(), datoms, merged, read, erased: .Some(Erasure { at: x.at, top: if inside { .None } else { .Some(x.top) } }) })
+}
+
+/// Writes the log of `db` without what goes to `path`, and no indexes. What stays before the first change is the same to the last byte.
+priv fn write_without(db: Db, x: Doomed, who: Set<u64>, path: str, mode: u32, mut gone: Erased) needs { std.sys.Fs } fails { Error } {
+    try {
+        // What a crash left there can have other rights.
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let to = if mode == 0 { std.sys.Fs.open(path, .ReadWriteCreate)? } else { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, mode)? }
+        defer std.sys.Fs.close_quiet(move to)
+        let last = genesis(false)
+        put_at(whole_file(to), 0, new_file(last).view_of())?
+        let (b, from) = (std.bytes.Bytes.new(), DATA)
+        for t in 1..db.mark.t + 1 {
+            let .Some(tx) = db.tx(t)? else { break }
+            let new = spared(x, who, tx, false)
+            if new is .Some(_) { gone.transactions += 1 }
+            let f = if new is .Some(y) { frame(last.hash, y, false) } else if db.mark.old { frame(last.hash, tx, false) } else { frame_on(db, t, last.hash)? }
+            b.push_bytes(f.view_of())
+            last = Mark { t, end: last.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..last }
+            if b.len() > 1_000_000 || t == db.mark.t { put_at(whole_file(to), from, b.view_of())?; from = last.end; b.clear() }
+        }
+        put_at(whole_file(to), 0, new_file(last).view_of())?
+        flushed(to)?
+    } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
+}
+
+/// The frame of transaction `t` as it is, but behind one with the hash `prev`.
+priv fn frame_on(db: Db, t: u64, prev: [u8; 32]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let s = spot_of(db, t)?
+    let (was, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    get_at(file_of(db), s.from, s.len, mut was)?
+    b.push_bytes(was.view_of()[0..8])
+    b.push_bytes(prev)
+    b.push_bytes(was.view_of()[40..s.len - 32])
+    let h = std.hash.blake3(b.view_of())
+    b.push_bytes(h)
+    b
+}

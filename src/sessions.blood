@@ -421,7 +421,7 @@ priv fn record_of(session: Db, plan: MergePlan) -> FromSession needs { std.sys.F
 /// Whether `m` has the first step of `session` that isn't known to be merged, `x`: then it is of another copy of this session, one that went
 /// further or another way. One that caught up has the steps before that inside a step.
 priv fn of_a_copy(m: FromSession, base: u64, x: Tx) -> bool {
-    (m.base == base && m.steps.any { y => y == x }) || (m.steps.any { y => y.merged is .Some(n) && of_a_copy(n, base, x) })
+    (m.base == base && m.steps.any { y => y == x || (y.erased is .Some(_) && y.t == x.t && y.at == x.at) }) || (m.steps.any { y => y.merged is .Some(n) && of_a_copy(n, base, x) })
 }
 
 /// The first transaction of `session` that was not merged into `db`, and the numbers that its entities got there. The hash in a merge covers all steps before it, so

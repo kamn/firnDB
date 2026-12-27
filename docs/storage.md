@@ -102,6 +102,19 @@ fn follow() needs { std.sys.Fs } fails { firn.Error } {
 - If a writer died in the middle of saving, the first one who opens the file, to read too, decides if that transaction is there. All others see the same.
 - A reader can't change or `verify` anything. For a session give what it began on as the second argument. What a reader asks there isn't in `plan.outdated`.
 
+## Erasing for good
+
+A fact that is taken out is still in the history. `Db.erase("team.firn", [7])` takes all that was ever true of entity 7 out of the history too, and `Db.erase("team.firn", [7], "user/email")`
+only what it had under one attribute. Nothing brings it back.
+
+- **It is one step.** A new file is written beside the old one, checked as `verify` does, and then takes its place. After a crash it is the old one or the new one. The file has to be closed.
+- **The transactions stay**, with their numbers and times. `db.tx(t)` has `erased` where something went, and says when but not what. The number of the entity isn't given again.
+- It also goes from the records of merges, and from the lists of what sessions had read. There the whole entity goes, also if you asked for one attribute.
+- **Refused, with nothing changed**, if a rule would be broken, or something still points to the entity: take that out first. Sessions inside have to be merged and dropped, or split off.
+- **`root()` changes.** So merge your sessions first: one that began after the first erased fact doesn't fit any more. Who follows `changes` is told that this isn't the same history, and begins again.
+- **Other files still have it**: backups, sessions, parts, exports. And in texts of others, only you know who is meant. The bytes of the old file are free on the disk, but the disk may keep
+  them until something else is written there.
+
 ## Tests
 
 `blood test` takes about a minute. It cuts the power before and after each write and flush (also while recovering),
@@ -111,5 +124,5 @@ each commit writes a run. Random queries, over facts and rows, with rules, `not`
 that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
 Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts. Sessions that go in and out of the file are compared with ones that never do. Parts are asked the same as the whole database, and may only say the same or that they don't know.
 
-`python3 tools/crash.py path/to/firn 60` does the same with a real file: it kills the command at random moments while it saves, merges and backs up, some 60 times a second, reads the file meanwhile, and looks for what
+`python3 tools/crash.py path/to/firn 60` does the same with a real file: it kills the command at random moments while it saves, merges, erases and backs up, some 60 times a second, reads the file meanwhile, and looks for what
 was said to be saved. The system still has the bytes then, so this isn't about the power.

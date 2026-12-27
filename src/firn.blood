@@ -147,6 +147,9 @@ pub struct Tx {
     /// In a session: what was read before it, for its merge. Older versions skip it.
     @std.Json(omit_empty)
     pub read: Option<Reads> = .None,
+    /// If `erase` took something out of it.
+    @std.Json(omit_empty)
+    pub erased: Option<Erasure> = .None,
 }
 
 @derive(Eq, Show)
@@ -480,6 +483,7 @@ priv fn Db.settle(mut db: Db, tx: Tx, ended: Vec<Ended>, next: Mark) {
         // About as long as it is in JSON. The frame can be much shorter than what it brings into memory.
         db.tail.bytes += 50 + (match d.v { .Text { s } => s.len(), .Bytes { b } => b.hex.len(), _ => 0 })
     }
+    db.top = std.num.max(db.top, top_erased(tx))
     db.at = tx.at
     let _ = db.tail.txs.insert(spot_key(Spot { t: tx.t, at: tx.at, from: db.mark.end, len: next.end - db.mark.end, hash: four(next.hash) }))
     db.mark = next.clone()
@@ -949,6 +953,8 @@ priv fn start_as(path: str, how: How, limits: Limits, move under: Vec<Db>, base:
             std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked,
             e => fail Error.Io { what: "$e" },
         }
+        // Another file can have taken this place before the lock was there, and nobody would find what is written here.
+        if !(try { std.sys.Fs.stat_fd(db.fd)?.file_id() == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { std.sys.IoError { .. } => false }) { fail Error.Locked }
     }
     recover(mut db, path, how, base)?
     db

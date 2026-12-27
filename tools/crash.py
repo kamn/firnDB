@@ -11,7 +11,7 @@ FIRN = os.path.abspath(sys.argv[1])
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 60
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
 ATTRS = "[{:name :batch, :kind :int} {:name :size, :kind :int} {:name :text, :kind :text}]"
-total = dict(kills=0, died=0, saved=0, kept=0, merged=0, copied=0, checks=0, read=0)
+total = dict(kills=0, died=0, saved=0, kept=0, merged=0, copied=0, checks=0, read=0, erased=0)
 wrong, lock = [], threading.Lock()
 
 
@@ -124,6 +124,32 @@ def work(me, until):
                     with lock:
                         total["copied"] += 1
                         total["checks"] += 1
+                if step % 6 == 5:
+                    # One goes for good, and may be killed, while others save. A save into the file that was replaced would be lost.
+                    gone = r.choice(sorted(must))
+                    who = json.loads(firn("query", main, f"[:find [?e ...] :where [?e :batch {gone}]]", "--json"))
+                    if len(who) < 500:
+                        more = [n_batch + 1, n_batch + 2, n_batch + 3]
+                        n_batch += 3
+                        failed = []
+
+                        def save(b):
+                            try:
+                                firn("add", main, f'[{{:db/id "h", :batch {b}, :size 1}} {{:db/id "e", :batch {b}, :text "s"}}]')
+                            except AssertionError as e:
+                                failed.append(e)
+                        savers = [threading.Thread(target=save, args=(b,)) for b in more]
+                        for s in savers: s.start()
+                        done, _ = killed(r.choice([r.uniform(0, 0.15), 60]), "erase", main, *map(str, who), "--yes")
+                        for s in savers: s.join()
+                        assert not failed, failed[0]
+                        there = batches(main)
+                        assert there - {gone} == (must | set(more)) - {gone}, f"after an erase {sorted((must | set(more)) ^ there)} differ, and {gone} should go"
+                        assert not done or gone not in there, "what was said to be erased is there"
+                        firn("check", main)
+                        must = there
+                        with lock:
+                            total["erased"] += gone not in there
                 if step % 15 == 14:
                     # Work in a session, and a merge that is killed. Then the merge once more.
                     name = os.path.join(d, f"{round_}-{step}.firn")

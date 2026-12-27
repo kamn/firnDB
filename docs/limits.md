@@ -33,5 +33,5 @@
   `(min ?x)` begins at the end of the index where the answer is, and stops when it has enough. With 300,000 entities the 10 last ones take 0.1 ms (95 ms if all are read), and 1% of a
   number's range 1 ms (64 ms). It works for whole numbers, instants and texts, in any order of the lines. Decimals aren't in the order of their size in the index, so all of them are read, as they
   are for the first or last ones if a line can end the query with an error. If the rows that fit are rare, firnDB gives up after a while and goes the usual way.
-- Nothing can be erased, which matters for personal data.
+- `erase` writes the whole file again: 3.5 s and 140 MB of memory with 900,000 facts. Nobody else can write it meanwhile. See [Erasing for good](storage.md#erasing-for-good).
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.

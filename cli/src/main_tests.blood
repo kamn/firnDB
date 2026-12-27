@@ -43,6 +43,12 @@ test "commands on a database" { provide { std.sys.MemFs, std.sys.Clock.Test, std
     assert sh("show|/t.firn|1|--as-of|9") == "firn: there is no transaction 9: the last one is 3 [1]"
     assert sh("show|/t.firn|1|--as-of|soon").starts_with("firn: soon is not a transaction")
     assert sh("check|/t.firn") == "no damage in 3 transactions"
+    std.sys.Fs.write("/e.firn", std.sys.Fs.read("/t.firn")?)?
+    assert sh("erase|/e.firn|1|2").contains("add --yes") && sh("query|/e.firn|[:find (count ?e) . :where [?e :name]]") == "2"
+    assert sh("erase|/e.firn|1|--yes") == "firn: entity 2, of: it points to entity 1: take that out first [1]"
+    assert sh("erase|/e.firn|2|--attribute|:budget|--yes").starts_with("erased 1 facts from 1 transactions of /e.firn")
+    assert sh("--json|erase|/e.firn|1|2|--yes") == "{\"facts\":5,\"transactions\":2}"
+    assert sh("changes|/e.firn|--after|2").contains("something was erased here at #inst") && sh("check|/e.firn") == "no damage in 3 transactions"
     // A database doesn't get a file with what was asked.
     assert !std.sys.Fs.exists("/t.firn.asked")?
     // With more facts than stay in memory, only `check` reads the old ones.

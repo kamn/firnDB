@@ -1,0 +1,218 @@
+/// What `erase` leaves is compared with a model that never had the facts.
+namespace firn
+
+/// The log as it should be: written here once more, and simpler.
+priv fn log_without(log: Vec<Tx>, new: Db, who: u64, a: Option<u64>) -> Vec<Tx> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Tx> = []
+    for tx in log {
+        let keep: Vec<Datom> = []
+        for d in tx.datoms { if d.e != who || (a is .Some(x) && d.a != x) { keep.push(d.clone()) } }
+        let y = tx.clone()
+        if keep.len() < tx.datoms.len() { y.erased = if new.tx(tx.t)? is .Some(z) { z.erased } else { .None } }
+        y.datoms = move keep
+        out.push(move y)
+    }
+    out
+}
+
+priv fn models_of(log: Vec<Tx>) -> Vec<Model> {
+    let m = empty_model()
+    let was: Vec<Model> = [m.clone()]
+    for tx in log { if replay_one(mut m, tx) { was.push(m.clone()) } }
+    was
+}
+
+priv fn erase_trial(mut t: std.Tape, mut done: Vec<u64>) -> bool needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error } {
+    let l = Limits { facts: [1u64, 3, 8, 1000][t.pick(4)], cache: [0u64, 1200, 20000][t.pick(3)], block: [1u64, 100, 300][t.pick(3)], merge: [1u64, 400, 100_000][t.pick(3)] }
+    let old_format = t.pick(6) == 0
+    if old_format { std.sys.Fs.write("/r.firn", new_file(genesis(true)).view_of().to_vec()) ?? () }
+    let log: Vec<Tx> = []
+    {
+        let db = start("/r.firn", !old_format, l)?
+        defer Db.close(move db)
+        // Without rules more is taken, and with them more can't be erased.
+        let _ = db.declare(if t.bool() { schema() } else { schema().map { x => Attr { name: x.name.clone(), kind: x.kind, many: x.many, unique: x.unique, fulltext: x.kind == .Text && !old_format } } })?
+        for _i in 0..5 + t.pick(30) {
+            let ops = if t.pick(3) == 0 { user(1 + t.pick(5), ["ana", "bo", "cy"][t.pick(3)]) } else { [] }
+            for _j in 0..1 + t.pick(3) { ops.push(random_op(mut t)) }
+            let _taken = try { let _ = db.transact(ops)?; true } catch { Error.Rejected { .. } => false, e => fail e }
+        }
+        let _ = db.transact([add(9, "flag", .Bool { b: true })])?
+        for i in 1..db.t() + 1 { if db.tx(i)? is .Some(x) { log.push(x.clone()) } }
+    }
+    for _round in 0..3u64 {
+        let who = 1 + t.pick(5)
+        let attr = ["", "", "user/email", "task/tag", "task/owner"][t.pick(5)]
+        let before = std.sys.Fs.read("/r.firn") ?? []
+        let said = try { let _ = erase_with("/r.firn", [who], attr, l)?; "" } catch { Error.Rejected { broken } => broken[0].why.clone(), e => fail e }
+        if !said.is_empty() {
+            done[if said.starts_with("there is nothing") { 0 } else { 1 }] += 1
+            if (std.sys.Fs.read("/r.firn") ?? []) != before { std.test.fail_msg("refused and changed"); return false }
+            continue
+        }
+        done[2] += 1
+        let db = start("/r.firn", false, l)?
+        defer Db.close(move db)
+        log = log_without(log, db, who, if attr.is_empty() { .None } else { db.now().attr_id(attr) })?
+        let was = models_of(log)
+        if was.len() != log.len() + 1 { std.test.fail_msg("the model doesn't take the log"); return false }
+        let wrong = unlike(db, was[was.len() - 1], was, log)?
+        if wrong.is_empty() && !db.verify()?.is_empty() { wrong = "damage" }
+        if !wrong.is_empty() { std.test.fail_msg("without $who $attr: $wrong"); return false }
+        // It goes on as any other database.
+        let _taken = try { let _ = db.transact([random_op(mut t), add(9, "task/percent", int(t.pick(90).to_i64()))])?; true } catch { Error.Rejected { .. } => false, e => fail e }
+        if db.t() > log.len() && db.tx(db.t())? is .Some(x) { log.push(x.clone()) }
+    }
+    true
+}
+
+test "random facts are erased as if they had never been there" {
+    let done: Vec<u64> = [0, 0, 0]
+    let proof = verify.check(name: "erase", seed: 5, trials: 600) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } { try { erase_trial(mut t, mut done)? } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } } }
+    }
+    proof.assert_ok()
+    assert done[0] > 30 && done[1] > 15 && done[2] > 500
+}
+
+/// Whether `text` is anywhere in the file: in its bytes, or in a transaction.
+priv fn is_in(path: str, text: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let db = Db.open_to_read(path)?
+    defer Db.close(move db)
+    for t in 1..db.t() + 1 { if db.tx(t)? is .Some(x) && std.json.encode<Tx>(x).contains(text) { return true } }
+    let b = std.sys.Fs.read(path) ?? []
+    let want: [u8] = text
+    for i in 0..b.len() { if b[i] == want[0] && b.view_of()[i..b.len()].starts_with(want) { return true } }
+    false
+}
+
+priv fn nowhere() needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error } {
+    {
+        let db = Db.create("/a.firn")?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "name", kind: .Text, unique: true }, Attr { name: "about", kind: .Text, fulltext: true }, Attr { name: "knows", kind: .Ref }])?
+        let _ = db.transact([add(1, "name", text("Ana")), add(1, "about", text("likes tea"))])?
+    }
+    // Both begin before the other one is merged.
+    for path in ["/s.firn", "/s2.firn"] { Db.close(move Db.start_session(["/a.firn"], path)?) }
+    for (path, name) in [("/s.firn", "Zebedee"), ("/s2.firn", "Yolanda")] {
+        let s = Db.open_session(["/a.firn"], path)?
+        defer Db.close(move s)
+        // A number that is somebody else in the main database when it is merged.
+        let _ = s.transact([add(2, "name", text("${name}first")), add(2, "about", text("private$name"))])?
+        assert s.now().find("name", text("${name}first"))? == [2]
+        let _ = s.now().q("[:find ?e :where [(fulltext $ :about \"private$name\") [[?e]]]]", [])?
+        let _ = s.transact([add(2, "name", text(name)), add(1, "about", text("likes coffee"))])?
+        let db = Db.open("/a.firn")?
+        defer Db.close(move db)
+        let plan = db.preview(mut s)?
+        for c in mut plan.clashes { c.pick = .Some(.Session) }
+        let _ = db.merge(mut s, plan)?
+    }
+    for x in ["Zebedee", "Zebedeefirst", "Yolandafirst", "privateyolanda"] { assert is_in("/a.firn", x)? }
+    // The second one got the number 3.
+    assert Db.erase("/a.firn", [3])?.facts == 2
+    for x in ["Yolanda", "privateyolanda"] { assert !is_in("/a.firn", x)? }
+    for x in ["Zebedee", "Zebedeefirst", "privatezebedee"] { assert is_in("/a.firn", x)? }
+    {
+        let db = Db.open("/a.firn")?
+        defer Db.close(move db)
+        assert db.verify()?.is_empty() && db.now().facts(3)?.is_empty() && db.fresh() == 4
+        assert db.tx(4)? is .Some(x) && x.erased is .Some(_) && x.merged is .Some(m) && m.steps.len() == 2 && m.steps[0].datoms.is_empty() && m.steps[1].datoms.len() == 2
+        assert db.tx(3)? is .Some(y) && y.erased is .None
+        // The session began before the first change, and is known although its steps aren't whole any more.
+        let s = Db.open_session(["/a.firn"], "/s2.firn")?
+        defer Db.close(move s)
+        let plan = db.preview(mut s)?
+        assert plan.from > plan.to && plan.ops.is_empty()
+    }
+    // Its number isn't given again, also after the indexes were made from the log.
+    Db.reindex("/a.firn")?
+    { let db = Db.open("/a.firn")?; defer Db.close(move db); assert db.fresh() == 4 }
+    assert Db.erase("/a.firn", [1], "about")?.facts == 2
+    assert !is_in("/a.firn", "likes tea")? && is_in("/a.firn", "Ana")?
+    // Now all sessions began on something else.
+    assert (try { Db.close(move Db.open_session(["/a.firn"], "/s2.firn")?); "" } catch { e => "$e" }).contains("didn't begin on this database")
+}
+
+test "what is erased is in no merge, in no list of what was read, and in no word" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    assert (try { nowhere()?; "" } catch { Error.Io { what } => what, Error.Query { why, .. } => why, Error.Rejected { broken } => broken[0].why.clone(), Error.Corrupt { why, .. } => why, Error.Locked | Error.Exists | Error.Moved | Error.Outdated | Error.Poisoned | Error.CommitUnknown { .. } | Error.Full { .. } | Error.NotHere { .. } => "other" }) == ""
+} }
+
+test "a copy of a merged session that went another way is still refused after its steps were erased" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    { let db = Db.create("/a.firn")?; defer Db.close(move db); ana_and_ben(mut db)? }
+    {
+        let s = Db.start_session(["/a.firn"], "/s.firn")?
+        defer Db.close(move s)
+        let _ = s.transact([add(3, "name", text("Cid"))])?
+    }
+    std.sys.Fs.write("/copy.firn", std.sys.Fs.read("/s.firn")?)?
+    for (path, city) in [("/s.firn", "Bonn"), ("/copy.firn", "Rome")] {
+        let s = Db.open_session(["/a.firn"], path)?
+        defer Db.close(move s)
+        let _ = s.transact([add(3, "city", text(city))])?
+        let db = Db.open("/a.firn")?
+        defer Db.close(move db)
+        let said = try { let p = db.preview(mut s)?; let _ = db.merge(mut s, p)?; "" } catch { e => "$e" }
+        assert said.contains("another copy") == (city == "Rome")
+    }
+    let _ = Db.erase("/a.firn", [3])?
+    let s = Db.open_session(["/a.firn"], "/copy.firn")?
+    defer Db.close(move s)
+    let db = Db.open("/a.firn")?
+    defer Db.close(move db)
+    assert (try { let _ = db.preview(mut s)?; "" } catch { e => "$e" }).contains("another copy")
+} }
+
+test "erase refuses what would leave something wrong, and readers go on" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    {
+        let db = Db.create("/a.firn")?
+        defer Db.close(move db)
+        ana_and_ben(mut db)?
+        let _ = db.transact([add(1, "knows", .Ref { e: 2 })])?
+        assert (try { let _ = Db.erase("/a.firn", [2])?; "" } catch { e => "$e" }) == "Error.Locked"
+    }
+    let said = [
+        try { let _ = Db.erase("/a.firn", [2])?; "" } catch { e => "$e" },
+        try { let _ = Db.erase("/a.firn", [2], "name")?; "" } catch { e => "$e" },
+        try { let _ = Db.erase("/a.firn", [7])?; "" } catch { e => "$e" },
+        try { let _ = Db.erase("/a.firn", [2], "nam")?; "" } catch { e => "$e" },
+    ]
+    assert said[0].contains("it points to entity 2") && said[1].contains("Target") && said[2].contains("nothing to erase") && said[3].contains("not in the schema")
+    assert !std.sys.Fs.exists("/a.firn.part")?
+    let r = Db.open_to_read("/a.firn")?
+    defer Db.close(move r)
+    { let s = Db.start_session(["/a.firn"], "#in")?; defer Db.close(move s) }
+    assert (try { let _ = Db.erase("/a.firn", [1, 2])?; "" } catch { e => "$e" }).contains("sessions inside: #in")
+    { let db = Db.open("/a.firn")?; defer Db.close(move db); db.drop_session("#in")? }
+    std.sys.write_text("/a.firn.part", "left by a crash")?
+    assert Db.erase("/a.firn", [1, 2])?.facts == 5
+    assert r.now().get(1, "name")? == .Some(text("Ana"))
+    r.refresh()?
+    assert r.now().entities()?.is_empty() && r.fresh() == 3
+} }
+
+priv layer Erasing: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        cut_setup(tiny(), false)?
+        std.sys.Fs.write("/db/was.firn", std.sys.Fs.read("/db/c.firn")?)?
+        std.sys.Fs.write("/db/want.firn", std.sys.Fs.read("/db/c.firn")?)?
+        let _ = try { erase_with("/db/want.firn", [1], "", tiny())? } catch { e => fail io(e) }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/db"))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let _ = try { erase_with("/db/c.firn", [1], "", tiny())? } catch { Error.Rejected { .. } => Erased { facts: 0, transactions: 0 }, e => fail io(e) }
+        std.sys.Fs.write("/done", [1u8])?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            let now = whole_story("/db/c.firn", tiny())?
+            damage_in("/db/c.firn", [], tiny())?.is_empty() && (now == whole_story("/db/want.firn", tiny())? || (now == whole_story("/db/was.firn", tiny())? && !(std.sys.Fs.exists("/done") ?? true)))
+        } catch { e => fail io(e) }
+    }
+}
+
+test "a power cut while something is erased leaves the old file or the new one" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Erasing } { std.sim.sim_fs_cut_sweep()? }
+    assert s.passed() && s.edges() >= 9
+}

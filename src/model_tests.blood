@@ -206,6 +206,8 @@ priv fn Model.replay(mut s: Model, tx: Tx) -> bool {
     true
 }
 
+priv fn replay_one(mut s: Model, tx: Tx) -> bool { s.replay(tx) }
+
 priv fn set_attrs(mut s: Model, attrs: Vec<Attr>) {
     for a in attrs {
         if place_of(s, a.name) is .Some(i) { s.attrs[i] = a.clone() } else { s.attrs.push(a.clone()) }
