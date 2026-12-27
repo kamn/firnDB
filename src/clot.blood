@@ -496,8 +496,8 @@ priv fn check_schema(attrs: [Attr]) -> Vec<Broken> {
 }
 
 /// Every rule that entity `e`, which has `facts`, breaks in an attribute of `only`. It reads whom it points to, and the
-/// index. With `sums` it adds up its totals too, from all who point to it.
-priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, sums: bool, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
+/// index. With `sums` it adds up its totals too, from all who point to it. Only a unique attribute in `new` can have a value twice.
+priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, new: Vec<bool>, sums: bool, mut out: Vec<Broken>) needs { std.sys.Fs } fails { Error } {
     for f in facts {
         if !only[f.a] { continue }
         let attr: view Attr = s.attrs[f.a]
@@ -508,7 +508,7 @@ priv fn State.check(s: State, e: u64, facts: Vec<Fact>, only: Vec<bool>, sums: b
             for g in facts { if g.a == f.a { n += 1 } }
             if n > 1 { say.push("has $n values, and one is allowed") }
         }
-        if attr.unique && s.taken(e, f)? {
+        if attr.unique && new[f.a] && s.taken(e, f)? {
             say.push("${in_words(f.v)} is taken")
         }
         if f.v is .Ref { e: to } && !s.any(true, of_entity(to, .None, .None))? { say.push("points to $to, which has no facts") }
@@ -561,7 +561,7 @@ priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs
         let next = next_hit(mut c)?
         if !hits.is_empty() && !(next is .Some(h) && h.e == hits[0].e) {
             let e = hits[0].e
-            s.check(e, as_they_came(std.mem.take(mut hits)), only, true, mut out)?
+            s.check(e, as_they_came(std.mem.take(mut hits)), only, only, true, mut out)?
         }
         let .Some(h) = move next else { return out }
         if out.len() >= 1000 { return out }
@@ -574,9 +574,13 @@ priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs
 /// counts of whom they point to, or did.
 priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
     let todo: Set<u64> = Set.new()
+    // The attributes that got a value, and which of them of whom.
+    let new: Vec<bool> = s.attrs.to_vec().map { _a => false }
+    let got: Set<(u64, u64)> = Set.new()
+    for d in datoms { if d.add { new[d.a] = true; let _ = got.insert((d.e, d.a)) } }
     for d in datoms {
         let _ = todo.insert(d.e)
-        if d.add { continue }
+        if d.add || got.contains((d.e, d.a)) { continue }
         if s.any(true, of_entity(d.e, .Some(d.a), .None))? { continue }
         let empty = !s.any(true, of_entity(d.e, .None, .None))?
         let lost: Rule = .Target { attr: s.attrs[d.a].name.clone() }
@@ -591,7 +595,7 @@ priv fn State.check_changed(s: State, datoms: Vec<Datom>) -> Vec<Broken> needs {
     let m = moves_of(s, datoms)
     for e in todo.items_view() {
         let facts = s.facts(e)?
-        s.check(e, facts, all, false, mut out)?
+        s.check(e, facts, all, new, false, mut out)?
         add_moves(s, mut m, e, facts)
     }
     check_moves(s, m, mut out)?

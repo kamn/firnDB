@@ -191,7 +191,7 @@ test "each read that fails is an error, stops nothing, and leaves nothing behind
             assert opened_answers("/copy", 0)? == want
         }
     }
-    assert met[0] > 4 && met[1] > 25 && met[2] > 150
+    assert met[0] > 4 && met[1] > 12 && met[2] > 150
 }
 
 /// Read number `at` fails. Whoever asked does it again.
@@ -219,11 +219,11 @@ priv layer Retries(at: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.s
 }
 
 test "a power cut after a read that failed in an index step" {
-    // Those from 12 to 15 are the ones of the first merge, so there are more writes and flushes than without them.
-    for at in [12u64, 15] {
+    // Those from 9 to 14 are the ones of the first merge, so there are more writes and flushes than the 50 without them.
+    for (at, edges) in [(9u64, 54u64), (14, 55)] {
         let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Retries(at) } { std.sim.sim_fs_cut_sweep()? }
         swept("read $at", s)
-        assert s.edges() == 55
+        assert s.edges() == edges
     }
 }
 
