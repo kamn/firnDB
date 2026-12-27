@@ -393,16 +393,28 @@ priv fn record_of(session: Db, plan: MergePlan) -> FromSession needs { std.sys.F
     FromSession { base: base_of(session.mark).t, from: plan.from, to: plan.to, root: Sum { b: session.mark.hash }, born: plan.born.clone(), steps }
 }
 
+/// Whether `m` has the first step of `session` that isn't known to be merged, `x`: then it is of another copy of this session, one that went
+/// further or another way. One that caught up has the steps before that inside a step.
+priv fn of_a_copy(m: FromSession, base: u64, x: Tx) -> bool {
+    (m.base == base && m.steps.any { y => y == x }) || (m.steps.any { y => y.merged is .Some(n) && of_a_copy(n, base, x) })
+}
+
 /// The first transaction of `session` that was not merged into `db`, and the numbers that its entities got there. The hash in a merge covers all steps before it, so
-/// it is of this session if that is the same.
+/// it is of this session if that is the same. Refused if another copy of the session was merged that has more of the same steps: its new entities would
+/// come twice.
 // ponytail: reads each transaction since the session began, some 50 microseconds for each. An index when that is too slow.
 priv fn last_merge(db: Db, session: Db, mut names: Names) -> u64 needs { std.sys.Fs } fails { Error } {
     let base = base_of(session.mark).t
     let last: Option<FromSession> = .None
+    let others: Vec<FromSession> = []
     for t in base + 1..db.mark.t + 1 {
-        if db.tx(t)? is .Some(x) && x.merged is .Some(m) && m.base == base && m.to <= session.mark.t && hash_after(session, m.to)? == four(m.root.b) { last = .Some(m.clone()) }
+        if db.tx(t)? is .Some(x) && x.merged is .Some(m) {
+            if m.base == base && m.to <= session.mark.t && hash_after(session, m.to)? == four(m.root.b) { last = .Some(m.clone()); others = [] } else { others.push(m.clone()) }
+        }
     }
-    let .Some(m) = last else { return base + 1 }
+    let next = if last is .Some(m) { m.to + 1 } else { base + 1 }
+    if session.tx(next)? is .Some(x) && (others.any { m => of_a_copy(m, base, x) }) { fail refused("another copy of this session was merged already. Go on with that one, or begin a new session") }
+    let .Some(m) = last else { return next }
     for b in m.born { names.add(b.session, b.main) }
     m.to + 1
 }

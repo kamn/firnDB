@@ -449,6 +449,8 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   later commit has written them as a run, five levels open in some 10 ms.
 - **What is inside never needs what is outside.** One outside can begin on one inside: `start_session(["team.clot", "#monday"], "try.clot")`. Not the other way round. And
   `#monday` can't go out, or be deleted, while another one inside is on it: the error names those. Merge them or move them out first.
+- **A copy of a session file is the same session.** Once one copy is merged, another with some of the same steps is refused, since its new
+  entities would come twice. The one that was merged can go on and be merged again.
 - **A session inside can only reach its own part of the file.** It gets 64 KB at first, and twice as much when that is full. What a deleted one had is used again, but
   the file doesn't get shorter. If the power goes while one is moved, it is there, or here, or both: do it again and it ends well.
 - The file has another format number (6) while a session is inside, and older versions of clot refuse it. After the last one is out they read it again.

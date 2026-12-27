@@ -714,3 +714,42 @@ test "what one side made searchable stays so when the other changes the attribut
     let _ = db.merge(mut s, p)?
     assert "${db.now().q("[:find [?e ...] :where [(fulltext $ :city \"oslo\") [[?e]]]]", [])?}" == "[1]" && db.verify()?.is_empty()
 } }
+
+/// What a merge of the session in `path` says, or `merged`.
+priv fn merge_says(mut db: Db, path: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let s = Db.open_session(["/m.clot"], path)?
+        defer Db.close(move s)
+        let p = db.preview(mut s)?
+        if p.from > p.to { "nothing" } else { let _ = db.merge(mut s, p)?; "merged" }
+    } catch { e => "$e" }
+}
+
+test "another copy of a session that was merged is refused, and never merged twice" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/m.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let cities = "[:find (count ?e) . :where [?e :city \"Bonn\"]]"
+    // Three copies: one that is older, one that went on by itself, and all of it.
+    { let s = Db.start_session(["/m.clot"], "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(3, "city", text("Bonn"))])? }
+    copy_of("/s.clot", "/older.clot")?
+    copy_of("/s.clot", "/other.clot")?
+    for x in [("/s.clot", 4u64), ("/other.clot", 5)] { let s = Db.open_session(["/m.clot"], x.0)?; defer Db.close(move s); let _ = s.transact([add(x.1, "city", text("Bonn"))])? }
+    copy_of("/s.clot", "/same.clot")?
+    assert merge_says(mut db, "/s.clot") == "merged"
+    let root = db.root()
+    assert merge_says(mut db, "/same.clot") == "nothing"
+    for path in ["/older.clot", "/other.clot"] { let got = merge_says(mut db, path); if !got.contains("another copy") { std.test.fail_msg("$path $got") } }
+    assert db.root() == root && "${db.now().q(cities, [])?}" == "2"
+    // The one that was merged can go on. After it caught up, one from before that is still known.
+    { let s = Db.open_session(["/m.clot"], "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(6, "city", text("Bonn"))])? }
+    copy_of("/s.clot", "/before.clot")?
+    { let s = Db.open_session(["/m.clot"], "/s.clot")?; defer Db.close(move s); let p = s.preview_catch_up()?; let _ = s.catch_up(p)?; let _ = s.transact([add(1, "city", text("Kiel"))])? }
+    assert merge_says(mut db, "/s.clot") == "merged"
+    let got = merge_says(mut db, "/before.clot")
+    if !got.contains("another copy") { std.test.fail_msg("before $got") }
+    assert "${db.now().q(cities, [])?}" == "3" && db.verify()?.is_empty()
+    // A session of its own that began at the same moment is not one of them.
+    { let s = Db.start_session(["/m.clot"], "/new.clot")?; defer Db.close(move s); let _ = s.transact([add(2, "city", text("Bonn"))])? }
+    assert merge_says(mut db, "/new.clot") == "merged"
+} }
