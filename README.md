@@ -405,9 +405,9 @@ database can stay in step without asking for everything again. `Db.changes_in(pa
 ```rust
 fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
     for c in clot.Db.changes_in(path, t, root)? {
-        for x in c.changes { std.sys.Stdio.println("${if x.add { "+" } else { "-" }} ${x.e} ${x.attr}") }
+        for x in c.changes { std.sys.Stdio.eprintln("${if x.add { "+" } else { "-" }} ${x.e} ${x.attr}") }
         t = c.t         // keep both together with what you made of it
-        root = c.root
+        root = c.root.clone()
     }
 }
 ```
