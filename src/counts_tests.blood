@@ -270,7 +270,7 @@ test "what is only counted costs its groups, unless it can be asked again and ag
             ("[:find (distinct ?e) . :where [?e :g ?g] :max-rows MAX]", none.clone(), 99, "the query made more than 99 rows: it may never end, or needs a higher :max-rows"),
             // Rows that are kept, or that were made from others.
             ("[:find (median ?g) . :with ?e :where [?e :g ?g] :max-rows MAX]", none.clone(), 199, "the query made more than 199 rows: it may never end, or needs a higher :max-rows"),
-            ("[:find (count ?e) . :where [?e :g ?g] [(> ?g 0)] :max-rows MAX]", none.clone(), 163, "the query made more than 163 rows: it may never end, or needs a higher :max-rows"),
+            ("[:find (count ?e) . :where [?e :g ?g] [(> ?g 0)] :max-rows MAX]", none.clone(), 128, "the query made more than 128 rows: it may never end, or needs a higher :max-rows"),
             ("[:find (count ?e) . :with ?f :where [?e :g] [?f :g] :max-rows MAX]", none.clone(), 9999, "the query made more than 9999 rows: it may never end, or needs a higher :max-rows"),
             // The same facts for each input, and for each row of an outer query.
             ("[:find (count ?e) . :with ?x :in $ [?x ...] :where [?e :g ?g] :max-rows MAX]", [twice.clone()], 199, "the query made more than 199 rows: it may never end, or needs a higher :max-rows"),

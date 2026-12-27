@@ -605,5 +605,9 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
   0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query
   with an error, such as a division, keeps its place, and so do the lines that run before it: whether there is an error never depends on how many facts there are.
+- **A range reads only that part of the index**: `[?e :task/due ?d] [(< ?d ?until)]`, also with `<=`, `>`, `>=`, `=` and `starts-with?`. And `:order-by` with a `:limit`, `(max ?x)` or
+  `(min ?x)` begins at the end of the index where the answer is, and stops when it has enough. With 300,000 entities the 10 last ones take 0.1 ms (95 ms if all are read), and 1% of a
+  number's range 1 ms (64 ms). It works for whole numbers, instants and texts, in any order of the lines. Decimals aren't in the order of their size in the index, so all of them are read, as they
+  are for the first or last ones if a line can end the query with an error. If the rows that fit are rare, clot gives up after a while and goes the usual way.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.

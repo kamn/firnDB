@@ -1,0 +1,201 @@
+/// Queries that read only some of an attribute, or only one end of it, against the same ones that read all.
+namespace clot
+
+test "the first text above all that begin with another one" {
+    for (k, want) in [("a", "b"), ("a\u{0}", "a\u{1}"), ("a\u{7f}", "a\u{80}"), ("\u{7ff}", "\u{800}"), ("x\u{d7ff}", "x\u{e000}"), ("\u{ffff}", "\u{10000}"), ("b\u{10ffff}", "c"), ("b\u{10ffff}\u{10ffff}", "c"), ("\u{10ffff}", "")] {
+        assert after_all(k) == want
+    }
+}
+
+const NUMS: [i64; 16] = [-9223372036854775807, -20000, -129, -128, -1, 0, 1, 2, 63, 64, 127, 128, 300, 16384, 70000, 9223372036854775807]
+
+priv fn odd_text(n: u64) -> str { ["", "\u{0}", "\u{0}a", "a", "a\u{0}", "a\u{0}b", "a\u{1}", "a\u{7f}", "aa", "ab", "b", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10ffff}", "\u{10ffff}z"][n].clone() }
+
+/// A value for each of the attributes `n`, `s` and `w`, and as the text of a query.
+priv fn value_for(a: str, i: u64) -> Value { match a { "s" => text(odd_text(i)), "w" => at(NUMS[i] / 1000), _ => int(NUMS[i]) } }
+
+priv fn both_ways(srcs: Vec<Source>, q: str, inputs: Vec<Cell>, mut sums: [u64; 4]) -> str needs { std.sys.Fs } {
+    let (m, w) = (Meter { batch: 3 }, Meter { whole: true })
+    let got = try { "${answer(q, srcs, inputs, mut m)?}" } catch { e => "$e" }
+    let want = try { "${answer(q, srcs, inputs, mut w)?}" } catch { e => "$e" }
+    if m.ahead[0] > 0 { sums[0] += 1 }
+    if m.ahead[1] > 0 { sums[1] += 1 }
+    if m.used < w.used { sums[2] += 1 }
+    if got.contains("Error") || want.contains("Error") { sums[3] += 1 }
+    if got != want { "$q $inputs\n gave   $got\n wanted $want" } else { "" }
+}
+
+priv fn asks_some(mut t: std.Tape, mut sums: [u64; 4]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = [Limits {}, tiny(), Limits { facts: 12, cache: 1200, block: 100 }, Limits { facts: 40, cache: 20_000, block: 300 }][t.pick(4)]
+    let db = start("/r.clot", true, l)?
+    defer Db.close(move db)
+    let _ = db.declare([Attr { name: "n", kind: .Int }, Attr { name: "s", kind: .Text, many: true, fulltext: t.bool() }, Attr { name: "w", kind: .Instant }, Attr { name: "ok", kind: .Bool }, Attr { name: "of", kind: .Ref }])?
+    for _round in 0..2 + t.pick(6) { let _ = db.transact(some_values(mut t))? }
+    let mid = db.t()
+    for _round in 0..t.pick(4) { let _ = db.transact(some_values(mut t))? }
+    let on: Vec<str> = ["/r.clot"]
+    let s = session_with(on, "/rs.clot", .Make, l)?
+    defer Db.close(move s)
+    for _round in 0..t.pick(3) { let _ = s.transact(some_values(mut t))? }
+    let _ = db.transact(some_values(mut t))?
+    for _q in 0..12u64 {
+        let lines: Vec<str> = []
+        let (ins, inputs): (str, Vec<Cell>) = ("$$", [])
+        let a = ["n", "s", "w"][t.pick(3)].clone()
+        lines.push(if t.pick(5) == 0 { "[_ :$a ?v]" } else { "[?e :$a ?v]" })
+        let named = lines[0].contains("?e")
+        for _i in 0..t.pick(3) {
+            let v = Cell.of(value_for(if t.pick(12) == 0 { "s" } else { a }, t.pick(16)))
+            let x = if t.bool() { let n = "?i${inputs.len()}"; ins.push(" $n"); inputs.push(v); n } else { "$v" }
+            let op = ["<", "<=", ">", ">=", "="][t.pick(5)].clone()
+            lines.push(match t.pick(5) { 0 => "[($op $x ?v)]", 1 if a == "s" => "[(starts-with? ?v $x)]", 2 => "[($op ?v $x ?v)]", _ => "[($op ?v $x)]" })
+        }
+        if named { match t.pick(8) {
+            0 => lines.push("[?e :ok true]"),
+            1 => lines.push("(not [?e :ok true])"),
+            2 => lines.push("[?e :of ?f] [?f :n ?m] [(< ?m 100)]"),
+            3 => lines.push("(or [?e :ok true] [?e :n 1])"),
+            4 => lines.push("[?e :$a ?u] [(< ?u ?v)]"),
+            5 => lines.push("[?e :n ?m] [(inc ?m) ?k]"),
+            _ => (),
+        } }
+        for i in 1..lines.len() { let j = t.pick(i + 1); let x = lines[j].clone(); lines[j] = lines[i].clone(); lines[i] = x }
+        let down = if t.bool() { ":desc" } else { "" }
+        let end = " :offset ${t.pick(3)} :limit ${t.pick(9)}"
+        let (find, tail): (str, str) = match t.pick(8) {
+            0 => ("(max ?v) .", ""),
+            1 => ("(min ?v)", ""),
+            2 if named => ("?e ?v", ""),
+            3 if named => ("(pull ?e [:n]) ?v", ":order-by [?v $down]$end"),
+            4 if named => ("?v", ":with ?e :order-by [?v $down]$end"),
+            5 => ("?v", end),
+            _ if named => ("?e ?v", ":order-by [?v $down ?e :desc]$end"),
+            _ => ("[?v ...]", ":order-by [?v $down]$end"),
+        }
+        let q = "[:find $find :in $ins :where ${std.text.join(lines, " ")} $tail]"
+        let src: Source = match t.pick(6) { 0 => .Past { p: db.history() }, 1 => .Past { p: db.since(mid) }, 2 => .Now { s: db.as_of(mid) }, 3 => .Now { s: s.now() }, 4 => .Past { p: s.history() }, _ => .Now { s: db.now() } }
+        let odd = both_ways([src], q, inputs, mut sums)
+        if !odd.is_empty() { return odd }
+    }
+    ""
+}
+
+/// New values for some of a few entities.
+priv fn some_values(mut t: std.Tape) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for e in 1..31u64 {
+        for a in ["n", "s", "w"] { if t.pick(3) == 0 { ops.push(add(e, a, value_for(a, t.pick(16)))) } }
+        ops.push(add(e, "ok", .Bool { b: t.pick(5) == 0 }))
+        if t.pick(3) == 0 { ops.push(add(e, "of", .Ref { e: 1 + t.pick(30) })) }
+    }
+    ops
+}
+
+priv fn assert_same_answers(seed: u64) needs { std.test.Asserts } {
+    let sums: [u64; 4] = [0u64; 4]
+    let proof = verify.check(name: "ranges", seed: seed, trials: 120) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try { asks_some(mut t, mut sums)? } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+    // The first ones by themselves, given up, less read, and refused.
+    if sums[0] < 200 || sums[2] < 200 || sums[3] > 300 { std.test.fail_msg("too few of a kind: ${sums[0]} ${sums[1]} ${sums[2]} ${sums[3]}") }
+}
+
+test "who reads only some values answers as who reads all, 1 of 3" { assert_same_answers(41) }
+test "who reads only some values answers as who reads all, 2 of 3" { assert_same_answers(42) }
+test "who reads only some values answers as who reads all, 3 of 3" { assert_same_answers(43) }
+
+/// `n` goes up with the entity, `mod` says which third it is in, and `rare` is only at the start.
+priv fn stairs(l: Limits) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start("/ladder.clot", true, l)?
+    try {
+        let _ = db.declare([Attr { name: "n", kind: .Int }, Attr { name: "mod", kind: .Int }, Attr { name: "rare", kind: .Bool }, Attr { name: "name", kind: .Text }])?
+        for k in 0..10u64 {
+            let ops: Vec<Op> = []
+            for i in 1..301u64 { let e = k * 300 + i; ops.push(add(e, "n", int(e.to_i64()))); ops.push(add(e, "mod", int((e % 3).to_i64()))); ops.push(add(e, "rare", .Bool { b: e < 200 })); ops.push(add(e, "name", text("n$e"))) }
+            let _ = db.transact(ops)?
+        }
+    } catch { e => { Db.close(move db); fail e } }
+    db
+}
+
+test "few facts are read for a range and for the first or last ones" {
+    for block in [300u64, 900] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = stairs(Limits { facts: 100, cache: 60_000, block })?
+        defer Db.close(move db)
+        // How many facts the first clause may find, with the 300 of each attribute that are in memory, and how the first rows were found.
+        for (q, most, how, want) in [
+            ("[:find [?e ...] :where [?e :n ?n] [(> ?n 2998)]]", 2u64, "", "[2999 3000]"),
+            ("[:find (count ?e) . :where [?e :n ?n] [(<= 100 ?n)] [(< ?n 110)]]", 10, "", "10"),
+            ("[:find (count ?e) . :where [?e :mod 1] [?e :n ?n] [(< 100 ?n 110)]]", 9, "", "3"),
+            ("[:find (count ?e) . :where [?e :name ?n] [(starts-with? ?n \"n299\")]]", 11, "", "11"),
+            ("[:find [?n ...] :where [?e :n ?n] :order-by [?n :desc] :limit 3]", 400, "ahead", "[3000 2999 2998]"),
+            ("[:find [?n ...] :where [?e :n ?n] :offset 2 :limit 2]", 400, "ahead", "[3 4]"),
+            ("[:find [?n ...] :where [?e :n ?n] [(< ?n 1500)] :order-by [?n :desc] :limit 2]", 400, "ahead", "[1499 1498]"),
+            ("[:find [?n ...] :where [?e :mod 1] [?e :n ?n] :order-by [?n :desc] :limit 2]", 400, "ahead", "[2998 2995]"),
+            ("[:find (max ?n) . :where [?e :n ?n]]", 400, "ahead", "3000"),
+            ("[:find (min ?n) . :where [?e :n ?n] [(> ?n 77)]]", 400, "ahead", "78"),
+            // All of them are at the other end.
+            ("[:find [?n ...] :where [?e :rare true] [?e :n ?n] :order-by [?n :desc] :limit 2]", 1700, "back", "[199 198]"),
+            ("[:find ?e ?n :where [?e :rare true] [?e :n ?n] :order-by [?n] :offset 197 :limit 9]", 1700, "", "[[198 198] [199 199]]"),
+            ("[:find ?e ?n :where [?e :rare true] [?e :n ?n] [(> ?n 30)] :order-by [?n :desc] :offset 166 :limit 9]", 1700, "back", "[[33 33] [32 32] [31 31]]"),
+            ("[:find (max ?n) . :where [?e :rare true] [?e :n ?n]]", 1700, "back", "199"),
+        ] {
+            let m = Meter {}
+            let got = "${answer(q, [.Now { s: db.now() }], [], mut m)?}"
+            let went = if m.ahead[0] > 0 { "ahead" } else if m.ahead[1] > 0 { "back" } else { "" }
+            if got != want || m.read > most || went != how { std.test.fail_msg("$q: $got, read ${m.read} $went") }
+        }
+        // An entity that is given is found by itself.
+        assert ask(db.now(), "[:find (max ?n) . :in $$ ?e :where [?e :n ?n]]", [ent(77)]) == "77"
+        // One of a list can be refused, and that doesn't depend on what the lines after it find.
+        assert ask(db.now(), "[:find ?e :in $$ [?x ...] :where [?e :n ?n] [(> ?n ?x)] [?e :mod ?m] [(> ?m 5)]]", [.List { items: [num(5), word("a")] }]).starts_with("error")
+        // The same with inputs. One of another kind is still an error, and in a list nobody knows.
+        for (ins, q, input, most, want) in [
+            ("?x", "[(> ?n ?x)]", num(2998), 2u64, "2"), ("?x", "[?e :mod 1] [(> ?n ?x)]", num(2990), 10, "3"), ("[?x ...]", "[(> ?n ?x)]", Cell.List { items: [num(2998), num(1)] }, 6000, "2999"),
+            ("?x", "[(> ?n ?x)]", word("a"), 6000, "Error"), ("[?x ...]", "[(> ?n ?x)]", Cell.List { items: [num(2998), word("a")] }, 6000, "Error"),
+        ] {
+            let m = Meter {}
+            let got = try { "${answer("[:find (count ?e) . :in $$ $ins :where [?e :n ?n] $q]", [.Now { s: db.now() }], [input.clone()], mut m)?}" } catch { e => { let _: Error = e; "Error" } }
+            if got != want || m.read > most { std.test.fail_msg("$ins $q: $got, read ${m.read}") }
+        }
+    } }
+}
+
+test "about how many facts are in a range" {
+    for l in [Limits { facts: 100, cache: 60_000, block: 300 }, Limits { facts: 500, cache: 60_000, block: 900 }, Limits {}] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = stairs(l)?
+        defer Db.close(move db)
+        for (lo, hi) in [(1i64, 2i64), (5, 5), (1, 3001), (700, 720), (100, 900), (2990, 9000), (-5, 1), (2000, 1000)] {
+            let n = std.num.max(0, std.num.min(hi, 3001) - std.num.max(lo, 1)).to_u64()
+            let got = within(db.now(), 0, of_attr(0, .Some(int(lo))), of_attr(0, .Some(int(hi))))?
+            // What is in memory is counted up to a number.
+            if got * 2 < std.num.min(n, COUNTED) || got > 2 * n || (n < 5 && got != n) { std.test.fail_msg("$lo to $hi: $got for $n") }
+        }
+    } }
+}
+
+test "a session notes all that its answer rests on, and a part doesn't answer for others" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = stairs(Limits { facts: 100, cache: 60_000, block: 300 })?
+    defer Db.close(move db)
+    let s = session_with(["/ladder.clot"], "/s.clot", .Make, Limits { facts: 100, cache: 60_000, block: 300 })?
+    defer Db.close(move s)
+    let m = Meter {}
+    let _ = answer("[:find [?n ...] :where [?e :n ?n] [(> ?n 2990)] :order-by [?n :desc] :limit 1]", [.Now { s: s.now() }], [], mut m)?
+    assert m.ahead[0] == 1
+    let _ = s.transact([add(1, "name", text("late"))])?
+    let _ = db.transact([add(5, "n", int(5000))])?
+    assert db.preview(mut s)?.outdated.len() == 1
+    // Another way to begin would ask for more.
+    let _ = answer("[:find [?n ...] :where [?e :rare true] [?e :n ?n] :order-by [?n :desc] :limit 1]", [.Now { s: s.now() }], [], mut m)?
+    assert m.ahead[0] == 1 && m.ahead[1] == 0
+    db.copy_out([3, 4], "/p.clot")?
+    let p = Db.open_part("/p.clot")?
+    defer Db.close(move p)
+    let q = "[:find (max ?n) . :where [?e :n ?n]]"
+    assert ask(p.now(), q, []).contains("NotHere") && ask(p.now().here(), q, []) == "4"
+} }

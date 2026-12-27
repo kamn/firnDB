@@ -315,7 +315,8 @@ pub fn State.attr_id(s: State, name: str) -> Option<u64> {
 
 /// Goes through the facts in view whose key starts with `prefix`, in the order of the keys. Every question about facts comes
 /// through here, so this is where a part says that it doesn't know.
-priv struct Scan { s: State, by_entity: bool, keys: Merged, end: Option<Hit> }
+/// It ends before the key `to`, if there is one.
+priv struct Scan { s: State, by_entity: bool, keys: Merged, end: Option<Hit>, to: Option<str> = .None }
 
 priv fn scan(s: State, by_entity: bool, prefix: str) -> Scan from { s } needs { std.sys.Fs } fails { Error } {
     guard(s, by_entity, prefix)?
@@ -349,6 +350,7 @@ priv fn seek(mut c: Scan, lo: str) {
 priv fn next_hit(mut c: Scan) -> Option<Hit> needs { std.sys.Fs } fails { Error } {
     if c.end is .Some(_) { return std.mem.take(mut c.end) }
     while next_key(mut c.keys)? is .Some((k, _)) {
+        if c.to is .Some(x) && k >= x { return .None }
         let r = Reading { k, at: 0 }
         let h = read_key(mut r, c.by_entity)
         if r.at == k.len() {

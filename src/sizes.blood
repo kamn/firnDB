@@ -96,3 +96,34 @@ priv fn usual_size(s: State, a: u64) -> u64 needs { std.sys.Fs } fails { Error }
     if n < 10 || k.is_empty() { return n }
     about(s, of_attr(a, .Some(value_in_key(k))))?.0
 }
+
+/// About how many keys below `l` are from `lo` on and before `hi`.
+priv fn size_within(w: RunWalk, l: Link, lo: str, hi: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let u = block_of(w, l)?
+    if u.links.is_empty() { return lower(u.keys, hi).saturating_sub(lower(u.keys, lo)) }
+    let (i, end) = (lower(u.keys, lo).saturating_sub(1), lower(u.keys, hi))
+    if end == 0 { return 0 }
+    let sum = size_within(w, u.links[i], lo, hi)?
+    if end - 1 > i { sum += size_within(w, u.links[end - 1], lo, hi)? }
+    // Those between are like one from the middle.
+    if end > i + 2 { sum += (end - i - 2) * size_below(w, u.links[(i + end) / 2], "")?.0 }
+    sum
+}
+
+/// About how many facts of `a` have a key by attribute from `lo` on and before `hi`.
+priv fn within(s: State, a: u64, lo: str, hi: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return 0 }
+    if lo >= hi { return 0 }
+    try {
+        guard(s, false, of_attr(a, .None))?
+        let sum: u64 = 0
+        let m = in_view(s, db, false, of_attr(a, .None))
+        for w in m.runs { sum += size_within(w, w.root, lo, hi)? }
+        for w in m.sets {
+            let n: u64 = 0
+            let _ = try { w.set.for_each_range(.Included { value: lo.clone() }, .Excluded { value: hi.clone() }, { _k => if n == COUNTED { fail Stop {} }; n += 1 }); false } catch { Stop {} => true }
+            sum += n
+        }
+        sum
+    } catch { Error.NotHere { .. } | Error.Corrupt { .. } => REFUSED, e => fail e }
+}

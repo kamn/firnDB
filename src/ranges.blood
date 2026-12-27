@@ -1,0 +1,190 @@
+/// Where in the index a query has to read, if it asks for values from one to another, or for the first or last ones. The keys by attribute are in
+/// the order of the values, but for decimals. All this is only about what is read: a comparison is still made for each row.
+namespace clot
+
+/// Whether the order of the keys is that of the values.
+priv fn is_sorted(k: Kind) -> bool { k == .Int || k == .Instant || k == .Text }
+
+/// The first text that is above all that start with `k`, which isn't empty.
+priv fn after_all(k: str) -> str {
+    let end = k.len()
+    while end > 0 {
+        let at = end - 1
+        while at > 0 && k.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        let head = k.byte(at).to_u32()
+        let c: u32 = if head < 128 { head } else if head < 0xe0 { head & 31 } else if head < 0xf0 { head & 15 } else { head & 7 }
+        for i in at + 1..end { c = (c << 6) | (k.byte(i).to_u32() & 63) }
+        // Between these two there are no letters.
+        if c < 0x10_ffff { return "${k[0..at]}${std.text.from_scalar(if c == 0xd7ff { 0xe000 } else { c + 1 })}" }
+        end = at
+    }
+    ""
+}
+
+/// The keys of attribute `a` that the values of variable `v` can have, from the first one to before the second one, by the comparisons among the clauses `cs`.
+/// None if they leave none out. Only those before the first clause that can fail count: whether that fails must not depend on this.
+priv fn bounds(rules: Vec<Pred>, b: Body, cs: [u64], v: u64, a: u64, k: Kind, row: Vec<Cell>) -> Option<(str, str)> {
+    if !is_sorted(k) { return .None }
+    let (lo, hi) = (of_kind(a, k), after_all(of_kind(a, k)))
+    let some = false
+    let me: Term = .Var { i: v }
+    for c in cs {
+        if can_fail(rules, b.clauses[c]) { break }
+        let .Fn { name, sub, args, out, .. } = b.clauses[c].step else { continue }
+        if sub > 0 || !(out is .Test) { continue }
+        if name == "starts-with?" {
+            if args[0] == me && k == .Text && known_in(row, args[1]) is .Text { s } {
+                let whole = of_attr(a, .Some(.Text { s }))
+                // Without the end of the text.
+                let start = whole[0..whole.len() - 2].clone()
+                lo = std.num.max(lo, start.clone())
+                hi = std.num.min(hi, after_all(start))
+                some = true
+            }
+            continue
+        }
+        if !["<", "<=", ">", ">=", "="].any({ x => x == name }) { continue }
+        for i in 1..args.len() { for turned in [false, true] {
+            let (x, y): (view Term, view Term) = if turned { (args[i], args[i - 1]) } else { (args[i - 1], args[i]) }
+            if x != me { continue }
+            let key = of_attr(a, known_in(row, y).value())
+            // Nothing is known of it, or it is of another kind.
+            if !key.starts_with(of_kind(a, k)) { continue }
+            let (up, same) = (name.starts_with("<") == turned, name.ends_with("="))
+            if name == "=" || up { lo = std.num.max(lo, if same { key.clone() } else { after_all(key) }) }
+            if name == "=" || !up { hi = std.num.min(hi, if same { after_all(key) } else { key }) }
+            some = true
+        } }
+    }
+    if some { .Some((lo, hi)) } else { .None }
+}
+
+/// The same for a clause that finds facts, if the entity and the value have to be found.
+priv fn bounds_of(rules: Vec<Pred>, dbs: Vec<view State>, b: Body, cl: Clause, cs: [u64], row: Vec<Cell>) -> Option<(str, str)> {
+    let .Fact { src, e, attr, v, ask: .None, .. } = cl.step else { return .None }
+    let .Some(a) = attr else { return .None }
+    let .Var { i } = v else { return .None }
+    if !(known_in(row, e) is .Nil) || !(known_in(row, v) is .Nil) || dbs[src].of is .Rows { .. } { return .None }
+    bounds(rules, b, cs, i, a, dbs[src].attrs[a].kind, row)
+}
+
+// ---- The first and the last ones ----
+
+/// How a query can find the first rows of its answer first: clause `first` reads the facts of an attribute from the end where they are, in pieces, until
+/// there are enough rows. `plan` begins with that clause. Unless the best plan does so too, `same`, it ends when it has read more
+/// than that one is about to: `size`.
+@derive(Copy)
+priv struct Ahead { plan: u64, first: u64, down: bool, same: bool, size: u64 }
+
+/// The clause for that, and whether the last ones are needed. The order is by the values that it finds.
+priv fn leads(rules: Vec<Pred>, dbs: Vec<view State>, elems: Vec<Elem>, order: Vec<(u64, bool)>, limit: u64, n_in: u64) -> Option<(u64, bool)> {
+    let b: view Body = rules[0].bodies[0]
+    // An error must not depend on how much is read.
+    if b.clauses.any({ c => can_fail(rules, c) }) || elems.is_empty() { return .None }
+    let by = order.get_cloned(0) ?? (0, false)
+    let plain = !elems.any({ x => x is .Agg { .. } })
+    let (col, down): (u64, bool) = match elems[by.0] {
+        .Agg { name, n: .None, col } if elems.len() == 1 && (name == "min" || name == "max") => (col, name == "max"),
+        .Var { col } if limit > 0 && limit < std.u64.MAX && plain => (col, by.1),
+        _ => return .None,
+    }
+    let v = b.head[col]
+    if v < n_in { return .None }
+    for i in 0..b.clauses.len() {
+        let .Fact { src, e, attr, v: what, .. } = b.clauses[i].step else { continue }
+        let .Some(a) = attr else { continue }
+        let open = match e { .Any => true, .Var { i: x } => x >= n_in && x != v, .Const { .. } => false }
+        if open && what == (.Var { i: v }) && b.clauses[i].plain && !b.clauses[i].never && !(dbs[src].of is .Rows { .. }) && is_sorted(dbs[src].attrs[a].kind) { return .Some((i, down)) }
+    }
+    .None
+}
+
+/// Whether it matters which facts are read, also if the answer is the same: a session keeps what was asked, and a part has not all.
+priv fn is_told(s: State) -> bool { let .Facts { db } = s.of else { return false }; db.mark.base is .Some(_) || db.mark.part || part_of(db) is .Some(_) }
+
+/// A part of the keys from `lo` to before `hi`, at the end if `down` and else at the start. It has all keys of each of its values, and those of about
+/// `n` blocks of each run.
+// ponytail: all that is in memory between them comes along, up to 10,000 facts. A tree in memory can't be read backwards.
+priv fn piece_of(s: State, a: u64, lo: str, hi: str, down: bool, n: u64) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return (lo.clone(), hi.clone()) }
+    let (from, to) = (lo.clone(), hi.clone())
+    for w in in_view(s, db, false, of_kind(a, s.attrs[a].kind)).runs {
+        if down { if start_below(w, w.root, a, hi, n)? is .Some(k) { from = std.num.max(from, k) } }
+        else if start_above(w, w.root, a, lo, n)? is .Some(k) { to = std.num.min(to, k) }
+    }
+    (from, to)
+}
+
+priv fn block_of(w: RunWalk, l: Link) -> Unpacked needs { std.sys.Fs } fails { Error } {
+    let raw = block_at(w, l)?
+    let u = unpack(raw.view_of())
+    if move u is .Some(x) { x } else { fail bad_block(l) }
+}
+
+/// Where the first value of a leaf begins, if its first key is one of the walk.
+priv fn first_value(w: RunWalk, u: Unpacked, a: u64) -> Option<str> { let k = key_at(u.keys, 0); if k.starts_with(w.prefix) { .Some(of_attr(a, .Some(value_in_key(k.to_owned())))) } else { .None } }
+
+/// The first value of a leaf that begins below `hi`, some `n` leaves before the last such one.
+priv fn start_below(w: RunWalk, l: Link, a: u64, hi: str, n: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let u = block_of(w, l)?
+    if u.links.is_empty() { return if key_at(u.keys, 0) < hi { first_value(w, u, a) } else { .None } }
+    let (first, end) = (lower(u.keys, w.prefix).saturating_sub(1), lower(u.keys, hi))
+    if end == 0 { return .None }
+    let last = end - 1
+    let i = if block_at(w, u.links[last])?.byte(0) == 0 { std.num.max(last.saturating_sub(n), std.num.min(first + 1, last)) } else { last }
+    loop {
+        if start_below(w, u.links[i], a, hi, n)? is .Some(k) { return .Some(k) }
+        if i <= first { return .None }
+        i -= 1
+    }
+}
+
+/// The first value above `lo` that a leaf begins with, some `n` leaves after the one that has `lo`.
+priv fn start_above(w: RunWalk, l: Link, a: u64, lo: str, n: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let u = block_of(w, l)?
+    if u.links.is_empty() { return .None }
+    let (first, end, last) = (lower(u.keys, lo).saturating_sub(1), lower(u.keys, after_all(w.prefix)), u.links.len() - 1)
+    if block_at(w, u.links[first])?.byte(0) != 0 {
+        for i in first..std.num.max(end, first + 1) { if start_above(w, u.links[i], a, lo, n)? is .Some(k) { return .Some(k) } }
+        return .None
+    }
+    for i in std.num.max(first + 1, std.num.min(first + 1 + n, last))..last + 1 {
+        let .Some(k) = first_value(w, block_of(w, u.links[i])?, a) else { if key_at(u.keys, i) >= w.prefix { return .None }; continue }
+        if k > lo { return .Some(k) }
+    }
+    .None
+}
+
+/// A comparison of the query itself with an input can't fail if what was given has the kind of the attribute, so nothing has to wait for it.
+/// `row` has the inputs.
+priv fn trust_inputs(mut rules: Vec<Pred>, dbs: Vec<view State>, ins: Vec<Out>, row: Vec<Cell>) {
+    let b = rules[0].bodies[0].clone()
+    for c in 0..b.clauses.len() {
+        let .Fn { name, args, out: .Test, .. } = b.clauses[c].step else { continue }
+        if !b.clauses[c].fails || !["<", "<=", ">", ">=", "=", "starts-with?"].any({ x => x == name }) { continue }
+        let kinds: Vec<Option<Kind>> = args.map { a => match a {
+            // Of a list only the first one is in the row.
+            .Var { i } if i < row.len() => if ins.any({ x => x == (.One { to: .Some(i) }) }) { kind_in(row[i]) } else { .None },
+            .Var { i } => found_kind(dbs, b, i),
+            _ => kind_in(known_in(row, a)),
+        } }
+        if kinds.all({ k => k is .Some(_) && k == kinds[0] }) && (name != "starts-with?" || kinds[0] == .Some(.Text)) { rules[0].bodies[0].clauses[c].fails = false }
+    }
+}
+
+priv fn kind_in(c: Cell) -> Option<Kind> { if c.value() is .Some(v) { .Some(kind_of(v)) } else { .None } }
+
+/// The kind of variable `v` if only patterns of attributes with that kind find it.
+priv fn found_kind(dbs: Vec<view State>, b: Body, v: u64) -> Option<Kind> {
+    let found: Option<Kind> = .None
+    for cl in b.clauses {
+        if cl.never || !clause_vars(cl.step, false).contains(v) { continue }
+        let .Fact { src, e, attr: .Some(a), v: what, t, op, ask: .None, .. } = cl.step else { return .None }
+        let me: Term = .Var { i: v }
+        if what != me || e == me || t == me || op == me || dbs[src].of is .Rows { .. } { return .None }
+        let k = dbs[src].attrs[a].kind
+        if found is .Some(_) && found != .Some(k) { return .None }
+        found = .Some(k)
+    }
+    found
+}

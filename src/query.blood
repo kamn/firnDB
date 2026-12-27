@@ -88,6 +88,7 @@ pub struct Func { pub name: str, pub run: fn([Cell]) -> std.Result<Cell, str> }
 priv enum Term { Any, Var { i: u64 }, Const { c: Cell } }
 
 /// Where a function puts its result. `None` is `_`.
+@derive(Eq)
 priv enum Out { Test, One { to: Option<u64> }, Tuple { to: Vec<Option<u64>> }, Each { to: Option<u64> }, Rows { to: Vec<Option<u64>> } }
 
 priv enum Step {
@@ -164,6 +165,8 @@ priv struct Program {
     offset: u64,
     limit: u64,
     max_rows: u64,
+    /// How the first rows can be found without the others, if they can.
+    ahead: Option<Ahead>,
 }
 
 // ---- Compiling: names and kinds ----
@@ -1211,7 +1214,7 @@ priv fn comes_once(dbs: Vec<view State>, b: Body, order: Vec<u64>, n_in: u64) ->
 }
 
 /// `sizes`: see `Planner.size`.
-priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)>, sizes: Map<(u64, bool, str), u64> }
+priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)>, sizes: Map<(u64, bool, str), u64>, ahead: Option<Ahead> = .None }
 
 /// The variables that still keep `cl` from running. A call may have none and be stuck: see `ready`.
 priv fn Planner.lacks(p: Planner, rules: Vec<Pred>, bound: Vec<bool>, cl: Clause) -> Vec<u64> {
@@ -1292,8 +1295,8 @@ priv fn few(rules: Vec<Pred>, dbs: Vec<view State>, bound: Vec<bool>, cl: Clause
 /// What `t` stands for if that is known before the query runs, or nil.
 priv fn known_in(row: Vec<Cell>, t: Term) -> Cell { match t { .Const { c } => c.clone(), .Var { i } if i < row.len() => row[i].clone(), _ => .Nil } }
 
-/// The same for the others. `row` has what is known of the first variables before the query runs.
-priv fn Planner.many(mut p: Planner, dbs: Vec<view State>, bound: Vec<bool>, row: Vec<Cell>, cl: Clause) -> u64 needs { std.sys.Fs } fails { Error } {
+/// The same for the others. `row` has what is known of the first variables before the query runs, and `left` are the clauses that didn't run yet.
+priv fn Planner.many(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Body, bound: Vec<bool>, row: Vec<Cell>, left: Vec<u64>, cl: Clause) -> u64 needs { std.sys.Fs } fails { Error } {
     match cl.step {
         .Fn { .. } => 0,
         .Time { src, .. } => dbs[src].t,
@@ -1311,6 +1314,13 @@ priv fn Planner.many(mut p: Planner, dbs: Vec<view State>, bound: Vec<bool>, row
                 return if least == REFUSED { 10 } else { least }
             }
             if known_in(row, v).value() is .Some(x) { return p.size(s, src, of_attr(a, .Some(x)), .None)? }
+            if !has_value(bound, v) && bounds_of(rules, dbs, b, cl, left.view_of(), row) is .Some((lo, hi)) {
+                let key = (src, false, "$lo\u{10ffff}$hi")
+                if p.sizes.lookup(key) is .Some(n) { return n }
+                let n = within(s, a, lo, hi)?
+                p.sizes.insert(key, n)
+                return n
+            }
             p.size(s, src, of_attr(a, .None), if has_value(bound, v) { .Some(a) } else { .None })?
         },
     }
@@ -1394,7 +1404,7 @@ priv fn Planner.next(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: 
         for c in can {
             let cl: view Clause = b.clauses[c]
             let quick = few(rules, dbs, bound, cl)
-            let n = quick ?? (if looks { p.many(dbs, bound, row, cl)? } else { continue })
+            let n = quick ?? (if looks { p.many(rules, dbs, b, bound, row, left, cl)? } else { continue })
             // What shares nothing with the rows so far multiplies them, unless another clause ties the two together.
             let vs = clause_vars(cl.step, false)
             if n > 1 && !vs.is_empty() && !(vs.any { v => bound[v] }) && (bound.any { x => x })
@@ -1405,6 +1415,30 @@ priv fn Planner.next(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: 
         }
     }
     best
+}
+
+/// Adds a plan of the query itself that begins with clause `first`, if that can be better. `need` is how many rows are asked for. The rules that it calls go to `todo`.
+priv fn Planner.look_ahead(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, move bound: Vec<bool>, row: Vec<Cell>, best: Vec<u64>, first: u64, down: bool, need: u64, mut todo: Vec<Shape>) needs { std.sys.Fs } fails { Error } {
+    let b: view Body = rules[0].bodies[0]
+    let .Fact { src, .. } = b.clauses[first].step else { return }
+    let same = best[0] == first
+    let begins: view Clause = b.clauses[best[0]]
+    let size: u64 = if same || begins.step is .Call { .. } { 0 } else { few(rules, dbs, bound, begins) ?? p.many(rules, dbs, b, bound, row, best, begins)? }
+    if !same && (size <= need || is_told(dbs[src])) { return }
+    let order: Vec<u64> = [first]
+    let left: Vec<u64> = []
+    for i in 0..b.clauses.len() { if i != first { left.push(i) } }
+    loop {
+        let last = b.clauses[order[order.len() - 1]].step.clone()
+        if last is .Call { rule, args, .. } { todo.push(call_shape(bound, rule, args)) }
+        for v in clause_vars(last, false) { bound[v] = true }
+        if left.is_empty() { break }
+        let .Some(c) = p.next(rules, dbs, b, bound, row, left)? else { return }
+        order.push(c)
+        left.retain { x => x != c }
+    }
+    p.ahead = .Some(Ahead { plan: 0, first, down, same, size })
+    p.plans.push(Plan { rule: 0, orders: [order] })
 }
 
 /// A row with the first of all values that are given. What doesn't fit is refused when the query runs.
@@ -1421,12 +1455,13 @@ priv fn first_row(ins: Vec<Out>, values: Vec<Cell>, n: u64) -> Vec<Cell> fails {
 }
 
 /// Plans the query, and each rule for each shape of call that it can come to. `row` has the values of the inputs that are known.
-priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>, row: Vec<Cell>) -> Planner needs { std.sys.Fs } fails { Error } {
+priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>, row: Vec<Cell>, lead: Option<(u64, bool)>, need: u64) -> Planner needs { std.sys.Fs } fails { Error } {
     let p = Planner { plans: [], shapes: Map.new(), stuck: Map.new(), sizes: Map.new() }
     let main = Shape { rule: 0, bound: given.clone() }
     loop {
         p.plans = []
         p.shapes = Map.new()
+        p.ahead = .None
         let before = p.stuck.len()
         let todo: Vec<Shape> = [main.clone()]
         while todo.try_pop() is .Some(at) {
@@ -1450,7 +1485,15 @@ priv fn plan_all(rules: Vec<Pred>, dbs: Vec<view State>, given: Vec<bool>, row: 
             }
             if !p.stuck.contains(at) {
                 p.shapes.insert(at.clone(), p.plans.len())
+                let best = orders.get_cloned(0) ?? []
                 p.plans.push(Plan { rule: at.rule, orders })
+                if at.rule == 0 && lead is .Some((first, down)) {
+                    let bound: Vec<bool> = Vec.filled(rules[0].bodies[0].vars.len(), false)
+                    for i in 0..given.len() { bound[i] = given[i] }
+                    p.look_ahead(rules, dbs, bound, row, best, first, down, need, mut todo)?
+                    let plan = p.plans.len() - 1
+                    if p.ahead is .Some(x) { p.ahead = .Some(Ahead { plan, ..x }) }
+                }
             }
         }
         if p.stuck.lookup(main) is .Some((line, why)) { fail bad(line, why) }
@@ -1565,18 +1608,9 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
 
     settle(mut c.rules, dbs)?
     check_not(c.rules)?
+    let row = first_row(inputs, values, n_in)?
+    trust_inputs(mut c.rules, dbs, inputs, row)
     let start: Vec<bool> = Vec.filled(n_in, true)
-    let p = plan_all(c.rules, dbs, start, first_row(inputs, values, n_in)?)?
-
-    let keys: Vec<str> = []
-    let maps: u64 = 0
-    for k in ["keys", "strs", "syms"] {
-        let .Some(ks) = parts.lookup(k) else { continue }
-        maps += 1
-        for x in ks { keys.push(if x is .Text { s } { s.clone() } else { symbol(x) }) }
-        if maps > 1 || keys.len() != elems.len() || form == .Collection || form == .Scalar { fail bad(line, ":$k needs one name for each part of a :find with rows") }
-    }
-    for i in 0..keys.len() { if keys.slice(0, i).contains(keys[i]) { fail bad(line, "two parts have the name ${keys[i]}") } }
     let order: Vec<(u64, bool)> = []
     let by = parts.lookup("order-by") ?? []
     if by.len() == 1 && by[0] is .Vector { items, .. } { by = items.clone() }
@@ -1587,10 +1621,23 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
         let .Some(i) = at else { fail bad(line, ":order-by needs parts of :find, or their numbers from 0, each with :asc or :desc if you like") }
         order.push((i, false))
     }
+    let (offset, limit) = (number(parts, "offset", 0, line)?, number(parts, "limit", std.u64.MAX, line)?)
+    let need = if elems.any({ x => x is .Agg { .. } }) { 1 } else { offset.saturating_add(limit) }
+    let p = plan_all(c.rules, dbs, start, row, leads(c.rules, dbs, elems, order, limit, n_in), need)?
+
+    let keys: Vec<str> = []
+    let maps: u64 = 0
+    for k in ["keys", "strs", "syms"] {
+        let .Some(ks) = parts.lookup(k) else { continue }
+        maps += 1
+        for x in ks { keys.push(if x is .Text { s } { s.clone() } else { symbol(x) }) }
+        if maps > 1 || keys.len() != elems.len() || form == .Collection || form == .Scalar { fail bad(line, ":$k needs one name for each part of a :find with rows") }
+    }
+    for i in 0..keys.len() { if keys.slice(0, i).contains(keys[i]) { fail bad(line, "two parts have the name ${keys[i]}") } }
     let once = comes_once(dbs, c.rules[0].bodies[0], p.plans[0].orders[0], n_in)
     Program {
-        once, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
-        offset: number(parts, "offset", 0, line)?, limit: number(parts, "limit", std.u64.MAX, line)?,
+        once, ahead: p.ahead, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
+        offset, limit,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
 }
@@ -1627,7 +1674,9 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// after it, since a `Func` could be that closure. So `Engine.run` and `match_rows` have none.
 /// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
 /// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4] }
+/// And `ahead`: how often the first rows were found without the others, and how often that was given up. `read` is how many facts the first step found, and with
+/// `whole` it reads all of them.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2] }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1676,6 +1725,8 @@ priv struct Engine {
     /// How many rows the answer can need, and where the parts of :find are in a row of `once`.
     most: u64,
     cols: Vec<u64>,
+    /// The keys that the first clause of the query itself reads, if that goes piece by piece: see `Ahead`.
+    piece: Option<(str, str)>,
 }
 
 /// How the rows of the query itself are kept.
@@ -1722,8 +1773,8 @@ priv fn bind_row(row: Vec<Cell>, xs: Vec<Option<u64>>, c: Cell, line: u64, mut o
     out.push(r)
 }
 
-/// Gives `f` each way in which `row` fits the facts. It has to copy what it keeps.
-priv fn match_facts(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Vec<Cell>) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+/// Gives `f` each way in which `row` fits the facts. It has to copy what it keeps. `keys` is where to begin and where to end, if not all have to be read.
+priv fn match_facts(s: view State, step: Step, line: u64, row: Vec<Cell>, keys: Option<(str, str)>, f: (Vec<Cell>) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
     let .Fact { e, attr, a, v, t, op, ask, .. } = step else { return }
     if ask is .Some(_) { match_words(s, step, line, row, f)?; return }
     let want_a = attr
@@ -1740,6 +1791,7 @@ priv fn match_facts(s: view State, step: Step, line: u64, row: Vec<Cell>, f: (Ve
     for i in 0..(if each { s.attrs.len() } else { 1 }) {
         let prefix = if value_in(row, e) is .Ref { e: x } { of_entity(x, want_a, v_known) } else if each { of_attr(i, v_known) } else if want_a is .Some(x) { of_attr(x, v_known) } else { "" }
         let c = scan(s, of_one || prefix.is_empty(), prefix)?
+        if keys is .Some((lo, hi)) { seek(mut c, lo); c.to = .Some(hi.clone()) }
         while next_hit(mut c)? is .Some(h) {
             let val = Cell.of(h.f.v)
             if !(want_v is .Nil) && want_v != val { continue }
@@ -2056,7 +2108,10 @@ priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table:
     let grew = false
     let costs: u64 = if e.free { 0 } else { 1 }
     let most: u64 = if at + 1 < order.len() && b.clauses[order[at + 1]].step is .Fact { .. } { m.batch.saturating_mul(SORTED) } else { m.batch }
-    match_facts(dbs[src], step, b.clauses[order[at]].line, r) { x =>
+    let first = table == 0 && at == 0
+    let keys: Option<(str, str)> = if first && e.piece is .Some(_) { e.piece.clone() } else if m.whole { .None } else { bounds_of(p.rules, dbs, b, b.clauses[order[at]], order.view_of()[at + 1..order.len()], r) }
+    match_facts(dbs[src], step, b.clauses[order[at]].line, r, keys) { x =>
+        if first { m.read += 1 }
         spend(mut m, costs)?
         if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
         next.push(x.clone())
@@ -2543,6 +2598,33 @@ priv fn put_in_order(mut rows: Vec<Vec<Cell>>, by: Vec<(u64, bool)>, cols: Vec<u
     }
 }
 
+/// Reads pieces until there are `need` rows or no more facts. False if that takes too long.
+priv fn Engine.run_ahead(mut e: Engine, p: Program, dbs: Vec<view State>, x: Ahead, row: Vec<Cell>, need: u64, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
+    let b: view Body = p.rules[0].bodies[0]
+    let .Fact { src, attr: .Some(a), .. } = b.clauses[x.first].step else { return false }
+    let s: view State = dbs[src]
+    let kind = of_kind(a, s.attrs[a].kind)
+    let (lo, hi) = bounds_of(p.rules, dbs, b, b.clauses[x.first], p.plans[x.plan].orders[0].view_of(), row) ?? (kind, after_all(kind))
+    e.tables[0].plan = x.plan
+    let (n, before): (u64, u64) = (0, m.read)
+    while lo < hi {
+        let part = piece_of(s, a, lo, hi, x.down, n)?
+        e.piece = .Some(part.clone())
+        e.run(p, dbs, 0, 0, 0, [row.clone()], mut m)?
+        e.drain(p, dbs, mut m)?
+        let got = match e.keep { .Groups => e.groups.len(), .Once => e.once.len(), .Table => e.tables[0].rows.len() }
+        if got >= need { return true }
+        if x.down { hi = part.0 } else { lo = part.1 }
+        if !x.same && lo < hi && m.read - before > x.size { return false }
+        n = std.num.min(2 * n + 1, 63)
+    }
+    true
+}
+
+priv fn new_engine(p: Program, main: Body, keep: Keep, free: bool, most: u64, cols: Vec<u64>) -> Engine {
+    Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols], piece: .None }
+}
+
 priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
     let main: view Body = p.rules[0].bodies[0]
     let rows: Vec<Vec<Cell>> = [Vec.filled(main.vars.len(), Cell.Nil)]
@@ -2564,8 +2646,16 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
     let cols: Vec<u64> = [col_of(x) for x in p.elems if !(x is .Agg { .. })]
     // The place of a row with what `pull` gives depends on that, which isn't known yet.
     let most = if grouped || p.elems.any({ x => x is .Pull { .. } }) { std.u64.MAX } else { p.offset.saturating_add(p.limit) }
-    let e = Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols] }
-    if !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { e.run(p, dbs, 0, 0, 0, rows, mut m)? }
+    let e = new_engine(p, main, keep, free, most, cols)
+    let done = false
+    if p.ahead is .Some(x) && rows.len() == 1 && !m.whole {
+        let before = m.used
+        done = e.run_ahead(p, dbs, x, rows[0], if grouped { 1 } else { p.offset.saturating_add(p.limit) }, mut m)?
+        m.ahead[if done { 0 } else { 1 }] += 1
+        // What it found comes again.
+        if !done { e = new_engine(p, main, keep, free, most, cols); m.used = before }
+    }
+    if !done && !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { e.run(p, dbs, 0, 0, 0, rows, mut m)? }
     e.drain(p, dbs, mut m)?
 
     let found: [Vec<Cell>] = if once { e.once.view_of() } else { e.tables[0].rows.items_view() }
