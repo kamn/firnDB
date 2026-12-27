@@ -1224,9 +1224,9 @@ priv fn no_change_for(db: Db, attrs: Vec<Attr>) -> Vec<Broken> {
     let came: u64 = if part_of(db) is .Some(p) { p.schemas[p.schemas.len() - 1].attrs.len() } else { 0 }
     for i in 0..attrs.len() {
         let name = attrs[i].name.clone()
-        if view_at(db, db.mark.t).attr_id(name) is .Some(a) && a < came && view_at(db, db.mark.t).attrs[a] != attrs[i] { bad.push(Broken { e: 0, attr: name.clone(), why: "came with the part, which can't check all facts of it: change it in the database" }) }
+        if db.now().attr_id(name) is .Some(a) && a < came && db.now().attrs[a] != attrs[i] { bad.push(Broken { e: 0, attr: name.clone(), why: "came with the part, which can't check all facts of it: change it in the database" }) }
         for j in 0..i { if attrs[j].name == name { bad.push(Broken { e: 0, attr: name.clone(), why: "is declared twice" }) } }
-        for o in view_at(db, db.mark.t).attrs {
+        for o in db.now().attrs {
             if o.name == name && o.kind != attrs[i].kind { bad.push(Broken { e: 0, attr: name.clone(), why: "is ${kind_name(o.kind)} already" }) }
             if o.name == name && o.fulltext && !attrs[i].fulltext { bad.push(Broken { e: 0, attr: name.clone(), why: "is searchable, which can't be taken back: declare it with fulltext" }) }
         }
@@ -1365,8 +1365,10 @@ priv fn go_to(mut db: Db, move s: Moved) {
 /// neither is there.
 priv fn index_words(mut db: Db, attrs: Vec<Attr>) needs { std.sys.Fs } fails { Error } {
     let todo: Vec<u64> = []
+    // Not `history`: nobody asked.
+    let all = State { history: true, ..view_at(db, db.mark.t) }
     for a in 0..db.schemas[db.schemas.len() - 1].attrs.len() {
-        if attrs[a].fulltext && !has_words(db, a) && db.history().s.any(false, of_attr(a, .None))? { todo.push(a) }
+        if attrs[a].fulltext && !has_words(db, a) && all.any(false, of_attr(a, .None))? { todo.push(a) }
     }
     if todo.is_empty() { return }
     if tail_size(db) > 0 { to_run(mut db)? }
