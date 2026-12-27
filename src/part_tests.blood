@@ -566,21 +566,21 @@ test "a part can't make its session write over its log" { provide { std.sim.SimD
     if got != want { std.test.fail_msg(got) }
 } }
 
-/// `kind`: cut a part, or take one back.
+/// `kind`: cut a part, or take one back. Both in another folder than what tells that it was done, whose own flush would help.
 priv fn part_step(kind: u64, l: Limits) needs { std.sys.Fs } fails { Error } {
-    if kind == 1 { take_with(["/m.clot"], "/p.clot", "/s.clot", l)?; return }
+    if kind == 1 { take_with(["/m.clot"], "/p.clot", "/d/s.clot", l)?; return }
     let db = start("/m.clot", false, l)?
     defer Db.close(move db)
-    db.cut([1, 3], "/q.clot", .All)?
+    db.cut([1, 3], "/d/q.clot", .All)?
 }
 
 priv fn part_verify(kind: u64, l: Limits) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let acked = std.sys.Fs.exists(ACK)?
     for again in [false, true] {
-        if again && !std.sys.Fs.exists(if kind == 1 { "/s.clot" } else { "/q.clot" })? { part_step(kind, l)? }
+        if again && !std.sys.Fs.exists(if kind == 1 { "/d/s.clot" } else { "/d/q.clot" })? { part_step(kind, l)? }
         { let db = start("/m.clot", false, l)?; defer Db.close(move db); if !db.verify()?.is_empty() || db.t() != 6 { return false } }
         { let p = part_with("/p.clot", l)?; defer Db.close(move p); if !p.verify()?.is_empty() || p.now().get(3, "task/percent")? != .Some(int(80)) { return false } }
-        let path = if kind == 1 { "/s.clot" } else { "/q.clot" }
+        let path = if kind == 1 { "/d/s.clot" } else { "/d/q.clot" }
         if !std.sys.Fs.exists(path)? { if acked || again { return false }; continue }
         // It is whole as soon as it has its name.
         let x = if kind == 1 { session_with(["/m.clot"], path, .Open, l)? } else { part_with(path, l)? }
@@ -591,7 +591,7 @@ priv fn part_verify(kind: u64, l: Limits) -> bool needs { std.sys.Fs } fails { E
 }
 
 priv layer PartCuts(kind: u64, l: Limits): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } { try { sent_out(l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") } }
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all("/d")?; try { sent_out(l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") } }
     fn run() fails { std.sys.IoError } { try { part_step(kind, l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") }; std.sys.Fs.write(ACK, [1u8])? }
     fn verify() -> bool fails { std.sys.IoError } { try { part_verify(kind, l)? } catch { Error.Corrupt { .. } | Error.Rejected { .. } | Error.Exists => false, _ => fail std.sys.io(.Invalid, "it can't be read") } }
 }
