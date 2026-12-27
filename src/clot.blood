@@ -34,12 +34,12 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 ///
 /// Measured with 2 and 10 million facts. Fewer facts make a load a third slower, and ten times as many take 80 MB more
 /// for a load that is a fifth faster. With 2 million, a cache of 64 MB makes random lookups four to six times as fast, one
-/// of 8 MB up to a fifth faster. A block of 4096 has its hash as fast as one of 1024: see `fill_up`.
+/// of 8 MB up to a fifth faster. For joins over 200,000 entities 8 MB is no better than 2, and 16 MB a third faster. A block of 4096 has its hash as fast as one of 1024: see `fill_up`.
 ///
 /// `merge` is how many bytes of runs one commit merges, beside a part of a larger merge. Both together take about 0.1 s.
 /// `inside` is how many bytes a session in the file gets at first.
 @derive(Copy)
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 2_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536 }
 
 /// More runs than there are while a merge goes on.
 const MANY: u64 = 20
@@ -878,6 +878,14 @@ pub fn Db.create(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(p
 /// who reads damage there gets an error. It never makes one: a file cut to nothing would look new, and its owner
 /// would get an empty database in place of an error.
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } { start(path, false, Limits {})? }
+
+/// How many bytes of blocks stay in memory at most: 16 million if you don't say. Answers are the same with any number, and with
+/// 0 each block is read again each time. What is in memory now goes. A session has as much again for each file below it.
+pub fn Db.set_cache(mut db: Db, bytes: u64) {
+    db.limits.cache = bytes
+    db.cache.with({ mut c => c = new_cache(bytes) })
+    if !db.under.is_empty() { Db.set_cache(mut db.under[0], bytes) }
+}
 
 /// Makes all indexes of a file again from its log, for one where `open` or `verify` found a run damaged. If the log is
 /// damaged too, that is an error, and nothing was changed. The facts and `root` stay as they are. A file of format 1

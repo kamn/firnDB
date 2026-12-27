@@ -1583,3 +1583,38 @@ test "random queries agree with brute force, in any order of clauses" {
     assert full * 4 > asked && refused * 2 < asked
     assert ways[0] * 5 > asked && ways[1] * 20 > asked && ways[2] * 20 > asked
 }
+
+test "rows are looked up in the order of the keys, and any cache gives the same answers" {
+    let e = Term.Var { i: 0 }
+    let v = Term.Var { i: 1 }
+    let rows: Vec<Vec<Cell>> = [[.Ref { e: 3 }, num(1)], [.Ref { e: 1 }, num(3)], [.Ref { e: 2 }, num(2)]]
+    let step = Step.Fact { src: 0, e, attr: .Some(0), a: .Any, v, t: .Any, op: .Any, ask: .None }
+    assert by_key(step, rows) == .Some(0)
+    sort_rows(mut rows, 0)
+    assert rows[0][1] == num(3) && rows[1][1] == num(2) && rows[2][1] == num(1)
+    for r in mut rows { r[0] = .Nil }
+    assert by_key(step, rows) == .Some(1)
+    for r in mut rows { r[1] = .Nil }
+    assert by_key(step, rows) == .None
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/p.clot", true, tiny())?
+        defer Db.close(move db)
+        let _ = db.declare([Attr { name: "team", kind: .Int }, Attr { name: "boss", kind: .Ref }, Attr { name: "here", kind: .Bool }])?
+        let ops: Vec<Op> = []
+        for i in 1..401u64 { ops.push(add(i, "here", .Bool { b: true })); ops.push(add(i, "team", int((i % 20).to_i64()))); ops.push(add(i, "boss", .Ref { e: 1 + i * 7 % 400 })) }
+        let _ = db.transact(ops)?
+        // The next commit moves what is in memory to a run.
+        let _ = db.transact([add(1, "team", int(5))])?
+        assert !db.runs.is_empty()
+        let ask = "[:find ?t (count ?e) (sum ?u) :where [?e :team ?t] [?e :boss ?b] [?b :team ?u]]"
+        let first = Meter {}
+        let want = "${answer(ask, [.Now { s: db.now() }], [], mut first)?}"
+        assert want.contains("[0 20 ") && want.contains("[5 21 ")
+        for bytes in [0u64, 1_000, 100_000, 16_000_000] {
+            db.set_cache(bytes)
+            for size in [1u64, 3, 256] { let m = Meter { batch: size }; assert "${answer(ask, [.Now { s: db.now() }], [], mut m)?}" == want }
+            let kept: u64 = db.cache.with({ c => c.sizes[0] + c.sizes[1] })
+            if kept > bytes || (bytes >= 100_000 && kept == 0) { std.test.fail_msg("with $bytes it keeps $kept") }
+        }
+    }
+}
