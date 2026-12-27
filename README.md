@@ -372,7 +372,7 @@ fails each write, flush and read, also where the space of old runs is used again
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
 that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
-Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts. Sessions that go in and out of the file are compared with ones that never do.
+Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts. Sessions that go in and out of the file are compared with ones that never do. Parts are asked the same as the whole database, and may only say the same or that they don't know.
 
 ## Sessions
 
@@ -460,6 +460,58 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   does, and its preview 0.17 s. Catching up takes 0.1 s, and its preview 0.25 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
 - A session can't be opened without what it began on. If that is lost, so is what the session read there.
 - It can't merge a pair of rules that only a person knows, such as "one of these two is on call". Make it a `Rule`.
+
+### Taking a part along
+
+A session needs what it began on. A part doesn't: it has some entities of the database in a file of its own, for work on a machine
+where the database isn't. Later it comes back as a session, and is merged like any other.
+
+```rust
+fn send() needs { std.sys.Fs } fails { clot.Error } {
+    let db = clot.Db.open("team.clot")?
+    defer clot.Db.close(move db)
+    db.cut([1, 3], "ana.clot")?                      // without the past. This changes nothing in `db`
+    // With all of it: `db.cut([1, 3], "ana.clot", .All)`. With what was true from Monday on: `.From { t: db.t_at(monday)? }`
+}
+
+fn away() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
+    let p = clot.Db.open_part("ana.clot")?           // no other file is needed
+    defer clot.Db.close(move p)
+    let _ = p.transact([.Add { e: 3, attr: "task/percent", v: .Int { n: 90 } }])?
+    try { let _ = p.now().get(2, "user/name")? } catch {
+        clot.Error.NotHere { e, attr, why } => std.sys.Stdio.eprintln("$e $attr: $why"),   // not "none": it doesn't know
+        e => fail e,
+    }
+    // Of all tasks it knows only some. `here` asks about those.
+    let _mine = p.now().here().q("[:find ?t ?p :where [?t :task/percent ?p]]", [])?
+}
+
+fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+    clot.Db.take_back(["team.clot"], "ana.clot", "back.clot")?
+    let s = clot.Db.open_session(["team.clot"], "back.clot")?
+    defer clot.Db.close(move s)
+    let db = clot.Db.open("team.clot")?
+    defer clot.Db.close(move db)
+    let plan = db.preview(mut s)?
+    for c in mut plan.clashes { c.pick = .Some(.Session) }
+    let _ = db.merge(mut s, plan)?
+}
+```
+
+- **An answer is what the whole database would have said when the part was cut, or `NotHere`.** That goes for every question: `get`, `find`, `pull`,
+  queries, the past, and the times of transactions. A part knows its entities, everything that is made in it, who has a unique value if that one came along,
+  and who points to one of its entities if all of those came along too. For all else it needs `here()`.
+- **The past is as long as you cut it**: none, all, or from a transaction on. A time before that is `NotHere`, and so is `history()` if it doesn't
+  go back to the beginning. `history().here()` is the past that there is.
+- **The database isn't locked, and doesn't know of the part.** It goes on, and a part may never come back. If both changed a value, that is a clash in the preview.
+- **What a part can't check, the merge does**: whether a unique value is taken elsewhere, whether an entity that isn't here still is there, and a `Total` or `Count` over
+  entities that aren't here. A preview has those in `plan.broken`. A merge doesn't say that a value was changed which the part only read.
+- In a part an entity that isn't in it can't be changed, but pointed to. New attributes can be declared, and those that came along can't be changed.
+- **`take_back` takes only the log of the part, and checks every transaction of it.** If what came along was damaged, the work isn't lost. A transaction with more than
+  256 MB of JSON is refused, and a part doesn't write one.
+- A part that was merged can go on and come back again. As for sessions, an older copy of it is refused.
+- A part has format 7, which older versions refuse. The database and the session that comes back are as always.
+- 100,000 entities with 200,000 facts are cut in 0.4 s and take 13 MB. If 10,000 of them changed, `take_back` takes 0.05 to 0.3 s, and the preview 0.1 to 0.2 s.
 
 ## Limits
 

@@ -236,7 +236,7 @@ priv fn copy_out(path: str, half: str) needs { std.sys.Fs } fails { Error } {
     try {
         let x = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move x)
-        let (from, size) = (whole_file(x), std.sys.Fs.size(x)?)
+        let from = whole_file(x)
         let front = best_mark(from)?
         let .Some(l) = front.book else { fail refused("this is not a part") }
         if !front.part { fail refused("this is not a part") }
@@ -245,7 +245,7 @@ priv fn copy_out(path: str, half: str) needs { std.sys.Fs } fails { Error } {
         for k in sessions_at(from, l)? { if k.name == OF_PART { parts = k.parts.clone() } }
         let inner = File { fd: x, parts: .Some(parts) }
         let m = best_mark(inner)?
-        if m.base is .None || base_of(m).from != DATA || m.end < DATA || m.end > size { fail Error.Corrupt { at: 0, why: "the session in the part says something that can't be" } }
+        if m.base is .None || base_of(m).from != DATA || m.end < DATA { fail Error.Corrupt { at: 0, why: "the session in the part says something that can't be" } }
         let y = std.sys.Fs.open(half, .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move y)
         copy_bytes(inner, whole_file(y), m.end)?

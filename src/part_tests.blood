@@ -26,6 +26,17 @@ priv fn mixed_ops(mut t: std.Tape, most: u64) -> Vec<Op> {
     ops
 }
 
+/// Takes away one attribute of an entity that is there.
+priv fn some_end(mut t: std.Tape, db: Db) -> Vec<Op> needs { std.sys.Fs } fails { Error } {
+    let e = 1 + t.pick(6)
+    let facts = db.now().facts(e)?
+    let out: Vec<Op> = []
+    if facts.is_empty() { return out }
+    let a = facts[t.pick(facts.len())].a
+    for f in facts { if f.a == a { out.push(del(e, db.now().attrs[a].name, f.v)) } }
+    out
+}
+
 /// Any query, also one that makes no sense. Then both have to say so.
 priv fn any_query(mut t: std.Tape, mine: Vec<u64>) -> str {
     let at: Vec<str> = ["?e", "?e", "?e", "?u", "${1 + t.pick(7)}", "[:user/email \"ana@x\"]"]
@@ -167,7 +178,7 @@ test "a part answers as the whole database does, or says that it doesn't know" {
             defer Db.close(move db)
             let _ = db.declare(over_all())?
             for e in 1..6u64 { if t.pick(4) > 0 { let ops = user(e, ["ana", "bo", "cy", "dee", "eli"][e - 1]); if t.bool() { ops.append_move([add(e, "task/tag", text("ana x")), add(e, "task/owner", .Ref { e }), add(e, "likes", .Ref { e })]) }; let _ = db.transact(ops)? } }
-            for _i in 0..2 + t.pick(14) { std.sys.Clock.Test.advance(std.time.nanos(t.pick(3) * 1_000_000)); let _ = try { db.transact(mixed_ops(mut t, 6))? } catch { Error.Rejected { .. } => 0, e => fail e } }
+            for _i in 0..2 + t.pick(14) { std.sys.Clock.Test.advance(std.time.nanos(t.pick(3) * 1_000_000)); let ops = if t.pick(3) == 0 { some_end(mut t, db)? } else { mixed_ops(mut t, 6) }; let _ = try { db.transact(ops)? } catch { Error.Rejected { .. } => 0, e => fail e } }
             let past: History = match t.pick(3) { 0 => .None, 1 => .All, _ => .From { t: t.pick(db.t() + 2) } }
             let from = match past { .None => db.t(), .All => 0, .From { t: x } => std.num.min(x, db.t()) }
             // Those that had a fact after `from`.
@@ -472,8 +483,9 @@ test "damage in a part is told, and what it began with is no matter for the way 
     let (here, there) = (told_in(l)?, told_back(l)?)
     assert there.ends_with("[]") && there.contains("80")
     let parts: Vec<Piece> = []
+    let used: Vec<Piece> = []
     let book = no_foot()
-    { let p = part_with("/p.clot", l)?; defer Db.close(move p); parts = p.parts.clone(); book = p.under[0].mark.book ?? no_foot() }
+    { let p = part_with("/p.clot", l)?; defer Db.close(move p); parts = p.parts.clone(); book = p.under[0].mark.book ?? no_foot(); let f = p.under[0].mark.foot; used = join(parts_of(p.under[0].runs), [Piece { from: f.at, to: f.at + f.len }]) }
     parts.push(Piece { from: 0, to: DATA })
     parts.push(Piece { from: book.at, to: book.at + 2 * apart_by(book.len) })
     let met: Vec<u64> = [0, 0, 0, 0]
@@ -483,7 +495,7 @@ test "damage in a part is told, and what it began with is no matter for the way 
         b[i] = b[i] ^ [1u8, 128, 255][(i / 5) % 3]
         std.sys.Fs.write("/p.clot", b)?
         let a = told_by(try { told_in(l)? })
-        if a == here || a == "$here and one is left" { met[0] += 1 } else if a.starts_with("Error.Corrupt") || a == "damage" { met[1] += 1 } else { std.test.fail_msg("byte $i: $a") }
+        if a == here || a == "$here and one is left" { met[0] += 1; if used.any({ p => p.from <= i && i < p.to }) { std.test.fail_msg("byte $i isn't told") } } else if a.starts_with("Error.Corrupt") || a == "damage" { met[1] += 1 } else { std.test.fail_msg("byte $i: $a") }
         let c = try { told_back(l)? } catch { std.sys.IoError { .. } => "io", e => { let x: Error = e; reasons(x) } }
         if c == there { met[2] += 1 } else if c.starts_with("Error.Corrupt") && parts.any({ p => p.from <= i && i < p.to }) { met[3] += 1 } else { std.test.fail_msg("byte $i on the way back: $c") }
     }
@@ -535,6 +547,23 @@ test "a part that says what can't be is refused" { provide { std.sim.SimDisk, st
         let a = told_by(try { told_in(l)? })
         if !a.starts_with("Error.") && !a.contains("a part") && a != "damage" { std.test.fail_msg("$n opens: $a") }
     }
+} }
+
+/// What the log of a part calls free is not believed either: the session is written there.
+test "a part can't make its session write over its log" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let l = Limits { inside: 8800, unpack: UNPACK, ..tiny() }
+    sent_out(l)?
+    let want = told_back(l)?
+    {
+        let p = part_with("/p.clot", l)?
+        defer Db.close(move p)
+        let at = p.mark.end + 8
+        let j = std.bytes.of_str(foot_of(p.mark, p.at, p.top, p.schemas, p.runs, [Piece { from: DATA, to: p.mark.end }], p.reach, .None))
+        put_at(file_of(p), at, j.view_of())?
+        put_mark(mut p, Mark { foot: Link { at, len: j.len(), hash: sum_of(j.view_of()) }, end: at + j.len(), ..p.mark })?
+    }
+    let got = told_back(l)?
+    if got != want { std.test.fail_msg(got) }
 } }
 
 /// `kind`: cut a part, or take one back.
