@@ -144,6 +144,9 @@ pub struct Tx {
     /// Where the datoms come from, if a session was merged. Older versions skip it.
     @std.Json(omit_empty)
     pub merged: Option<FromSession> = .None,
+    /// In a session: what was read before it, for its merge. Older versions skip it.
+    @std.Json(omit_empty)
+    pub read: Option<Reads> = .None,
 }
 
 @derive(Eq, Show)
@@ -194,6 +197,8 @@ pub struct State {
     priv history: bool,
     /// For a part: only what is in it counts, whatever its database has besides.
     priv here: bool = false,
+    /// A session keeps what is asked: see reads.blood. Only for questions from outside, and not those about a fixed moment.
+    priv noted: bool = false,
 }
 
 /// The facts of a database, or the rows of a source that is none.
@@ -315,6 +320,7 @@ priv struct Scan { s: State, by_entity: bool, keys: Merged, end: Option<Hit> }
 priv fn scan(s: State, by_entity: bool, prefix: str) -> Scan from { s } needs { std.sys.Fs } fails { Error } {
     guard(s, by_entity, prefix)?
     let .Facts { db } = s.of else { return Scan { s, by_entity, keys: Merged { runs: [], sets: [], live: 0, low: .None, second: .None, begun: true }, end: .None } }
+    keep_asked(s, db, by_entity, prefix)
     let tree = if by_entity { BY_ENTITY } else { BY_ATTR }
     // All facts of an attribute, and not its words.
     let r = Reading { k: prefix, at: 0 }
@@ -556,7 +562,7 @@ priv fn State.taken(s: State, e: u64, f: Fact) -> bool needs { std.sys.Fs } fail
 }
 
 /// Checks every entity, and stops after 1,000 reasons. After any commit this finds nothing.
-pub fn State.check_all(s: State) -> Vec<Broken> needs { std.sys.Fs } fails { Error } { s.check_new([])? }
+pub fn State.check_all(s: State) -> Vec<Broken> needs { std.sys.Fs } fails { Error } { State { noted: false, ..s }.check_new([])? }
 
 /// Checks every fact of the attributes that are not as in `was`. Nothing else can have a reason that is new.
 priv fn State.check_new(s: State, was: [Attr]) -> Vec<Broken> needs { std.sys.Fs } fails { Error } {
@@ -878,6 +884,8 @@ pub linear struct Db {
     priv loose: Vec<Piece>,
     /// In the file of a part: what came along.
     priv known: Option<Known>,
+    /// What was asked since the last transaction.
+    priv noted: Mutex<Noted>,
 }
 
 /// How a file is opened. `Look` is without a lock and changes nothing. `Part` is `Open` for a part.
@@ -921,7 +929,7 @@ priv fn start_as(path: str, how: How, limits: Limits, move under: Vec<Db>, base:
     let fd = try { std.sys.Fs.open(if inside { on[0].clone() } else { path.clone() }, match how { .Make => .ReadWriteCreate, .Look => .Read, _ => .ReadWrite })? } catch { e => { close_all(move under); fail Error.Io { what: "$e" } } }
     let db = Db {
         fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
-        at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None,
+        at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
     }
     errdefer Db.close(move db)
     // Who has a session inside has the database around it too, and that has the lock.
@@ -1142,8 +1150,9 @@ priv fn add_attrs(mut schemas: Vec<Schema>, attrs: Vec<Attr>, t: u64) -> bool {
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
-    let Db { fd, cache, under, .. } = move db
+    let Db { fd, cache, noted, under, .. } = move db
     let _ = Mutex.into_inner(move cache)
+    let _ = Mutex.into_inner(move noted)
     std.sys.Fs.close_quiet(move fd)
     close_all(move under)
 }
@@ -1156,7 +1165,7 @@ pub fn Db.t(db: Db) -> u64 { db.mark.t }
 /// The hash of the whole history. Keep it elsewhere to prove later that nothing was rewritten.
 pub fn Db.root(db: Db) -> [u8; 32] { db.mark.hash }
 
-pub fn Db.now(db: Db) -> State from { db } { db.as_of(db.mark.t) }
+pub fn Db.now(db: Db) -> State from { db } { State { noted: true, ..db.as_of(db.mark.t) } }
 
 /// Where the frame of transaction `t` is.
 priv fn spot_of(db: Db, t: u64) -> Spot needs { std.sys.Fs } fails { Error } {
@@ -1239,7 +1248,7 @@ pub fn Db.transact(mut db: Db, ops: Vec<Op>) -> u64 needs { std.sys.Clock, std.s
 
 /// Attributes and facts in one transaction. `attrs` passed `no_change_for`. `merged`: these are the changes of a session. `always`: there is a
 /// transaction even if nothing changes.
-priv fn change_from(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move merged: Option<FromSession>, always: bool) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn change_from(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move merged: Option<FromSession>, always: bool, carried: Option<Reads> = .None) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let t = db.mark.t + 1
     let (ended, depth): (Vec<Ended>, u64) = ([], db.schemas.len())
     let datoms = db.try_out(attrs, ops, mut ended)?
@@ -1252,7 +1261,7 @@ priv fn change_from(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move merged: Opt
         if add_attrs(mut db.schemas, attrs, t) && db.schemas.try_pop() is .Some(next) { index_words(mut db, next.attrs)?; db.schemas.push(move next) }
         try { for i in 0..datoms.len() { let _ = db.apply(datoms[i], t, i, mut ended)? } } catch { e => { db.undo(datoms, t, ended); db.schemas.truncate(depth); fail e } }
     }
-    try { db.commit(attrs.clone(), datoms.clone(), ended, move merged)? } catch { e => { db.undo(datoms, t, ended); db.schemas.truncate(depth); fail e } }
+    try { db.commit(attrs.clone(), datoms.clone(), ended, move merged, carried)? } catch { e => { db.undo(datoms, t, ended); db.schemas.truncate(depth); fail e } }
 }
 
 /// Puts the changes in effect in memory, and checks the rules. If that fails nothing has changed, and else `undo` takes the facts
@@ -1285,10 +1294,10 @@ priv fn broken_by(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>) -> Vec<Broken> nee
     []
 }
 
-priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, ended: Vec<Ended>, move merged: Option<FromSession>) -> u64
+priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, ended: Vec<Ended>, move merged: Option<FromSession>, carried: Option<Reads>) -> u64
     needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let t = db.mark.t + 1
-    let tx = Tx { t, at: std.num.max(db.at, std.sys.Clock.wall().ns / 1_000_000), attrs: move attrs, datoms: move datoms, merged: move merged }
+    let tx = Tx { t, at: std.num.max(db.at, std.sys.Clock.wall().ns / 1_000_000), attrs: move attrs, datoms: move datoms, merged: move merged, read: reads_with(db, carried)? }
     let f = frame(db.mark.hash, tx, db.mark.old)
     let next = Mark { t, end: db.mark.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..db.mark }
     // Who takes a part back won't unpack more than that.
@@ -1303,6 +1312,7 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, en
     } catch { e => fail Error.CommitUnknown { what: "$e" } }
     try { put_mark(mut db, next)? } catch { e => fail Error.CommitUnknown { what: "$e" } }
     db.poisoned = false
+    Mutex.with(db.noted) { n => n.keys = Set.new(); n.wide = false }
     db.settle(tx, ended, next)
     t
 }

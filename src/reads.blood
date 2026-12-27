@@ -1,0 +1,180 @@
+/// What a session read, so that its merge can say what of that changed in the main database meanwhile.
+///
+/// A question is kept and not its answer: "who has this email" can change although nobody had it. Each transaction of a session has what was
+/// asked since the one before, since it may rest on that. What was asked and led to nothing isn't kept.
+namespace clot
+
+/// A question about facts: of entity `e`, with `attr`, with the value `v` or with the word `word` in it. What is left out can be any.
+@derive(std.Json, Eq, Show)
+pub struct Read {
+    @std.Json(omit_empty) pub e: Option<u64> = .None,
+    @std.Json(omit_empty) pub attr: Option<str> = .None,
+    @std.Json(omit_empty) pub v: Option<Value> = .None,
+    @std.Json(omit_empty) pub word: Option<str> = .None,
+}
+
+/// What was asked before a transaction. `here` was only about the entities `who`: those of a part.
+@derive(std.Json, Eq, Show)
+pub struct Reads { pub all: Vec<Read>, pub here: Vec<Read>, pub who: Vec<u64> }
+
+/// The session read this, went on from it in its transaction `t` or later, and it is something else in the main database now: `was` and `main`.
+/// Nothing of it is refused. Whoever merges has to know whether it matters.
+@derive(Eq, Show)
+pub struct Outdated { pub e: u64, pub attr: str, pub was: Vec<Value>, pub main: Vec<Value>, pub t: u64 }
+
+/// More questions than this between two transactions are kept as "something of this attribute". That says too much and never too little.
+const ASKED: u64 = 1000
+
+/// What was asked since the last transaction: `e` and what a key by entity starts with, or `a` and the same by attribute, or `h` if only a
+/// part was asked. `who` is what a part has, once it was needed.
+priv struct Noted { keys: Set<str>, wide: bool, who: Option<Vec<u64>> }
+
+priv fn nothing_noted() -> Noted { Noted { keys: Set.new(), wide: false, who: .None } }
+
+priv fn keep_asked(s: State, db: Db, by_entity: bool, prefix: str) {
+    if !s.noted || db.mark.base is .None { return }
+    let k = "${if by_entity && !prefix.is_empty() { "e" } else if s.here && part_of(db) is .Some(_) { "h" } else { "a" }}$prefix"
+    Mutex.with(db.noted) { n =>
+        let _ = n.keys.insert(if n.wide { widened(k) } else { k.clone() })
+        if !n.wide && n.keys.len() > ASKED {
+            let all: Set<str> = Set.new()
+            for x in n.keys.items_view() { let _ = all.insert(widened(x)) }
+            n.keys = move all
+            n.wide = true
+        }
+    }
+}
+
+/// Only the attribute of `k`, or all if it has none.
+priv fn widened(k: str) -> str {
+    let r = Reading { k, at: 1 }
+    let kind = if k.starts_with("e") { let _ = next_number(mut r); "a" } else { k[0..1].clone() }
+    if r.at == k.len() { kind } else { "$kind${of_attr(next_number(mut r), .None)}" }
+}
+
+/// What the next transaction may rest on, or nothing if this is no session.
+priv fn reads_of(db: Db) -> Option<Reads> needs { std.sys.Fs } fails { Error } {
+    if db.mark.base is .None { return .None }
+    let keys: Vec<str> = Mutex.with(db.noted) { n => let out: Vec<str> = []; for k in n.keys.items_view() { out.push(k.clone()) }; out }
+    if keys.is_empty() { return .None }
+    keys.sort()
+    let out = Reads { all: [], here: [], who: [] }
+    let attrs = db.schemas[db.schemas.len() - 1].attrs.view_of()
+    for k in keys { let x = read_of(attrs, k); if k.starts_with("h") { out.here.push(move x) } else { out.all.push(move x) } }
+    if out.here.is_empty() { return .Some(move out) }
+    // ponytail: the list is in each transaction that needs it. A part of more says too much, as if all had been asked.
+    out.who = those_here(db)?
+    if out.who.len() > ASKED { out.all.append_move(std.mem.take(mut out.here)); out.who = [] }
+    .Some(move out)
+}
+
+/// The same, with those of a session that comes in.
+priv fn reads_with(db: Db, carried: Option<Reads>) -> Option<Reads> needs { std.sys.Fs } fails { Error } {
+    if db.mark.base is .None { return .None }
+    let rs: Vec<(u64, Reads)> = []
+    if carried is .Some(r) { rs.push((0, r.clone())) }
+    if reads_of(db)? is .Some(r) { rs.push((0, r.clone())) }
+    joined(rs, names_none())
+}
+
+priv fn read_of(attrs: [Attr], k: str) -> Read {
+    let r = Reading { k, at: 1 }
+    let x = Read {}
+    if k.starts_with("e") { x.e = .Some(next_number(mut r)) }
+    if r.at == k.len() { return x }
+    x.attr = .Some(attrs[next_number(mut r)].name.clone())
+    // One byte is only the kind of a value.
+    if k.len() - r.at < 2 { return x }
+    let word = r.k.byte(r.at).to_u64() == WORD
+    let v = next_value(mut r)
+    if !word { x.v = .Some(move v) } else if v is .Text { s } { x.word = .Some(s.clone()) }
+    x
+}
+
+/// The entities of a part, or some of them if those are more than `ASKED`.
+priv fn those_here(db: Db) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    if (Mutex.with(db.noted) { n => n.who.clone() }) is .Some(who) { return who.clone() }
+    let out: Vec<u64> = []
+    let .Some(p) = part_of(db) else { return out }
+    let m = walks(p, [BY_ENTITY, PAST + BY_ENTITY], 0, "")
+    while next_key(mut m)? is .Some((k, _)) {
+        let r = Reading { k, at: 0 }
+        let e = next_number(mut r)
+        if out.is_empty() || out[out.len() - 1] != e { out.push(e); if out.len() > ASKED { break } }
+    }
+    Mutex.with(db.noted) { n => n.who = .Some(out.clone()) }
+    out
+}
+
+/// All of them together, with the numbers that entities have in the main database.
+priv fn joined(rs: Vec<(u64, Reads)>, n: Names) -> Option<Reads> {
+    if rs.is_empty() { return .None }
+    let (out, have, who): (Reads, Set<str>, Set<u64>) = (Reads { all: [], here: [], who: [] }, Set.new(), Set.new())
+    for (_, r) in rs {
+        for x in r.all { let y = renamed(x, n); if have.insert("a$y") { out.all.push(move y) } }
+        for x in r.here { let y = renamed(x, n); if have.insert("h$y") { out.here.push(move y) } }
+        for e in r.who { let y = name_of(n, e); if who.insert(y) { out.who.push(y) } }
+    }
+    .Some(move out)
+}
+
+priv fn renamed(r: Read, n: Names) -> Read {
+    Read { e: r.e.map { move e => name_of(n, e) }, v: if r.v is .Some(v) { in_main(n, [v.clone()]).get_cloned(0) } else { .None }, attr: r.attr.clone(), word: r.word.clone() }
+}
+
+/// What the keys start with of the facts that `r` asks for, as in `keep_asked`, or nothing if the main database doesn't have the attribute.
+priv fn asked_for(now: State, r: Read) -> Option<str> {
+    let a: Option<u64> = if r.attr is .Some(name) { let .Some(i) = now.attr_id(name) else { return .None }; .Some(i) } else { .None }
+    if r.e is .Some(e) { return .Some("e${of_entity(e, a, r.v)}") }
+    let .Some(i) = a else { return .Some("a") }
+    .Some(if r.word is .Some(w) { "a${of_word(i, w)}" } else { "a${of_attr(i, r.v)}" })
+}
+
+/// What of the reads `rs`, each with the transaction that came after it, is something else in `db` than at the time `was` of the session. `names` has
+/// the numbers in `db` of the session's entities. `db` has changed since transaction `since`. What is in `clashes` is left out: that is told already.
+priv fn outdated_in(db: Db, since: u64, was: State, names: Names, rs: Vec<(u64, Reads)>, clashes: Vec<Clash>) -> Vec<Outdated> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Outdated> = []
+    if rs.is_empty() { return out }
+    let now = view_at(db, db.mark.t)
+    let (all, here, who, told): (Map<str, u64>, Map<str, u64>, Set<u64>, Set<str>) = (Map.new(), Map.new(), Set.new(), Set.new())
+    for (t, r) in rs {
+        for x in r.all { if asked_for(now, renamed(x, names)) is .Some(k) && !all.contains(k) { all.insert(k, t) } }
+        for x in r.here { if asked_for(now, renamed(x, names)) is .Some(k) && !here.contains(k) { here.insert(k, t) } }
+        for e in r.who { let _ = who.insert(name_of(names, e)) }
+    }
+    for c in clashes { let _ = told.insert("${c.e} ${c.attr}") }
+    let back: Map<u64, u64> = Map.new()
+    for b in names.born { let _ = back.put(b.main, b.session) }
+    // The first transaction that may rest on it, for each value that changed. A change that was taken back is none.
+    let (found, order): (Map<str, u64>, Vec<(u64, u64)>) = (Map.new(), [])
+    // ponytail: a preview has read these once already. Together when a main database has many transactions since.
+    for t in since + 1..db.mark.t + 1 {
+        let .Some(x) = db.tx(t)? else { continue }
+        for d in x.datoms {
+            let first: Option<u64> = .None
+            let by_attr: Vec<str> = ["a", "a${of_attr(d.a, .None)}", "a${of_attr(d.a, .Some(d.v.clone()))}"]
+            if d.v is .Text { s } && now.attrs[d.a].fulltext { for w in words_of(s) { by_attr.push("a${of_word(d.a, w)}") } }
+            for k in by_attr {
+                first = sooner(first, all.lookup(k))
+                if who.contains(d.e) { first = sooner(first, here.lookup(k)) }
+            }
+            for k in [of_entity(d.e, .None, .None), of_entity(d.e, .Some(d.a), .None), of_entity(d.e, .Some(d.a), .Some(d.v.clone()))] { first = sooner(first, all.lookup("e$k")) }
+            let .Some(n) = first else { continue }
+            let k = "${d.e} ${d.a}"
+            if !found.contains(k) { order.push((d.e, d.a)) }
+            let least = std.num.min(n, found.lookup(k) ?? n)
+            let _ = found.put(k, least)
+        }
+    }
+    for (e, a) in order {
+        let attr = now.attrs[a].name.clone()
+        if told.contains("$e $attr") || told.contains("$e ") { continue }
+        // The number can be that of another one in the session.
+        let old: Vec<Value> = if back.lookup(e) is .Some(x) { values_in(with_names(was, names, x, [])?, attr) } else if names.map.contains(e) { [] } else { values_in(with_names(was, names, e, [])?, attr) }
+        let new = values_in(with_names(now, names_none(), e, [])?, attr)
+        if !same(old, new) { out.push(Outdated { e, attr, was: old, main: new, t: found.lookup("$e $a") ?? 0 }) }
+    }
+    out
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a is .Some(_) { a } else { b } }

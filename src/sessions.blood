@@ -53,11 +53,14 @@ pub struct MergePlan {
     pub ops: Vec<Op>,
     pub clashes: Vec<Clash>,
     pub broken: Vec<Broken>,
+    /// What the session read that is something else in the main database now. `merge` doesn't refuse it.
+    pub outdated: Vec<Outdated>,
     /// The transactions of the session that are new. If `from` is above `to` there are none.
     pub from: u64,
     pub to: u64,
     pub born: Vec<Born>,
     priv roots: ([u8; 32], [u8; 32]),
+    priv read: Option<Reads>,
 }
 
 /// Begins a session at `path`, on what is there now. `on` is the path of the main database, and to begin on a session, then those of all sessions
@@ -242,7 +245,7 @@ priv fn plan_for(db: Db, session: Db) -> MergePlan needs { std.sys.Fs } fails { 
     if !has_base(db, base_of(session.mark))? { fail moved_away() }
     let names = Names { map: Map.new(), born: [] }
     let from = last_merge(db, session, mut names)?
-    compare_with(db, session, from, move names)?
+    compare_with(db, session, from, move names, base_of(session.mark).t, false)?
 }
 
 /// Brings into the database what `plan` says that is new in `session`, as one transaction or not at all. It has the session's own transactions in
@@ -255,14 +258,14 @@ pub fn Db.merge(mut db: Db, mut session: Db, plan: MergePlan) -> u64 needs { std
     let (attrs, ops) = with_picks(plan)?
     session.refresh()?
     let m = record_of(session, plan)?
-    merge_in(mut db, attrs, ops, move m)?
+    merge_in(mut db, attrs, ops, move m, plan.read)?
 }
 
-priv fn merge_in(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move m: FromSession) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn merge_in(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move m: FromSession, read: Option<Reads>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     make_ready(mut db)?
     let bad = no_change_for(db, attrs)
     if !bad.is_empty() { fail Error.Rejected { broken: bad } }
-    change_from(mut db, attrs, ops, .Some(move m), true)?
+    change_from(mut db, attrs, ops, .Some(move m), true, read)?
 }
 
 /// `preview` for a session inside: it has what it began on with it.
@@ -280,7 +283,7 @@ pub fn Db.land(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Clock, s
     if plan.from > plan.to { return session.under[0].mark.t }
     let (attrs, ops) = with_picks(plan)?
     let m = record_of(session, plan)?
-    merge_in(mut session.under[0], attrs, ops, move m)?
+    merge_in(mut session.under[0], attrs, ops, move m, plan.read)?
 }
 
 /// Makes sure that what a session began on can be written, and that it isn't an old version of it.
@@ -303,10 +306,11 @@ pub fn Db.preview_catch_up(mut session: Db) -> MergePlan needs { std.sys.Fs } fa
     let names = Names { map: Map.new(), born: [] }
     // It may have been moved up since, more than once. Then its entities can have other numbers.
     let moves: Vec<Vec<Born>> = []
-    let from: u64 = 0
+    let (from, since): (u64, u64) = (0, b.t)
     while from == 0 {
         let x = look_at(session.on, session.limits, moves.len())?
         defer Db.close(move x)
+        if !moves.is_empty() { since = std.num.min(since, lowest_base(x)) }
         if has_base(x, b)? { from = last_merge(x, session, mut names)?; continue }
         if base_of(x.mark).from == DATA { fail refused("the session didn't begin on this one") }
         moves.push(if x.tx(base_of(x.mark).t + 1)? is .Some(tx) && tx.merged is .Some(m) { m.born.clone() } else { [] })
@@ -321,10 +325,14 @@ pub fn Db.preview_catch_up(mut session: Db) -> MergePlan needs { std.sys.Fs } fa
         if first { for x in born { if !names.map.contains(x.session) && ever(session, b.t, x.session)? { names.add(x.session, x.main) } } }
         first = false
     }
-    let p = compare_with(db, session, from, move names)?
+    // What was asked since the last transaction counts too: the next one comes after this.
+    let p = compare_with(db, session, from, move names, since, true)?
     p.broken = broken_by(mut db, p.attrs, p.ops)?
     p
 }
+
+/// All versions of a session have the same transactions up to there, and so do those of what it began on.
+priv fn lowest_base(db: Db) -> u64 { if db.under.is_empty() { db.mark.t } else { std.num.min(base_of(db.mark).t, lowest_base(db.under[0])) } }
 
 /// Moves the start of the session to what it began on as that is now, with the work so far as one transaction after it, or changes nothing. That
 /// transaction has the ones before in `Tx.merged`, but `as_of` shows none of those moments any more. Gives its number.
@@ -355,7 +363,7 @@ pub fn Db.catch_up(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Cloc
         session.reach = begins.from
         let bad = no_change_for(session, attrs)
         if !bad.is_empty() { fail Error.Rejected { broken: bad } }
-        change_from(mut session, attrs, ops, .Some(m.clone()), true)?
+        change_from(mut session, attrs, ops, .Some(m.clone()), true, plan.read)?
     } catch { e => {
         if session.poisoned { fail e }
         cut_off(file_of(session), old.end)?
@@ -425,15 +433,17 @@ priv fn last_merge(db: Db, session: Db, mut names: Names) -> u64 needs { std.sys
 priv fn attr_named(s: State, name: str) -> Option<Attr> { if s.attr_id(name) is .Some(i) { .Some(s.attrs[i].clone()) } else { .None } }
 
 /// What `session` changed from its transaction `from` on, for `db` as it is now.
-priv fn compare_with(db: Db, session: Db, from: u64, move names: Names) -> MergePlan needs { std.sys.Fs } fails { Error } {
-    let p = MergePlan { attrs: [], attr_clashes: [], ops: [], clashes: [], broken: [], from, to: session.mark.t, born: [], roots: (db.mark.hash, session.mark.hash) }
+priv fn compare_with(db: Db, session: Db, from: u64, move names: Names, since: u64, waiting: bool) -> MergePlan needs { std.sys.Fs } fails { Error } {
+    let p = MergePlan { attrs: [], attr_clashes: [], ops: [], clashes: [], broken: [], outdated: [], from, to: session.mark.t, born: [], roots: (db.mark.hash, session.mark.hash), read: .None }
     let base = base_of(session.mark).t
-    let (was, then, now) = (view_at(session, from - 1), session.now(), db.now())
+    let (was, then, now) = (view_at(session, from - 1), view_at(session, session.mark.t), view_at(db, db.mark.t))
     // What was touched, in order.
     let (entities, parts, used, empty): (Vec<u64>, Map<u64, Vec<u64>>, Set<u64>, bool) = ([], Map.new(), Set.new(), true)
+    let reads: Vec<(u64, Reads)> = []
     for t in from..p.to + 1 {
         let .Some(x) = session.tx(t)? else { continue }
         if !x.attrs.is_empty() || !x.datoms.is_empty() { empty = false }
+        if x.read is .Some(r) { reads.push((t, r.clone())) }
         for d in x.datoms {
             let _ = used.insert(d.a)
             if !parts.contains(d.e) { entities.push(d.e); parts.insert(d.e, []) }
@@ -491,6 +501,9 @@ priv fn compare_with(db: Db, session: Db, from: u64, move names: Names) -> Merge
             if same(x, y) { p.ops.append_move(move ops) } else { p.clashes.push(Clash { e: to, attr, was: x, main: y, session: z, why: "both changed it", ops: move ops }) }
         }
     }
+    p.read = joined(reads, names)
+    if waiting && reads_of(session)? is .Some(r) { reads.push((p.to + 1, r.clone())) }
+    if !empty || waiting { p.outdated = outdated_in(db, since, was, names, reads, p.clashes)? }
     p.born = move names.born
     p
 }
