@@ -1,4 +1,4 @@
-/// An immutable fact database in one file. README.md says why it is built this way.
+/// An immutable fact database in one file. docs/storage.md says why it is built this way.
 /// Queries are in query.blood and pull.blood, decimals and instants in number.blood, uuids and bytes in ids.blood.
 ///
 /// File: two 4 KiB slots, then frames, and runs between them. A frame is `len:u64 | hash of the frame before |

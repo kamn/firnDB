@@ -1,0 +1,92 @@
+# A file that survives
+
+Facts never change, so the log *is* the database, and it is never written over. Only two small marks at the start are, and
+indexes that nobody needs any more.
+
+Facts are not all in memory. The last 10,000 are, and each commit that finds more than that (or 4 MB of values) there first
+moves them to a **run**: sorted keys in the same file, by entity, by attribute and by transaction. A run takes in the ones
+before it that are no larger, so there are few. A large merge is spread over several commits. The space of what a run took
+in is free for later ones, but only when both marks at the start lead to the new list of runs, so after a crash the older
+one still works. Reads go through a cache of 16 MB at most, which `db.set_cache(bytes)` changes. It has blocks as they are
+in the file, each checked when it came from there. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
+
+- **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. A run is written the same
+  way, before the frame. If that fails, the commit isn't there, and the error is `Io`.
+- **Crash or damage?** Past the last mark, a bad frame is a commit that nobody was told about, and is cut off. Before
+  it, a bad frame is lost data: `open` refuses and changes nothing.
+- **`open` doesn't check old history.** It checks the marks, the list of runs, and what was written after the last run. That
+  takes from some milliseconds to half a second, whatever the size of the file. Damage further back is an `Error.Corrupt` for
+  who reads it, since each block of a run and each frame has its hash: never a wrong answer. But nobody hears of it until then.
+- **`db.verify()` reads the whole file** and lists what is wrong and where: each damaged mark, transaction and block, and each
+  difference between the log and the runs, or byte that belongs to nothing or to two things, which would be a mistake of
+  firnDB. It changes nothing. Run it before you throw an
+  older backup away: that the file opens is not enough. What is free is not checked, since nobody reads it.
+- **`Db.reindex(path)` repairs runs.** It makes all of them again from the log, for a file that doesn't open because its list of
+  runs is damaged, or where `verify` found damage in a run. Facts and `root()` stay the same, and after a crash it can be done
+  again. It can't repair the log: if a transaction is damaged it refuses, changes nothing, and you need a backup. The old
+  runs stay until the new ones are whole, so the file can grow. Then their space is free.
+
+```rust
+fn check_file(path: str) -> bool needs { std.sys.Fs } fails { firn.Error } {
+    let sound = try {
+        let db = firn.Db.open(path)?
+        defer firn.Db.close(move db)
+        db.verify()?.is_empty()          // else a list of `Damage { at, why }`
+    } catch { firn.Error.Corrupt { .. } => false, e => fail e }
+    if !sound { firn.Db.reindex(path)? } // fails with `Corrupt` if only a backup can help
+    sound
+}
+```
+
+- **`Db.backup("team.firn", "copy.firn")` copies the file while others write it**, in this program or another one. It takes no lock and nobody waits. The copy has
+  all history up to one transaction, the same `root()`, and the sessions inside. It is read and checked as `verify` does before it gets its name, so
+  `copy.firn` is a whole one or isn't there. If an index of the original is damaged, the copy has a new one, and `mended` says so. If a transaction is, it fails, as
+  it does if the file doesn't open: then `reindex` comes first. A session in its own file is copied by itself: give what it began on as the third argument. A part has no
+  history to check against, so copy its file while nobody has it open. Don't copy a database with `cp` while somebody writes.
+- **Each frame has the BLAKE3 hash of the one before.** `db.root()` stands for the whole history. By default SQLite
+  has [no checksums on its pages](https://www.sqlite.org/cksumvfs.html).
+- **After a failed flush** the handle stops for good, and `CommitUnknown` says that the commit may be there or not.
+- **Frames hold JSON, compressed with zstd**, so the data can be read without this program: a frame is its length (8 bytes), the
+  hash of the one before (32), a file of zstd, and its own hash (32). That hash is checked before anything is unpacked.
+- **A file from before runs** (format 1) opens and works as it did: `open` reads and checks all of it, all its facts are in
+  memory, and older versions can still read it. It isn't converted. A new file is format 4, which older versions refuse. Formats 2 and 3 were trials, and are refused.
+  The JSON in it isn't compressed, so `root()` isn't the same as in a new file with the same facts. `verify` reads such a file once more, and `reindex` leaves it as it is.
+
+From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
+([how they do it](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)). What can't be had in one file is
+their repair from other replicas: firnDB **finds** damage, and mends only what it can make again from the log. Keep backups.
+
+## What changed since
+
+`db.changes(after)` gives the transactions after one, in order, with the attributes they declared and each fact that began (`add`) or ended. So an app, a search engine or another
+database can stay in step without asking for everything again. `Db.changes_in(path, after)` does the same for a file that somebody else is writing, without a lock.
+
+```rust
+fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
+    for c in firn.Db.changes_in(path, t, root)? {
+        for x in c.changes { std.sys.Stdio.eprintln("${if x.add { "+" } else { "-" }} ${x.e} ${x.attr}") }
+        t = c.t         // keep both together with what you made of it
+        root = c.root.clone()
+    }
+}
+```
+
+- **Nothing is missed and nothing comes twice**, if you keep `t` and `root` in the same step as your own data. A transaction comes whole. With `changes_in` it can come a moment
+  before the writer's last flush is done: if the power fails right then and it is lost, `root` tells you.
+- **`root` tells whether it is still the same history.** If somebody put an older copy in place of the file and went on from there, numbers come again with other facts. With `root` that is an
+  error, and you begin again from 0. Without it you hear of it only if there are fewer transactions.
+- It gives at most 1,000 transactions at a time, or as many as the last argument says. An empty list: that is all for now.
+- What was merged from a session comes as one transaction. A session gives those of the database below it first, and then its own. A part has no history to give.
+- In a terminal: `firn changes team.firn --after 500`. It ends with a line `next 512:9f…`, for `--after` the next time. `--wait 30` waits up to 30 seconds if there is nothing new.
+
+## Tests
+
+`blood test` takes about a minute. It cuts the power before and after each write and flush (also while recovering),
+fails each write, flush and read, also where the space of old runs is used again, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
+transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
+each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
+that tries every value for every variable. Counts that need no rows are compared with the same counts from rows, and with a list of all facts.
+Searches for words are compared with a look at all facts, in all views. Random sessions are compared with full copies, and merges with sets of facts. Sessions that go in and out of the file are compared with ones that never do. Parts are asked the same as the whole database, and may only say the same or that they don't know.
+
+`python3 tools/crash.py path/to/firn 60` does the same with a real file: it kills the command at random moments while it saves, merges and backs up, some 60 times a second, and looks for what
+was said to be saved. The system still has the bytes then, so this isn't about the power.

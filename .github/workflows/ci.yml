@@ -81,6 +81,8 @@ jobs:
           "$firn" backup t.firn copy.firn
           "$firn" check copy.firn
           [ "$("$firn" query copy.firn '[:find (count ?u) . :where [?u :user/name]]' | tr -d '\r')" = 2 ]
+      - name: Kill it while it writes
+        run: $(command -v python3 || command -v python) tools/crash.py dist/firn 30
       - name: Pack
         run: |
           name=firn-${{ matrix.target }}

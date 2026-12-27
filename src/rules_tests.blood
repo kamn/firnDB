@@ -5,7 +5,7 @@ priv fn entity(e: u64) -> Value { .Ref { e } }
 
 priv fn declared(mut db: Db, attrs: Vec<Attr>) -> str needs { std.sys.Clock, std.sys.Fs } { try { let _ = db.declare(attrs)?; "" } catch { e => reasons(e) } }
 
-/// The ledger of README.md.
+/// The ledger of docs/rules.md.
 priv fn ledger() -> Vec<Attr> {
     [
         Attr { name: "account/balance", kind: .Decimal, rules: [.Total { of: "entry/amount", by: "entry/account" }] },

@@ -1,4 +1,4 @@
-/// Datalog, in the notation of Datomic and Datahike. README.md is the guide.
+/// Datalog, in the notation of Datomic and Datahike. docs/queries.md is the guide.
 ///
 /// A query is compiled (names, kinds), planned (which clause goes when), then run. `or` and `not` become
 /// rules without a name, so there are five kinds of step: a pattern over facts, one over transaction
