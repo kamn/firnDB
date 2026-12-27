@@ -1816,6 +1816,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         // of them can end the query with an error: which one it is must not depend on this. A call keeps its rows.
         let flows = true
         for c in order.view_of()[at + 1..order.len()] { if can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } { flows = false } }
+        if by_key(cl.step, rows) is .Some(i) { sort_rows(mut rows, i) }
         if !cl.never { match cl.step {
             .Fact { .. } => for r in rows { if e.run_facts(p, dbs, table, body, at, r, flows, mut next, mut m)? { grew = true } },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next)?; spend(mut m, next.len() - n + 1)? },
@@ -1900,6 +1901,23 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
     if grew { for w in e.tables[table].waiting.clone() { e.jobs.push(.Feed { waiter: w }) } }
 }
 
+/// How many times `batch` rows wait for a step that looks each of them up, so that sorting them brings those of one block together.
+const SORTED: u64 = 64
+
+/// The place in the rows of what `step` looks up: an entity, or else the value of an attribute. None if there is nothing to sort by.
+priv fn by_key(step: Step, rows: Vec<Vec<Cell>>) -> Option<u64> {
+    let .Fact { e, attr, v, .. } = step else { return .None }
+    if rows.len() < 2 { return .None }
+    if e is .Var { i } && !(rows[0][i] is .Nil) { return .Some(i) }
+    if attr is .Some(_) && v is .Var { i } && !(rows[0][i] is .Nil) { return .Some(i) }
+    .None
+}
+
+/// Facts are read block by block, in the order of their keys. In any other order most blocks come and go once for each row.
+priv fn sort_rows(mut rows: Vec<Vec<Cell>>, i: u64) {
+    for k in 1..rows.len() { if rows[k][i] < rows[k - 1][i] { rows.sort_by { x, y => std.Ord.cmp(x[i], y[i]) }; return } }
+}
+
 /// Takes the row `r` through a step that reads facts. True if there is a new answer.
 priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, at: u64, r: Vec<Cell>, flows: bool, mut next: Vec<Vec<Cell>>, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
     let plan: view Plan = p.plans[e.tables[table].plan]
@@ -1909,11 +1927,12 @@ priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table:
     let .Fact { src, .. } = step else { return false }
     let grew = false
     let costs: u64 = if e.free { 0 } else { 1 }
+    let most: u64 = if at + 1 < order.len() && b.clauses[order[at + 1]].step is .Fact { .. } { m.batch.saturating_mul(SORTED) } else { m.batch }
     match_facts(dbs[src], step, b.clauses[order[at]].line, r) { x =>
         spend(mut m, costs)?
         if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
         next.push(x.clone())
-        if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+        if flows && next.len() >= most { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
     }?
     grew
 }
