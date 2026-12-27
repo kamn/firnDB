@@ -47,6 +47,30 @@ priv fn keep_asked(s: State, db: Db, by_entity: bool, prefix: str) {
 
 priv fn forget_asked(db: Db) { Mutex.with(db.noted) { n => n.keys = Set.new(); n.wide = false } }
 
+/// What was asked and not saved yet, for the `root` that the session had. The keys are as in `Noted`.
+@derive(std.Json)
+priv struct Pending { root: Sum, wide: bool, keys: Vec<str> }
+
+/// What was asked in this session since its last transaction, as a text, or nothing. A program that closes the session between a question and the
+/// `transact` that rests on it keeps this, and gives it to `asked_before` after it opened the session again.
+pub fn Db.asked(db: Db) -> Option<str> {
+    if db.mark.base is .None { return .None }
+    let p = Pending { root: Sum { b: db.mark.hash }, wide: false, keys: [] }
+    Mutex.with(db.noted) { n => p.wide = n.wide; for k in n.keys.items_view() { p.keys.push(k.clone()) } }
+    if p.keys.is_empty() { return .None }
+    p.keys.sort()
+    let text = std.json.encode<Pending>(p)
+    .Some("${std.enc.hex_str(std.hash.blake3(text))}$text")
+}
+
+/// Goes on with what `asked` gave. If the session has saved something since, that is over and nothing happens.
+pub fn Db.asked_before(db: Db, asked: str) fails { Error } {
+    if asked.len() < 64 || !asked.is_char_boundary(64) || std.enc.hex_str(std.hash.blake3(asked[64..asked.len()])) != asked[0..64] { fail refused("the list of what was asked is damaged") }
+    let p = try { std.json.decode<Pending>(asked[64..asked.len()].clone())? } catch { _ => fail refused("the list of what was asked is damaged") }
+    if db.mark.base is .None || p.root != (Sum { b: db.mark.hash }) { return }
+    Mutex.with(db.noted) { n => n.wide = n.wide || p.wide; for k in p.keys { let _ = n.keys.insert(k.clone()) } }
+}
+
 /// Only the attribute of `k`, or all if it has none.
 priv fn widened(k: str) -> str {
     let r = Reading { k, at: 1 }

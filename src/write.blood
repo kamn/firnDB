@@ -1,0 +1,244 @@
+/// Changes, attributes and values as text in EDN, for who doesn't write Blood. `clot` for a terminal is made of this.
+namespace clot
+
+/// What a text of changes says. `named` has the new entities, each with the name that the text gave it.
+@derive(Eq, Show)
+pub struct Changes { pub ops: Vec<Op>, pub named: Vec<(str, u64)> }
+
+/// The names of new entities get the numbers from `from` on, in turn. `top` is the highest number that the text itself uses.
+priv struct Newcomers { from: u64, names: Vec<str>, top: u64 }
+
+/// Reads changes in the notation of Datomic, for `transact`:
+///
+/// `[{:db/id "ana", :user/name "Ana"} [:db/add 7 :task/owner "ana"] [:db/retract 7 :task/percent 40]]`
+///
+/// An entity is a number, `[:user/email "ana@example.com"]` with a unique attribute, or a text: a name for a new one, the same in the whole text.
+/// `[:db/retract 7 :task/tag]` takes out all values, and `[:db/retractEntity 7]` all that is true of 7. For an attribute with many values
+/// a list adds each of them. What `pull` gives for an entity can be read again.
+pub fn Db.read_changes(db: Db, text: str) -> Changes needs { std.sys.Fs } fails { Error } {
+    let .Vector { items, line } = read_edn(text)? else { fail bad(1, "changes are a [...] of maps and of lists such as [:db/add 1 :user/name \"Ana\"]") }
+    if items.is_empty() { fail bad(line, "there are no changes") }
+    let n = Newcomers { from: db.fresh(), names: [], top: 0 }
+    let ops = changes_in(db.now(), items, line, mut n)?
+    // A new entity must not get a number that the text uses for another one.
+    if !n.names.is_empty() && n.top >= n.from {
+        n = Newcomers { from: n.top + 1, names: [], top: 0 }
+        ops = changes_in(db.now(), items, line, mut n)?
+    }
+    Changes { ops, named: Vec.from_fn(n.names.len(), { i => (n.names[i].clone(), n.from + i) }) }
+}
+
+priv fn changes_in(s: State, items: Vec<Form>, start: u64, mut n: Newcomers) -> Vec<Op> needs { std.sys.Fs } fails { Error } {
+    let ops: Vec<Op> = []
+    for x in items {
+        if x is .Dict { items: kv, line } { map_in(s, kv, line, mut n, mut ops)?; continue }
+        let .Vector { items: p, line } = x else { fail bad(start, "a change is a map or a list such as [:db/add 1 :user/name \"Ana\"]") }
+        let what = if p.is_empty() { "" } else if p[0] is .Keyword { s: k } { k.clone() } else { "" }
+        match (what, p.len()) {
+            ("db/add", 4) => {
+                let e = changed(s, p[1], line, mut n)?
+                let a = attr_of(s, p[2], line)?
+                ops.push(.Add { e, attr: s.attrs[a].name.clone(), v: new_value(s, a, p[3], line, mut n)? })
+            },
+            ("db/retract", 4) => {
+                let e = there(s, p[1], line, mut n)?
+                let a = attr_of(s, p[2], line)?
+                ops.push(.Del { e, attr: s.attrs[a].name.clone(), v: new_value(s, a, p[3], line, mut n)? })
+            },
+            ("db/retract", 3) => {
+                let e = there(s, p[1], line, mut n)?
+                let a = attr_of(s, p[2], line)?
+                let had = s.all(e, s.attrs[a].name)?
+                if had.is_empty() { fail bad(line, "entity $e has no :${s.attrs[a].name}") }
+                for v in had { ops.push(.Del { e, attr: s.attrs[a].name.clone(), v: v.clone() }) }
+            },
+            ("db/retractEntity", 2) => {
+                let e = there(s, p[1], line, mut n)?
+                let had = s.facts(e)?
+                if had.is_empty() { fail bad(line, "entity $e has no facts") }
+                for f in had { ops.push(.Del { e, attr: s.attrs[f.a].name.clone(), v: f.v.clone() }) }
+            },
+            _ => fail bad(line, "a change is [:db/add e :attr value], [:db/retract e :attr value], [:db/retract e :attr], [:db/retractEntity e] or a map"),
+        }
+    }
+    ops
+}
+
+/// `{:db/id 1, :user/name "Ana", :task/tag ["a" "b"]}`
+priv fn map_in(s: State, kv: Vec<Form>, line: u64, mut n: Newcomers, mut ops: Vec<Op>) needs { std.sys.Fs } fails { Error } {
+    let who: Option<u64> = .None
+    for i in 0..kv.len() / 2 {
+        for j in 0..i { if kv[2 * i] == kv[2 * j] { fail bad(line, "a map has a key twice") } }
+        if kv[2 * i] == (Form.Keyword { s: "db/id" }) { who = .Some(changed(s, kv[2 * i + 1], line, mut n)?) }
+    }
+    let .Some(e) = who else { fail bad(line, "a map needs a :db/id: the number of an entity, or a text as the name of a new one") }
+    if kv.len() == 2 { fail bad(line, "a map has only a :db/id") }
+    for i in 0..kv.len() / 2 {
+        if kv[2 * i] == (Form.Keyword { s: "db/id" }) { continue }
+        let a = attr_of(s, kv[2 * i], line)?
+        // With an attribute first, a list names one entity.
+        let vs: Vec<Form> = match kv[2 * i + 1] {
+            .Vector { items: xs, .. } => if s.attrs[a].many && !(!xs.is_empty() && xs[0] is .Keyword { .. } && s.attrs[a].kind == .Ref) { xs.clone() } else { [kv[2 * i + 1].clone()] },
+            v => [v.clone()],
+        }
+        if vs.is_empty() { fail bad(line, ":${s.attrs[a].name} has an empty list") }
+        for v in vs { ops.push(.Add { e, attr: s.attrs[a].name.clone(), v: new_value(s, a, v, line, mut n)? }) }
+    }
+}
+
+/// The entity that `f` names. A text is a new one.
+priv fn changed(s: State, f: Form, line: u64, mut n: Newcomers) -> u64 needs { std.sys.Fs } fails { Error } {
+    if f is .Text { s: name } {
+        if name.is_empty() { fail bad(line, "the name of a new entity is empty") }
+        if n.names.find_index({ x => x == name }) is .Some(i) { return n.from + i }
+        n.names.push(name.clone())
+        return n.from + n.names.len() - 1
+    }
+    // As a pull gives it.
+    if f is .Dict { items, .. } && items.len() == 2 && items[0] == (Form.Keyword { s: "db/id" }) { return changed(s, items[1], line, mut n)? }
+    let e = entity_of(s, f, line)?
+    if e == 0 { fail bad(line, if f is .Vector { items, .. } { "nobody has the :${s.attrs[attr_of(s, items[0], line)?].name} ${plain(items[1], line)?}" } else { "0 is no entity" }) }
+    n.top = std.num.max(n.top, e)
+    e
+}
+
+/// The same for one that has facts to take out.
+priv fn there(s: State, f: Form, line: u64, mut n: Newcomers) -> u64 needs { std.sys.Fs } fails { Error } {
+    if f is .Text { s: name } { fail bad(line, "\"$name\" is the name of a new entity, which has nothing to take out") }
+    changed(s, f, line, mut n)?
+}
+
+priv fn new_value(s: State, a: u64, f: Form, line: u64, mut n: Newcomers) -> Value needs { std.sys.Fs } fails { Error } {
+    let k = s.attrs[a].kind
+    if k == .Ref { return .Ref { e: changed(s, f, line, mut n)? } }
+    let c = constant(s, f, .Is { k }, line)?
+    c.value() ?? fail bad(line, "$c is not ${kind_word(k)}")
+}
+
+/// Reads an input for a query. An entity is written as `pull` gives it: `{:db/id 7}`. A number is only a number.
+pub fn Cell.read(text: str) -> Cell fails { Error } { cell_in(read_edn(text)?)? }
+
+priv fn cell_in(f: Form) -> Cell fails { Error } {
+    match f {
+        .Dict { items, line } => {
+            if items.len() == 2 && items[0] == (Form.Keyword { s: "db/id" }) && items[1] is .Int { n } && n > 0 { return .Ref { e: n.to_u64() } }
+            fail bad(line, "an entity is {:db/id 7}, and there are no other maps here")
+        },
+        .Vector { items, .. } => {
+            let out: Vec<Cell> = []
+            for x in items { out.push(cell_in(x)?) }
+            .List { items: out }
+        },
+        .Symbol { s } => fail bad(1, "$s means nothing here: a text needs quotes, as in \"$s\""),
+        _ => plain(f, 1)?,
+    }
+}
+
+// ---- Attributes ----
+
+/// Reads attributes for `declare`:
+///
+/// `[{:name :task/percent, :kind :int, :rules [[:range 0 100]]} {:name :task/tag, :kind :text, :many true}]`
+///
+/// The rules are `[:range 0 100]`, `[:between 0.5 nil]`, `[:length 3 254]`, `[:one-of "open" "done"]`, `[:needs :a/b]`, `[:at-most :a/b]`, `[:target :a/b]`,
+/// `[:total :of/this :by/that]` and `[:count :by/that 2 nil]`. `Attr.text` writes the same.
+pub fn read_attrs(text: str) -> Vec<Attr> fails { Error } {
+    let .Vector { items, line } = read_edn(text)? else { fail bad(1, "attributes are a [...] of maps such as {:name :user/name, :kind :text}") }
+    if items.is_empty() { fail bad(line, "there are no attributes") }
+    let out: Vec<Attr> = []
+    for x in items {
+        let .Dict { items: kv, line: at } = x else { fail bad(line, "an attribute is a map such as {:name :user/name, :kind :text}") }
+        out.push(attr_in(kv, at)?)
+    }
+    out
+}
+
+priv fn attr_in(kv: Vec<Form>, line: u64) -> Attr fails { Error } {
+    let a = Attr { name: "", kind: .Int }
+    let (kind, rules): (Option<Kind>, Vec<Form>) = (.None, [])
+    for i in 0..kv.len() / 2 {
+        for j in 0..i { if kv[2 * i] == kv[2 * j] { fail bad(line, "a map has a key twice") } }
+        let v: view Form = kv[2 * i + 1]
+        match (if kv[2 * i] is .Keyword { s } { s.clone() } else { "" }) {
+            "name" => a.name = name_in(v, line)?,
+            "kind" => {
+                let said = if v is .Keyword { s } { s.clone() } else { "" }
+                for k in KINDS { if std.text.lower(kind_name(k)) == said { kind = .Some(k) } }
+                if kind is .None { fail bad(line, "a :kind is :int, :text, :bool, :ref, :decimal, :instant, :uuid or :bytes") }
+            },
+            "many" => a.many = flag_in(v, "many", line)?,
+            "unique" => a.unique = flag_in(v, "unique", line)?,
+            "fulltext" => a.fulltext = flag_in(v, "fulltext", line)?,
+            "rules" => rules = if v is .Vector { items, .. } { items.clone() } else { fail bad(line, ":rules are a list of lists, such as [[:length 1 80]]") },
+            _ => fail bad(line, "an attribute has :name, :kind, :many, :unique, :fulltext and :rules"),
+        }
+    }
+    if a.name.is_empty() { fail bad(line, "an attribute needs a :name") }
+    a.kind = kind ?? fail bad(line, ":${a.name} needs a :kind")
+    for r in rules { a.rules.push(rule_in(r, a.kind, line)?) }
+    a
+}
+
+priv fn name_in(f: Form, line: u64) -> str fails { Error } { match f { .Keyword { s } => s.clone(), .Text { s } => s.clone(), _ => fail bad(line, "an attribute must be named here, such as :user/name") } }
+
+priv fn flag_in(f: Form, name: str, line: u64) -> bool fails { Error } { if f is .Bool { b } { b } else { fail bad(line, ":$name is true or false") } }
+
+priv fn length_in(f: Form, line: u64) -> u64 fails { Error } { if f is .Int { n } && n >= 0 { n.to_u64() } else { fail bad(line, "a rule needs a number from 0 on here") } }
+
+priv fn rule_in(f: Form, kind: Kind, line: u64) -> Rule fails { Error } {
+    let .Vector { items: p, line: at } = f else { fail bad(line, "a rule is a list, such as [:length 1 80]") }
+    match (if !p.is_empty() && p[0] is .Keyword { s } { s.clone() } else { "" }, p.len()) {
+        ("range", 3) => if p[1] is .Int { n: min } && p[2] is .Int { n: max } { return .Range { min, max } },
+        ("between", 3) => {
+            let ends: Vec<Option<Value>> = []
+            for x in [p[1].clone(), p[2].clone()] { ends.push(if x is .Nil { .None } else { let c = plain(x, at)?; .Some(fitted(c, kind).value() ?? fail bad(at, "$c can't be the end of a range")) }) }
+            return .Between { min: ends[0].clone(), max: ends[1].clone() }
+        },
+        ("length", 3) => return .Length { min: length_in(p[1], at)?, max: length_in(p[2], at)? },
+        ("needs", 2) => return .Needs { attr: name_in(p[1], at)? },
+        ("at-most", 2) => return .AtMost { attr: name_in(p[1], at)? },
+        ("target", 2) => return .Target { attr: name_in(p[1], at)? },
+        ("total", 3) => return .Total { of: name_in(p[1], at)?, by: name_in(p[2], at)? },
+        ("count", 4) => return .Count { by: name_in(p[1], at)?, min: length_in(p[2], at)?, max: if p[3] is .Nil { .None } else { .Some(length_in(p[3], at)?) } },
+        ("one-of", n) => if n > 1 {
+            let texts: Vec<str> = []
+            for i in 1..n { texts.push(if p[i] is .Text { s } { s.clone() } else { fail bad(at, "[:one-of ...] takes texts") }) }
+            return .OneOf { texts }
+        },
+        _ => (),
+    }
+    fail bad(at, "a rule is [:range 0 100], [:between 0.5 nil], [:length 3 254], [:one-of \"a\" \"b\"], [:needs :a/b], [:at-most :a/b], [:target :a/b], [:total :of/this :by/that] or [:count :by/that 2 nil]")
+}
+
+/// A name as a keyword, or in quotes if it could not be read again as one.
+priv fn name_text(s: str) -> str {
+    for i in 0..s.len() { if is_end(s.byte(i)) { return std.text.fmt_quoted(s) } }
+    if s.is_empty() { "\"\"" } else { ":$s" }
+}
+
+/// As `read_attrs` reads it.
+pub fn Attr.text(a: Attr) -> str {
+    let out = "{:name ${name_text(a.name)}, :kind :${std.text.lower(kind_name(a.kind))}"
+    if a.many { out.push(", :many true") }
+    if a.unique { out.push(", :unique true") }
+    if a.fulltext { out.push(", :fulltext true") }
+    if !a.rules.is_empty() { out.push(", :rules [${std.text.join(a.rules.map { r => rule_text(r) }, " ")}]") }
+    out.push("}")
+    out
+}
+
+priv fn rule_text(r: Rule) -> str {
+    match r {
+        .Range { min, max } => "[:range $min $max]",
+        .Between { min, max } => "[:between ${end_text(min)} ${end_text(max)}]",
+        .Length { min, max } => "[:length $min $max]",
+        .OneOf { texts } => "[:one-of ${std.text.join(texts.map { t => std.text.fmt_quoted(t) }, " ")}]",
+        .Needs { attr } => "[:needs ${name_text(attr)}]",
+        .AtMost { attr } => "[:at-most ${name_text(attr)}]",
+        .Target { attr } => "[:target ${name_text(attr)}]",
+        .Total { of, by } => "[:total ${name_text(of)} ${name_text(by)}]",
+        .Count { by, min, max } => "[:count ${name_text(by)} $min ${if max is .Some(n) { "$n" } else { "nil" }}]",
+    }
+}
+
+priv fn end_text(v: Option<Value>) -> str { if v is .Some(x) { "${Cell.of(x)}" } else { "nil" } }

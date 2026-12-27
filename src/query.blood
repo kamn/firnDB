@@ -291,7 +291,7 @@ priv fn entity_of(s: State, f: Form, line: u64) -> u64 needs { std.sys.Fs } fail
     fail bad(line, "an entity must be a number or [:attribute value] here")
 }
 
-priv fn Cell.value(c: Cell) -> Option<Value> {
+fn Cell.value(c: Cell) -> Option<Value> {
     match c {
         .Int { n } => .Some(.Int { n }),
         .Text { s } => .Some(.Text { s: s.clone() }),

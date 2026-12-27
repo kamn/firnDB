@@ -1,0 +1,136 @@
+/// Changes and attributes from text.
+namespace clot
+
+const HOUSE: str = "[{:name :p/id, :kind :text, :unique true} {:name :p/tag, :kind :text, :many true} {:name :p/boss, :kind :ref} {:name :p/likes, :kind :ref, :many true} {:name :p/pay, :kind :decimal} {:name :p/n, :kind :int}]"
+
+/// Reads and writes `text`, and gives the new names, or why not.
+priv fn wrote(mut db: Db, text: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    try { let c = db.read_changes(text)?; let _ = db.transact(c.ops)?; "${c.named}" } catch { Error.Query { line, why } => "line $line: $why", e => "$e" }
+}
+
+priv fn pulled(db: Db, e: u64) -> str needs { std.sys.Fs } fails { Error } { "${db.now().pull("[*]", e)?}" }
+
+priv fn named(xs: Vec<(str, u64)>) -> str { "$xs" }
+
+test "changes as text do what they say" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = Db.create("/w.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(read_attrs(HOUSE)?)?
+        assert wrote(mut db, "[{:db/id \"ana\", :p/id \"a\", :p/tag [\"x\" \"y\"], :p/pay 12} ; a name\n [:db/add \"bo\" :p/boss \"ana\"] [:db/add \"bo\" :p/id \"b\"] {:db/id \"ana\", :p/likes [\"bo\" \"ana\"]}]") == named([("ana", 1u64), ("bo", 2u64)])
+        assert pulled(db, 1)? == "{:db/id 1, :p/id \"a\", :p/tag [\"x\" \"y\"], :p/likes [{:db/id 2} {:db/id 1}], :p/pay 12M}"
+        assert pulled(db, 2)? == "{:db/id 2, :p/id \"b\", :p/boss {:db/id 1}}"
+        // By a unique value, where an entity is changed and where it is pointed to. One list is one entity, also for an attribute with many.
+        assert wrote(mut db, "[{:db/id [:p/id \"b\"], :p/boss [:p/id \"b\"], :p/likes [:p/id \"a\"], :p/pay 0.5}]") == "[]"
+        assert pulled(db, 2)? == "{:db/id 2, :p/id \"b\", :p/boss {:db/id 2}, :p/likes [{:db/id 1}], :p/pay 0.5M}"
+        assert wrote(mut db, "[[:db/retract 1 :p/tag \"x\"] [:db/retract 1 :p/likes] [:db/retract 1 :p/pay 12]]") == "[]"
+        assert pulled(db, 1)? == "{:db/id 1, :p/id \"a\", :p/tag [\"y\"]}"
+        assert wrote(mut db, "[[:db/retractEntity 1]]").contains("which has no facts")   // 2 likes 1
+        assert wrote(mut db, "[[:db/retractEntity 1] [:db/retract 2 :p/likes {:db/id 1}]]") == "[]"
+        assert db.now().entities()? == [2]
+    }
+}
+
+test "a new name never gets a number that the text uses" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = Db.create("/w.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(read_attrs(HOUSE)?)?
+        assert wrote(mut db, "[{:db/id \"z\", :p/n 1} {:db/id 2, :p/n 2} {:db/id 1, :p/n 3}]") == named([("z", 3u64)])
+        assert wrote(mut db, "[{:db/id \"y\", :p/n 1} {:db/id 4, :p/n 2}]") == named([("y", 5u64)])
+        assert wrote(mut db, "[{:db/id \"a\", :p/n 100} {:db/id 1, :p/n 2} {:db/id 2, :p/boss 9} {:db/id 9, :p/n 5}]") == named([("a", 10u64)])
+        assert wrote(mut db, "[[:db/add \"b\" :p/n 1] [:db/add 7 :p/likes 12] [:db/add 12 :p/n 1]]") == named([("b", 13u64)])
+    }
+}
+
+test "changes that can't be meant are refused with their line" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = Db.create("/w.clot")?
+        defer Db.close(move db)
+        let _ = db.declare(read_attrs(HOUSE)?)?
+        let _ = wrote(mut db, "[{:db/id 1, :p/id \"a\"}]")
+        for (text, why) in [
+            ("[]", "no changes"), ("{:db/id 1}", "changes are a"), ("[\n[:db/add 1 :p/n]]", "line 2: a change is"), ("[[:db/ad 1 :p/n 1]]", "a change is"), ("[5]", "a change is"),
+            ("[{:p/n 1}]", "needs a :db/id"), ("[{:db/id 1}]", "only a :db/id"), ("[{:db/id 1 :p/n 1 :p/n 2}]", "a key twice"), ("[{:db/id 1 :p/x 1}]", ":p/x is not in the schema"),
+            ("[{:db/id 1 :p/n \"1\"}]", "is not a whole number"), ("[{:db/id 1 :p/n nil}]", "nil is not"), ("[{:db/id 1 :p/n [1]}]", "is not a whole number"), ("[{:db/id 1 :p/tag []}]", "empty list"),
+            ("[{:db/id 0 :p/n 1}]", "0 is no entity"), ("[{:db/id \"\" :p/n 1}]", "is empty"), ("[{:db/id -1 :p/n 1}]", "an entity must be"), ("[{:db/id [:p/id \"zz\"] :p/n 1}]", "nobody has the :p/id \"zz\""), ("[{:db/id [:p/n 1] :p/n 1}]", "is not unique"),
+            ("[[:db/retract \"new\" :p/n 1]]", "nothing to take out"), ("[[:db/retract 1 :p/n]]", "has no :p/n"), ("[[:db/retractEntity 77]]", "has no facts"), ("[[:db/add 1 :p/boss \"typo\"]]", "which has no facts"),
+        ] {
+            let t = db.t()
+            let said = wrote(mut db, text)
+            if !said.contains(why) || db.t() != t { std.test.fail_msg("$text gave $said") }
+        }
+        for (text, why) in [
+            ("[{:name :a}]", "needs a :kind"), ("[{:kind :int}]", "needs a :name"), ("[{:name :a :kind :txt}]", "a :kind is"), ("[{:name :a :kind :int :uniq true}]", "an attribute has"), ("[{:name :a :kind :int :many 1}]", ":many is true or false"),
+            ("[{:name :a :kind :int :rules [[:range 1]]}]", "a rule is"), ("[{:name :a :kind :int :rules [[:length -1 2]]}]", "from 0 on"), ("[{:name :a :kind :int :kind :text}]", "a key twice"), ("[]", "no attributes"), ("[{:name :a :kind :text :rules [[:one-of]]}]", "a rule is"),
+        ] { let said = try { "${read_attrs(text)?}" } catch { e => "$e" }; if !said.contains(why) { std.test.fail_msg("$text gave $said") } }
+    }
+}
+
+test "inputs as text" {
+    assert Cell.read("{:db/id 7}")? == (.Ref { e: 7 })
+    assert Cell.read("[7 {:db/id 7} \"x\" :open]")? == (.List { items: [.Int { n: 7 }, .Ref { e: 7 }, .Text { s: "x" }, .Text { s: "open" }] })
+    // Any text that is shown can be read again.
+    for i in 0..300u64 { let s = "a"; s.push_char(std.text.Char(i.to_u32())); s.push("1"); let c: Cell = .Text { s }; assert Cell.read("$c")? == c }
+    assert Cell.read("\"\\u00e9\\u20AC\"")? == (.Text { s: "é€" })
+    for text in ["\"\\ud800\"", "\"\\x80\"", "\"\\u12\"", "\"\\q\"", "\"\\x"] { assert (try { let _ = Cell.read(text)?; false } catch { Error.Query { .. } => true, e => fail e }) }
+    for text in ["Ana", "{:db/id 0}", "{:a 1}", "1 2", ""] { assert (try { let _ = Cell.read(text)?; false } catch { Error.Query { .. } => true, e => fail e }) }
+}
+
+priv fn some_name(mut t: std.Tape) -> str { ["a", "a/b", "käse", "with space", "q\"x", "(", ""][t.pick(6)].clone() }
+
+priv fn attr_again(mut t: std.Tape) -> bool needs { std.test.Asserts } fails { Error } {
+    let end: Option<Value> = if t.bool() { .None } else { .Some([dec("-0.5"), dec("10"), .Instant { ms: 1_700_000_000_123 }][t.pick(3)].clone()) }
+    let max: Option<u64> = if t.bool() { .None } else { .Some(t.pick(9)) }
+    let every: Vec<Rule> = [
+        .Range { min: std.i64.MIN, max: t.pick(9).to_i64() }, .Between { min: end.clone(), max: .None }, .Between { min: .None, max: end.clone() }, .Length { min: 0, max: t.pick(99) }, .OneOf { texts: ["a b", some_name(mut t), "\n\\\""] },
+        .Needs { attr: some_name(mut t) }, .AtMost { attr: some_name(mut t) }, .Target { attr: some_name(mut t) }, .Total { of: some_name(mut t), by: some_name(mut t) }, .Count { by: some_name(mut t), min: t.pick(5), max },
+    ]
+    let a = Attr { name: some_name(mut t), kind: KINDS[t.pick(8)], many: t.bool(), unique: t.bool(), fulltext: t.bool(), rules: every.filter { _r => t.bool() }.map { r => r.clone() } }
+    let text = "[${a.text()} ${a.text()}]"
+    let got = read_attrs(text)?
+    if got != [a.clone(), a.clone()] { std.test.fail_msg("$text gave $got") }
+    true
+}
+
+test "attributes survive being written as text and read again" {
+    let proof = verify.check(name: "attrs", seed: 31, trials: 3000) { mut t => try { attr_again(mut t)? } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } } }
+    proof.assert_ok()
+}
+
+priv fn pulled_over(mut t: std.Tape, mut many: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error } {
+    let a = Db.create("/a.clot")?
+    defer Db.close(move a)
+    let b = Db.create("/b.clot")?
+    defer Db.close(move b)
+    let attrs = [Attr { name: "one/${kind_name(k)}", kind: k } for k in KINDS]
+    for k in KINDS { attrs.push(Attr { name: "many/${kind_name(k)}", kind: k, many: true }) }
+    let _ = a.declare(attrs)?
+    let _ = b.declare(read_attrs("[${std.text.join(a.now().attrs.to_vec().map { x => x.text() }, " ")}]")?)?
+    for _i in 0..1 + t.pick(4) {
+        let ops: Vec<Op> = []
+        for _j in 0..1 + t.pick(8) {
+            let v: Value = match t.pick(5) { 0 => .Instant { ms: t.pick(9).to_i64() * 1_000_000_007 }, 1 => .Bytes { b: Bytes.new([t.pick(256).to_u8()]) }, 2 => text("say \"hi\"\n\\ $"), _ => random_value(mut t) }
+            if v is .Ref { .. } { v = .Ref { e: 1 + t.pick(5) } }
+            ops.push(add(1 + t.pick(5), "${if t.bool() { "one" } else { "many" }}/${kind_name(kind_of(v))}", v))
+        }
+        let _ = try { a.transact(ops)? } catch { Error.Rejected { .. } => continue, e => fail e }
+    }
+    let who = a.now().entities()?
+    if who.len() > 2 { many += 1 }
+    if who.is_empty() { return true }
+    let maps: Vec<str> = []
+    for e in who { maps.push(pulled(a, e)?) }
+    let _ = b.transact(b.read_changes("[${std.text.join(maps, "\n")}]")?.ops)?
+    for e in who { if pulled(b, e)? != pulled(a, e)? { std.test.fail_msg("${pulled(b, e)?}\nand not ${pulled(a, e)?}") } }
+    b.now().entities()? == who
+}
+
+test "what pull gives can be written into another database" {
+    let many: u64 = 0
+    let proof = verify.check(name: "pulled", seed: 32, trials: 400) { mut t => provide { std.sys.MemFs, std.sys.Clock.Test } {
+        try { pulled_over(mut t, mut many)? } catch { e => { let x: Error = e; std.test.fail_msg("$x"); false } }
+    } }
+    proof.assert_ok()
+    if many < 100 { std.test.fail_msg("only $many with more than two entities") }
+}

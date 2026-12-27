@@ -320,3 +320,41 @@ test "an answer that is another one now is always told" {
     // No news, some, and answers that were another one.
     assert n[0] > 100 && n[1] > 80 && n[2] > 80
 }
+
+test "what was asked before a session was closed counts after it" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create(TEAM)?
+    defer Db.close(move db)
+    budgets(mut db)?
+    // Asked, closed, and saved after it was opened again, with and without more questions than are kept one by one.
+    for many in [0u64, 2 * ASKED] {
+        let file = "/s$many.clot"
+        let kept: Option<str> = .None
+        {
+            let s = Db.start_session([TEAM], file)?
+            defer Db.close(move s)
+            assert s.asked() is .None
+            let _ = s.now().get(1, "budget")?
+            for i in 0..many { let _ = s.now().get(100 + i, "tag")? }
+            kept = s.asked()
+        }
+        let list = kept ?? ""
+        {
+            let s = Db.open_session([TEAM], file)?
+            defer Db.close(move s)
+            for bad in ["", "x", "${list}x", "é$list"] { assert (try { s.asked_before(bad)?; false } catch { Error.Rejected { .. } => true, e => fail e }) }
+            assert s.asked() is .None
+            s.asked_before(list)?
+            assert s.asked() == .Some(list.clone())
+            let _ = s.transact([add(2, "plan", text("go$many"))])?
+            assert s.asked() is .None
+            s.asked_before(list)?   // too late
+            assert s.asked() is .None
+        }
+        let was: i64 = if many == 0 { 100 } else { 80 }
+        let _ = db.transact([add(1, "budget", int(was - 20))])?
+        let s = Db.open_session([TEAM], file)?
+        defer Db.close(move s)
+        assert news(db.preview(mut s)?) == "1 budget $was>${was - 20}"
+    }
+    assert db.asked() is .None
+} }

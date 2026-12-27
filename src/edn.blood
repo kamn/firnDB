@@ -127,11 +127,31 @@ priv fn Reader.string(mut r: Reader, raw: bool) -> str fails { Error } {
         r.at += 1
         if c == '"' { return out }
         let e = r.peek()
+        // `\x07` is how a text with such a character is written, and `\u00e9` is EDN's own.
+        if e == 'x' || e == 'u' {
+            let n = r.hex(if e == 'x' { 2 } else { 4 })?
+            if (e == 'x' && n > 0x7f) || (n >= 0xd800 && n <= 0xdfff) { fail bad(r.line, "a text has an escape that is no character") }
+            out.push_char(std.text.Char(n.to_u32()))
+            from = r.at
+            continue
+        }
         out.push(match e {
-            'n' => "\n", 't' => "\t", 'r' => "\r", '"' => "\"", '\\' => "\\",
+            'n' => "\n", 't' => "\t", 'r' => "\r", '"' => "\"", '\\' => "\\", '0' => "\u{0}",
             _ => fail bad(r.line, "a text has an unknown escape"),
         })
         r.at += 1
         from = r.at
     }
+}
+
+/// The number in the `n` hex digits after this place.
+priv fn Reader.hex(mut r: Reader, n: u64) -> u64 fails { Error } {
+    let out: u64 = 0
+    for i in 1..n + 1 {
+        let c: u8 = if r.at + i < r.text.len() { r.text.byte(r.at + i) } else { 0 }
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad(r.line, "a text has an escape without its $n hex digits") }
+        out = out * 16 + d.to_u64()
+    }
+    r.at += n + 1
+    out
 }

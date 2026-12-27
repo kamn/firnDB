@@ -1,0 +1,127 @@
+/// Whole commands, on files in memory: what they write, and how they end.
+namespace clot_cli
+
+/// What one command writes, with ` [n]` behind it if it doesn't end well. In `args` a `|` is between two arguments.
+priv fn sh(args: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = run(args.split("|"))
+    let said = "${std.sys.Stdio.Capture.stdout_text() ?? "?"}${std.sys.Stdio.Capture.stderr_text() ?? "?"}".trim().clone()
+    if code == 0 { said } else { "$said [$code]" }
+}
+
+const ATTRS: str = "[{:name :name, :kind :text, :unique true} {:name :budget, :kind :int, :rules [[:range 0 100]]} {:name :of, :kind :ref} {:name :plan, :kind :text}]"
+
+priv fn team() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    sh("create|/t.clot") == "made /t.clot" && sh("declare|/t.clot|$ATTRS") == "saved as transaction 1" &&
+        sh("add|/t.clot|[{:db/id \"red\", :name \"Red\", :budget 100} {:db/id \"blue\", :name \"Blue\", :budget 70, :of \"red\"}]") == "saved as transaction 2\n\"red\" is 1\n\"blue\" is 2"
+}
+
+test "commands on a database" { provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    assert team()
+    assert sh("schema|/t.clot").replace("\n", "") == ATTRS
+    assert sh("query|/t.clot|[:find ?n ?b :where [?e :name ?n] [?e :budget ?b]]") == "[\"Blue\" 70]\n[\"Red\" 100]"
+    assert sh("query|/t.clot|[:find ?n . :in $ ?e ?min :where [?e :name ?n] [?e :budget ?b] [(> ?b ?min)]]|{:db/id 1}|-5") == "\"Red\""
+    assert sh("query|/t.clot|--json|[:find ?n ?e :where [?e :name ?n]]") == "[[\"Blue\",2],[\"Red\",1]]"
+    assert sh("query|/t.clot|[:find ?e :where [?e :nam]]") == "clot: line 1: :nam is not in the schema [1]"
+    assert sh("query|/t.clot|[:find ?e :where [?e :name]]|--as-of|2|--since|1").ends_with("[2]")
+    assert sh("add|/t.clot|[{:db/id 1, :budget 101}]") == "clot: entity 1, budget: 101 breaks Range: it must be from 0 to 100 [1]"
+    assert sh("--json|add|/t.clot|[{:db/id 1, :budget 101}]") == "{\"error\":\"refused\",\"why\":\"entity 1, budget: 101 breaks Range: it must be from 0 to 100\",\"broken\":[{\"e\":1,\"attr\":\"budget\",\"why\":\"101 breaks Range: it must be from 0 to 100\"}]} [1]"
+    // From standard input and from a file.
+    std.sys.Stdio.Capture.feed_text("[{:db/id 1, :budget 50}]")
+    assert sh("add|/t.clot|-") == "saved as transaction 3"
+    assert sh("add|/t.clot|[{:db/id 1, :budget 50}]") == "nothing to change: that is all true already"
+    std.sys.write_text("/q.edn", "[:find ?b . :in $ % :where (b ?b)]")?
+    std.sys.write_text("/r.edn", "[[(b ?b) [1 :budget ?b]]]")?
+    assert sh("query|/t.clot|/q.edn|@/r.edn") == "50"
+    assert sh("query|/t.clot|/q.edn|@/r.edn|--as-of|2") == "100"
+    assert sh("query|/t.clot|[:find ?b ?new :where [1 :budget ?b _ ?new]]|--history") == "[50 true]\n[100 false]\n[100 true]"
+    assert sh("show|/t.clot|2") == "{:db/id 2\n :name \"Blue\"\n :budget 70\n :of {:db/id 1}}"
+    assert sh("show|/t.clot|1|--as-of|2|--json") == "{\"db/id\":1,\"name\":\"Red\",\"budget\":100}"
+    assert sh("show|/t.clot|9") == "clot: entity 9 has no facts [1]"
+    assert sh("show|/t.clot|1|--as-of|9") == "clot: there is no transaction 9: the last one is 3 [1]"
+    assert sh("show|/t.clot|1|--as-of|soon").starts_with("clot: soon is not a transaction")
+    assert sh("check|/t.clot") == "no damage in 3 transactions"
+    // A database doesn't get a file with what was asked.
+    assert !std.sys.Fs.exists("/t.clot.asked")?
+    // With more facts than stay in memory, only `check` reads the old ones.
+    let many: Vec<str> = []
+    for i in 0..11_000u64 { many.push("{:db/id ${10 + i} :budget 1}") }
+    std.sys.Fs.write("/big.clot", std.sys.Fs.read("/t.clot")?)?
+    std.sys.Stdio.Capture.feed_text("[${std.text.join(many, " ")}]")
+    assert sh("add|/big.clot|-") == "saved as transaction 4" && sh("add|/big.clot|[{:db/id 1, :budget 3}]") == "saved as transaction 5"
+    let big = std.sys.Fs.read("/big.clot")?
+    big[8300] ^= 1
+    std.sys.Fs.write("/big.clot", big)?
+    let said = sh("check|/big.clot")
+    assert said.starts_with("damaged:\n  at byte 8192: transaction 1 is damaged") && said.ends_with("needs a backup. [1]")
+    let b = std.sys.Fs.read("/t.clot")?
+    b[8300] ^= 1
+    std.sys.Fs.write("/t.clot", b)?
+    // Small as it is, all of it is read when it is opened.
+    assert sh("check|/t.clot") == "clot: damaged at byte 8192: transaction 1 is damaged [1]"
+    assert sh("show|/none.clot|1").ends_with("[1]") && !std.sys.Fs.exists("/none.clot")?
+} }
+
+test "sessions, and what was read in one command and used in another" { provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    for (s, asked) in [("/m.clot", "/m.clot.asked"), ("#m", "/t.clot#m.asked")] {
+        if std.sys.Fs.exists("/t.clot")? { std.sys.Fs.remove("/t.clot")? }
+        assert team()
+        assert sh("start|$s") == "clot: say with --on what the session begins on [1]"
+        assert sh("start|$s|--on|/t.clot") == "began $s at transaction 2"
+        assert sh("show|$s|1").ends_with("[1]")
+        // Read, and only then saved.
+        assert sh("query|$s|[:find ?b . :where [1 :budget ?b]]|--on|/t.clot") == "100"
+        assert std.sys.Fs.exists(asked)?
+        assert sh("add|$s|[{:db/id 2, :plan \"spend 100\"} {:db/id 2, :budget 60} {:db/id \"n\", :name \"New\"}]|--on|/t.clot").starts_with("saved as transaction 3")
+        assert !std.sys.Fs.exists(asked)?
+        assert sh("add|/t.clot|[{:db/id 1, :budget 50} {:db/id 2, :budget 65} {:db/id \"n\", :name \"Old\"}]").starts_with("saved as transaction 3")
+        let p = sh("preview|/t.clot|$s")
+        assert p.contains("OUTDATED entity 1, budget: the session read 100, and transaction 3 rests on that. Now it is 50")
+        assert p.contains("CLASH 2:budget: both changed it\n  was     70\n  main    65\n  session 60") && p.contains("entity 3 of the session becomes 4") && !p.contains("ready")
+        assert sh("merge|/t.clot|$s").contains("pick a side [1]")
+        assert sh("merge|/t.clot|$s|--take|2:budge=main") == "clot: --take 2:budge=main: there is no such clash [1]"
+        assert sh("merge|/t.clot|$s|--take|2:budget=both").ends_with("the side is main or session [1]")
+        // One pick wins over that for all, wherever it stands.
+        assert sh("merge|/t.clot|$s|--take|2:budget=session|--take|main").starts_with("merged as transaction 4")
+        assert sh("query|/t.clot|[:find ?b . :where [2 :budget ?b]]") == "60"
+        assert sh("preview|/t.clot|$s") == "nothing new in the session"
+        assert sh("add|/t.clot|[{:db/id 1, :budget 51}]") == "saved as transaction 5"
+        assert sh("catch-up|$s|--on|/t.clot").starts_with("$s has all of it now")
+        assert sh("query|$s|[:find ?b . :where [1 :budget ?b]]|--on|/t.clot") == "51"
+    }
+    // What was asked goes along when the session moves.
+    assert sh("split-off|/t.clot|#m|/out.clot") == "#m is in /out.clot now: use it with --on /t.clot"
+    assert std.sys.Fs.exists("/out.clot.asked")? && !std.sys.Fs.exists("/t.clot#m.asked")?
+    assert sh("bring-in|/t.clot|/out.clot|#m") == "/out.clot is #m in /t.clot now" && std.sys.Fs.exists("/t.clot#m.asked")?
+    assert sh("sessions|/t.clot") == "#m"
+    assert sh("start|#n|--on|/t.clot|--on|#m").starts_with("began #n") && sh("sessions|/t.clot") == "#m\n#n on #m"
+    // The database knows what a session inside is on.
+    assert sh("add|#n|[{:db/id 1, :budget 7}]|--on|/t.clot").starts_with("saved")
+    assert sh("merge|#m|#n|--on|/t.clot").starts_with("merged") && sh("merge|/t.clot|#m").starts_with("merged")
+    assert sh("query|/t.clot|[:find ?b . :where [1 :budget ?b]]") == "7"
+    assert sh("drop-session|/t.clot|#n") == "#n is gone" && sh("drop-session|/t.clot|#m") == "#m is gone" && sh("sessions|/t.clot") == "no sessions inside"
+    assert !std.sys.Fs.exists("/t.clot#m.asked")? && sh("check|/t.clot").starts_with("no damage")
+} }
+
+test "a part goes away and comes back" { provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    assert team()
+    assert sh("copy-out|/t.clot|/p.clot").ends_with("give their numbers, or --find [1]")
+    assert sh("copy-out|/t.clot|/p.clot|1|--find|[:find [?e ...] :where [?e :name \"Red\"]]") == "copied 1 entities to /p.clot"
+    assert sh("show|/p.clot|2").starts_with("clot: not in this part, entity 2")
+    assert sh("query|/p.clot|[:find ?n :where [?e :name ?n]]").contains("with --here the question")
+    assert sh("query|/p.clot|[:find ?n :where [?e :name ?n]]|--here") == "[\"Red\"]"
+    assert sh("query|/p.clot|[:find ?b . :where [1 :budget ?b]]") == "100"
+    assert sh("add|/p.clot|[{:db/id 1, :plan \"spend 100\"}]") == "saved as transaction 3"
+    assert sh("add|/t.clot|[{:db/id 1, :budget 50}]") == "saved as transaction 3"
+    assert sh("take-back|/t.clot|/p.clot|/b.clot").starts_with("/b.clot has the work")
+    let p = sh("preview|/t.clot|/b.clot")
+    assert p.contains("+ 1 :plan \"spend 100\"") && p.contains("OUTDATED entity 1, budget") && p.ends_with("ready to merge")
+    assert sh("merge|/t.clot|/b.clot").starts_with("merged as transaction 4")
+    assert sh("reindex|/t.clot") == "made the indexes of /t.clot again" && sh("reindex|/b.clot|--on|/t.clot").starts_with("made")
+} }
+
+test "every kind of value is JSON" {
+    let c = clot.Cell.read("[nil true -5 1.50 \"a\\\"\\n\" {:db/id 7} #inst \"2026-12-25\" #uuid \"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\" #bytes \"0aff\" []]")?
+    assert json(c) == "[null,true,-5,\"1.5\",\"a\\\"\\n\",7,\"2026-12-25T00:00:00.000Z\",\"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\",\"0aff\",[]]"
+}

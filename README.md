@@ -32,6 +32,31 @@ fn tour() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 }
 ```
 
+## In a terminal
+
+```sh
+blood build clot_cli.main --release -o ~/.local/bin/clot      # any folder that is in your PATH
+clot create team.clot
+clot declare team.clot '[{:name :user/name, :kind :text, :unique true}
+                         {:name :task/owner, :kind :ref}
+                         {:name :task/percent, :kind :int, :rules [[:range 0 100]]}]'
+clot add team.clot '[{:db/id "ana", :user/name "Ana"} {:db/id "job", :task/owner "ana", :task/percent 40}]'
+clot query team.clot '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
+clot show team.clot 2 --as-of 2026-12-25
+```
+
+`clot --help` has all commands, for [sessions](#sessions) and [parts](#taking-a-part-along) too.
+
+- **Changes** are in the notation of Datomic: `[:db/add e :attr value]`, `[:db/retract e :attr value]`, `[:db/retract e :attr]` for all its values, `[:db/retractEntity e]`, or a map. `e` is
+  a number, `[:user/name "Ana"]` with a unique attribute, or a text, which is the name of a new entity in this one text. All of it is saved, or nothing. What `show` gives can be changed and added again.
+- **`declare` replaces all rules of an attribute that is there.** `clot schema` shows what there is, in the text that `declare` takes.
+- **For programs**: `--json` for one line of JSON, also for errors. The exit code is 0, 1 if it was refused or failed, and 2 if the command makes no sense. Decimals, times, uuids and bytes are texts in JSON.
+- A text can also be the name of a file, or `-` for standard input. An input of a query is EDN: `"Ana"`, `5`, `{:db/id 7}` for an entity, and `@rules.edn` for `%`.
+- A session needs `--on team.clot` whenever it is used by itself. What it read and nothing was saved after yet is in `monday.clot.asked` beside it, so that a preview can tell what is outdated.
+- If another command has the file, a command waits for up to 5 seconds.
+
+In Blood the same texts are read by `db.read_changes(text)?`, `clot.read_attrs(text)?` and `clot.Cell.read(text)?`.
+
 ## Correct data
 
 A refinement type such as Blood's `type Percent = u64 where self <= 100` protects one program. A database file
