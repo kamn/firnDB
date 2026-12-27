@@ -383,7 +383,7 @@ changed since, and answers every query, also about the past. Nothing is copied: 
 
 ```rust
 fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    let s = clot.Db.start_session("team.clot", "monday.clot")?   // later `open_session`
+    let s = clot.Db.start_session(["team.clot"], "monday.clot")?   // later `open_session`
     defer clot.Db.close(move s)
     let _ = s.transact([.Add { e: 1, attr: "user/name", v: .Text { s: "Anna" } }])?
 
@@ -405,12 +405,21 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   Nobody guesses that two entities are the same: with a `unique` attribute that is refused.
 - **A merge is one transaction**, with the session's own behind it, so the session's file can be deleted. Or it goes on, and the
   next merge brings only what is new.
-- A session doesn't see what comes into the main database later. For that, merge and start another one.
+- **A session can catch up** with what came into the main database since: `let plan = s.preview_catch_up()?`, picks as for a merge,
+  `s.catch_up(plan)?`. It then begins on the main database as it is now, with its work so far as one transaction on top.
+  The steps are in the `merged` of that one, with their times, but `as_of` shows none of those moments any more. After a power cut
+  the session is the old one or the new one. The old version stays in the file, for sessions that began on it.
+- **A session can `declare`.** A merge knows attributes by name. One that is new comes along, in the same transaction. If both sides changed one, that is
+  in `plan.attr_clashes`, with a side to pick. If the kinds differ, only the main database's can stay: to keep the session's values,
+  move them to another name there first. A stricter rule is checked on all facts of the main database.
+- **A session can begin on a session**: `start_session(["team.clot", "monday.clot"], "try.clot")`. Merge it into that one, and that one into the
+  database. It needs all the files under it. If the one under it catches up, it goes on as it was, but has to catch up too before
+  it can be merged. Each level adds some 3% to a lookup and 35 ms to opening, for sessions of 5,000 changes.
 - Others can write the main database while sessions read it. If they wrote over what a session was reading, the error is `Moved`:
   call `refresh`. No answer is ever wrong because of it.
 - Reads are as quick as in the main database. With 2 million facts, a merge of 5,000 changed values takes 0.18 s, as a plain transaction
-  does, and its preview 0.33 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
-- A session can't `declare`, begin on another session, or be opened without its main database. If that is lost, so is what the session read there.
+  does, and its preview 0.33 s. Catching up takes 0.2 s, and its preview 0.4 s. The session's file has 34 KB then. A preview also reads each transaction since the session began.
+- A session can't be opened without what it began on. If that is lost, so is what the session read there.
 - It can't merge a pair of rules that only a person knows, such as "one of these two is on call". Make it a `Rule`.
 
 ## Limits

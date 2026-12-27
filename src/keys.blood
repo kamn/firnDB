@@ -88,6 +88,9 @@ priv fn word_keys(h: Hit, end: Option<(u64, u64)>) -> Vec<str> {
     each_once(words_of(s)).map { w => "${of_word(h.f.a, w)}$tail" }
 }
 
+/// Where the words of attribute `a` begin.
+priv fn of_words(a: u64) -> str { let k: Vec<u8> = []; push_number(mut k, a); k.push(WORD.to_u8()); text_of(k) }
+
 /// Whether a key by attribute is one of a word.
 priv fn is_word(k: str) -> bool { let r = Reading { k, at: 0 }; let _ = next_number(mut r); r.k.byte(r.at).to_u64() == WORD }
 

@@ -11,7 +11,7 @@ const MOST: u64 = 1000
 /// Reads the whole file, and changes nothing. It finds each damaged mark, frame and block of a run that is in use, and
 /// each difference between the log and its indexes, up to 1,000 of them. What needs a damaged part isn't compared.
 /// It also checks that each byte belongs to one thing: the log, a run in use, the last list of runs, or what is free. What
-/// is free isn't read. `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
+/// is free isn't read, and neither are the versions of a session before it was moved up. `reindex` repairs what is wrong in runs. Damage of a transaction can only be repaired with a backup.
 pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     if db.poisoned { fail .Poisoned }
     let out: Vec<Damage> = []
@@ -138,8 +138,8 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
     let (sum, whole, led): ([u64; 4], bool, bool) = ([0u64; 4], true, guided)
     let m = origin(db.mark)
     let schemas: Vec<Schema> = [Schema { t: 0, attrs: [] }]
-    // A session has the attributes of its main database, and none of its own.
-    if !db.under.is_empty() { schemas = db.schemas.clone() }
+    // A session goes on from the attributes of what it began on.
+    if !db.under.is_empty() { schemas = db.schemas.filter({ s => s.t <= m.t }).map { s => Schema { t: s.t, attrs: s.attrs.clone() } } }
     let top = base_of(db.mark).top
     let keys = walks_in(db, [BY_TX], 0, "", false)
     let owner = owners(db, [BY_TX])
@@ -201,7 +201,7 @@ priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
     all.append_move(foot_place(db.mark.foot))
     all.push(Piece { from: db.mark.end, to: db.mark.end })
     all.sort_by { x, y => std.Ord.cmp((x.from, x.to), (y.from, y.to)) }
-    let at = DATA
+    let at = base_of(db.mark).from
     for x in all {
         if x.from != at { say(mut out, x.from, if x.from < at { "two things are in one place" } else { "nothing is said about what is before this" }) }
         at = std.num.max(at, x.to)
@@ -241,11 +241,11 @@ priv fn verify_facts(db: Db, tree: u64, firsts: Vec<u64>, mut out: Vec<Damage>) 
         }
         if end is .None && over is .Some(_) && h == was && word == was_word {
             right = right && live && owner[i] != from
-            if searched { balance(mut words, h, .None, word) }
+            if searched && h.f.t > base { balance(mut words, h, .None, word) }
         } else {
             if h.f.t <= base {
-                // A session has only the end of what was true before it.
-                right = right && live && over is .Some(_)
+                // A session has only the end of what was true before it, and words if it made the attribute searchable.
+                right = right && ((live && over is .Some(_)) || (word && live == (over is .None) && !had_words(view_at(db, base), h.f.a)))
             } else {
                 if !word { count_in(mut sum, h.e, h.f.a, h.f.v, h.f.t, h.i, true) }
                 right = right && live == (over is .None) && in_run(firsts, h.f.t, owner[i], word)
@@ -253,20 +253,37 @@ priv fn verify_facts(db: Db, tree: u64, firsts: Vec<u64>, mut out: Vec<Damage>) 
             if !word && !was_word && h.e == was.e && h.f.a == was.f.a && h.f.v == was.f.v { right = right && (end is .Some(o) && o < (h.f.t, h.i)) }
             from = owner[i]
         }
-        if searched { balance(mut words, h, over, !word) }
+        // For the facts that a session began with, see below.
+        if searched && (h.f.t > base || (over is .Some(o) && o.0 > base)) { balance(mut words, h, over, !word) }
         if !right { say(mut out, if i < m.runs.len() { m.runs[i].root.at } else { db.mark.end }, "a fact of entity ${h.e} from transaction ${h.f.t} is not where it must be in an index") }
         was = move h
         end = over
         was_word = word
     }
+    if tree == BY_ATTR { for a in own_words(db) {
+        // These facts are in what the session began on, and their words are here. As readers see both, they must be the same.
+        let (facts, theirs) = (walks(db, [tree, PAST + tree], 0, of_kind(a, .Text)), walks_in(db, [tree, PAST + tree], 0, of_words(a), false))
+        let all: [u64; 4] = [0u64; 4]
+        while next_key(mut facts)? is .Some((k, _)) {
+            let r = Reading { k, at: 0 }
+            let h = read_key(mut r, false)
+            balance(mut all, h, if r.at < k.len() { .Some((next_number(mut r), next_number(mut r))) } else { .None }, true)
+        }
+        while next_key(mut theirs)? is .Some((k, _)) { add_key(mut all, k, false) }
+        if all != [0u64; 4] { say(mut out, db.mark.foot.at, "the words are not the ones of the facts that the session began with") }
+    } }
     if words != [0u64; 4] { say(mut out, db.mark.foot.at, "the words are not the ones of the facts by attribute") }
     sum
 }
 
+priv fn had_words(s: State, a: u64) -> bool { a < s.attrs.len() && s.attrs[a].fulltext }
+
 /// Adds the words of `h` to `sum`, or takes them away.
 priv fn balance(mut sum: [u64; 4], h: Hit, end: Option<(u64, u64)>, plus: bool) {
-    for k in word_keys(h, end) {
-        let x = four(std.hash.blake3(std.bytes.of_str(k).view_of()))
-        for j in 0..4u64 { sum[j] = if plus { sum[j].wrapping_add(x[j]) } else { sum[j].wrapping_sub(x[j]) } }
-    }
+    for k in word_keys(h, end) { add_key(mut sum, k, plus) }
+}
+
+priv fn add_key(mut sum: [u64; 4], k: str, plus: bool) {
+    let x = four(std.hash.blake3(std.bytes.of_str(k).view_of()))
+    for j in 0..4u64 { sum[j] = if plus { sum[j].wrapping_add(x[j]) } else { sum[j].wrapping_sub(x[j]) } }
 }

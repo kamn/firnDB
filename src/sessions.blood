@@ -4,6 +4,11 @@
 /// database: the hashes and the numbers of the transactions go on from there. So who reads it looks in the main database as
 /// that was at the time, and then at what the session has, just as facts in memory lie over those in runs.
 ///
+/// A session can begin on another one in the same way, and so on. Below, "main database" is then the session it began on.
+///
+/// `catch_up` moves the start of a session to what its main database has now. The new start is written behind all that the file had, with one
+/// transaction for all the work so far, and the marks lead there. What the file had stays: a session that began on it reads it.
+///
 /// The main database is read without a lock, while others write there. Its log and what a block says never change, but
 /// the space of a run that was merged gets other bytes. The hash tells, and `refresh` finds where the facts are now.
 namespace clot
@@ -35,9 +40,16 @@ pub struct Clash {
     priv ops: Vec<Op>,
 }
 
-/// What a merge would do. `ops` is what changes in the main database without the clashes, and `broken` the rules that this
+/// Both sides changed what an attribute is. `was` is none if both made it. Of two kinds only the one of the main database can stay: `Main` leaves
+/// the session's values out, and to keep them, move them to an attribute with another name in the session first.
+@derive(Eq, Show)
+pub struct AttrClash { pub was: Option<Attr>, pub main: Attr, pub session: Attr, pub why: str, pub pick: Option<Side> = .None }
+
+/// What a merge would do. `attrs` and `ops` are what changes in the main database without the clashes, and `broken` the rules that this
 /// would break.
 pub struct MergePlan {
+    pub attrs: Vec<Attr>,
+    pub attr_clashes: Vec<AttrClash>,
     pub ops: Vec<Op>,
     pub clashes: Vec<Clash>,
     pub broken: Vec<Broken>,
@@ -48,40 +60,62 @@ pub struct MergePlan {
     priv roots: ([u8; 32], [u8; 32]),
 }
 
-/// Begins a session at `path`, on what the database at `main` has now. Nothing is copied, and `main` isn't changed.
-pub fn Db.start_session(main: str, path: str) -> Db needs { std.sys.Fs } fails { Error } { session_with(main, path, .Make, Limits {})? }
+/// Begins a session at `path`, on what is there now. `on` is the path of the main database, and to begin on a session, then those of all sessions
+/// down to that one. Nothing is copied, and none of them is changed.
+pub fn Db.start_session(on: Vec<str>, path: str) -> Db needs { std.sys.Fs } fails { Error } { session_with(on, path, .Make, Limits {})? }
 
-/// Opens a session. `main` is the database that it began on, which can have changed since.
-pub fn Db.open_session(main: str, path: str) -> Db needs { std.sys.Fs } fails { Error } { session_with(main, path, .Open, Limits {})? }
+/// Opens a session. `on` is as in `start_session`, and can have changed since.
+pub fn Db.open_session(on: Vec<str>, path: str) -> Db needs { std.sys.Fs } fails { Error } { session_with(on, path, .Open, Limits {})? }
 
 /// `Db.reindex` for a session.
-pub fn Db.reindex_session(main: str, path: str) needs { std.sys.Fs } fails { Error } { let db = session_with(main, path, .Again, Limits {})?; Db.close(move db) }
+pub fn Db.reindex_session(on: Vec<str>, path: str) needs { std.sys.Fs } fails { Error } { let db = session_with(on, path, .Again, Limits {})?; Db.close(move db) }
 
-priv fn session_with(main: str, path: str, how: How, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
-    let m = look_at(main, limits)?
+priv fn session_with(on: Vec<str>, path: str, how: How, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
+    if on.is_empty() { fail refused("a session begins on a database: say which") }
+    let m = look_at(on, limits, 0)?
     let base: Option<Base> = if how == .Make { .Some(Base { t: m.mark.t, hash: m.mark.hash, top: m.top }) } else { .None }
     let under: Vec<Db> = Vec.new_linear()
     under.push_linear(move m)
-    start_as(path, how, limits, move under, base)?
+    start_as(path, how, limits, move under, base, on, 0)?
 }
 
-/// Opens a database to read it. If its writer wrote over what this was reading, it begins again.
-priv fn look_at(path: str, limits: Limits) -> Db needs { std.sys.Fs } fails { Error } {
-    for _i in 0..9u64 { try { return start_as(path, .Look, limits, Vec.new_linear(), .None)? } catch { Error.Corrupt { .. } => continue, e => fail e } }
-    start_as(path, .Look, limits, Vec.new_linear(), .None)?
+/// Opens the last of `on` to read it, as it was before it was moved up `back` times. If a writer wrote over what this was reading, it begins again.
+priv fn look_at(on: Vec<str>, limits: Limits, back: u64) -> Db needs { std.sys.Fs } fails { Error } {
+    for _i in 0..9u64 { try { return look_once(on, limits, back)? } catch { Error.Corrupt { .. } | Error.Moved => continue, e => fail e } }
+    look_once(on, limits, back)?
 }
 
-/// Takes from the main database where a session begins.
+priv fn look_once(on: Vec<str>, limits: Limits, back: u64) -> Db needs { std.sys.Fs } fails { Error } {
+    let n = on.len() - 1
+    if n == 0 { return start_as(on[0], .Look, limits, Vec.new_linear(), .None, [], back)? }
+    let m = look_once(on.slice(0, n), limits, 0)?
+    let under: Vec<Db> = Vec.new_linear()
+    under.push_linear(move m)
+    start_as(on[n], .Look, limits, move under, .None, on.slice(0, n), back)?
+}
+
+/// Takes from the main database where a session begins. If that was moved up since, it goes back to the version that has it.
 priv fn begin_at(mut db: Db, b: Base) needs { std.sys.Fs } fails { Error } {
-    if b.t > db.under[0].mark.t || hash_after(db.under[0], b.t)? != four(b.hash) { fail Error.Corrupt { at: 0, why: "the session didn't begin on this database, or that is an older copy of it" } }
+    if !has_base(db.under[0], b)? { find_base(mut db, b)? }
     db.schemas = db.under[0].schemas.filter({ s => s.t <= b.t }).map { s => Schema { t: s.t, attrs: s.attrs.clone() } }
     db.covered = b.t
     db.top = b.top
     db.at = if b.t == 0 { 0 } else { spot_of(db.under[0], b.t)?.at }
 }
 
+priv fn has_base(db: Db, b: Base) -> bool needs { std.sys.Fs } fails { Error } { b.t <= db.mark.t && b.t >= base_of(db.mark).t && hash_after(db, b.t)? == four(b.hash) }
+
 /// The hash of the log up to transaction `t`.
 priv fn hash_after(db: Db, t: u64) -> [u64; 4] needs { std.sys.Fs } fails { Error } { if t == 0 { [0u64; 4] } else { spot_of(db, t)?.hash } }
+
+/// The last mark of a session before it was moved up to where `m` says that it begins.
+priv fn mark_before(fd: std.os.Fd, m: Mark) -> Mark needs { std.sys.Fs } fails { Error } {
+    let at = base_of(m).from - MARK_OF_SESSION
+    let b = std.bytes.Bytes.new()
+    try { let _ = std.sys.Fs.read_at(fd, at, MARK_OF_SESSION, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+    let .Some(x) = read_mark(b.view_of(), 0) else { fail Error.Corrupt { at, why: "the mark of a session before it was moved up is damaged" } }
+    x.clone()
+}
 
 /// Which list of runs the marks in a file lead to now.
 priv fn last_list(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -96,22 +130,43 @@ priv fn last_list(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Error } {
 /// it is needed after the error `Moved`.
 pub fn Db.refresh(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if db.under.is_empty() { return }
-    for _i in 0..9u64 {
-        if last_list(db.under[0].fd)? == db.under[0].mark.list { return }
-        try { db.under[0].look_again()? } catch { Error.Corrupt { .. } => continue, e => fail e }
+    db.under[0].refresh()?
+    if last_list(db.under[0].fd)? == db.under[0].seen { return }
+    let b = base_of(db.mark)
+    for i in 0..9u64 {
+        try { look_again(mut db.under[0])?; if !has_base(db.under[0], b)? { find_base(mut db, b)? }; return } catch { Error.Corrupt { at, why } => { if i == 8 { fail Error.Corrupt { at, why } }; continue }, Error.Moved => { db.under[0].refresh()?; continue }, e => fail e }
     }
-    db.under[0].look_again()?
+    fail Error.Moved
 }
 
-/// Reads an open database that others write from its marks on, as `open` does.
-priv fn Db.look_again(mut db: Db) needs { std.sys.Fs } fails { Error } {
+/// Goes back in the main database to the version that has `b`.
+priv fn find_base(mut db: Db, b: Base) needs { std.sys.Fs } fails { Error } {
+    db.under[0].back = 0
+    look_again(mut db.under[0])?
+    while !has_base(db.under[0], b)? {
+        if base_of(db.under[0].mark).from == DATA { fail Error.Corrupt { at: 0, why: "the session didn't begin on this database, or that is an older copy of it" } }
+        db.under[0].back += 1
+        look_again(mut db.under[0])?
+    }
+}
+
+/// Reads an open database from its marks on, as `open` does, and changes nothing in the file.
+priv fn look_again(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    clear_all(mut db)
+    recover(mut db, "", .Look, .None)?
+}
+
+/// Takes out all that is known of the file.
+priv fn clear_all(mut db: Db) {
     db.runs = []
     db.tail = no_tail()
     db.covered = 0
+    db.free = []
+    db.reach = DATA
+    db.merge = no_merge()
     db.schemas = [Schema { t: 0, attrs: [] }]
     db.at = 0
     db.top = 0
-    recover(mut db, "", .Look, .None)?
 }
 
 priv fn refused(why: str) -> Error { Error.Rejected { broken: [Broken { e: 0, attr: "", why: why.clone() }] } }
@@ -136,10 +191,10 @@ priv fn Names.add(mut n: Names, session: u64, main: u64) { let _ = n.map.put(ses
 
 priv fn in_main(n: Names, vs: Vec<Value>) -> Vec<Value> { vs.map { v => match v { .Ref { e } => .Ref { e: name_of(n, e) }, _ => v.clone() } } }
 
-/// All that is true of an entity, with the attribute of each value.
-priv fn with_names(s: State, n: Names, e: u64) -> Vec<(str, Value)> needs { std.sys.Fs } fails { Error } {
+/// All that is true of an entity, with the attribute of each value, but for those in `out`.
+priv fn with_names(s: State, n: Names, e: u64, but: Vec<str>) -> Vec<(str, Value)> needs { std.sys.Fs } fails { Error } {
     let out: Vec<(str, Value)> = []
-    for f in s.facts(e)? { for v in in_main(n, [f.v.clone()]) { out.push((s.attrs[f.a].name.clone(), v.clone())) } }
+    for f in s.facts(e)? { if but.contains(s.attrs[f.a].name) { continue }; for v in in_main(n, [f.v.clone()]) { out.push((s.attrs[f.a].name.clone(), v.clone())) } }
     out
 }
 
@@ -154,17 +209,27 @@ priv fn ops_from(e: u64, from: Vec<(str, Value)>, to: Vec<(str, Value)>) -> Vec<
 priv fn with_name(attr: str, vs: Vec<Value>) -> Vec<(str, Value)> { vs.map { v => (attr.clone(), v.clone()) } }
 
 /// Whether `e` had a fact at any time up to transaction `t`.
-priv fn ever(db: Db, t: u64, e: u64) -> bool needs { std.sys.Fs } fails { Error } { has_facts(State { history: true, ..view_at(db, t) }, e)? }
+priv fn ever(db: Db, t: u64, e: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    // The history has all times: one that came later and changed since is there too.
+    let c = scan(State { history: true, ..view_at(db, t) }, true, of_entity(e, .None, .None))
+    while next_hit(mut c)? is .Some(h) { if h.f.t <= t { return true } }
+    false
+}
 
 priv fn has_facts(s: State, e: u64) -> bool needs { std.sys.Fs } fails { Error } { let c = scan(s, true, of_entity(e, .None, .None)); next_hit(mut c)? is .Some(_) }
 
 /// Says what `merge` would do, and changes nothing. Each value is compared with what it was when the session began, or was last
 /// merged. What only one side changed isn't a clash, and neither is what both changed to the same.
 pub fn Db.preview(mut db: Db, mut session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
+    if session.mark.base is .None { fail refused("only a session can be merged, and this is a database") }
+    make_ready(mut db)?
     // Who has `db` is the only one who writes it, so once is enough.
     session.refresh()?
-    let p = compare_with(db, session)?
-    p.broken = broken_by(mut db, p.ops)?
+    if !has_base(db, base_of(session.mark))? { fail refused("the session didn't begin on this one as it is now. If this is a session that was moved up, catch up with it first") }
+    let names = Names { map: Map.new(), born: [] }
+    let from = last_merge(db, session, mut names)?
+    let p = compare_with(db, session, from, move names)?
+    p.broken = broken_by(mut db, p.attrs, p.ops)?
     p
 }
 
@@ -175,59 +240,175 @@ pub fn Db.preview(mut db: Db, mut session: Db) -> MergePlan needs { std.sys.Fs }
 pub fn Db.merge(mut db: Db, mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     if db.mark.hash != plan.roots.0 || session.mark.hash != plan.roots.1 { fail Error.Outdated }
     if plan.from > plan.to { return db.mark.t }
-    let ops = plan.ops.clone()
-    let open: Vec<Broken> = []
+    let (attrs, ops) = with_picks(plan)?
+    session.refresh()?
+    make_ready(mut db)?
+    let bad = no_change_for(db, attrs)
+    if !bad.is_empty() { fail Error.Rejected { broken: bad } }
+    change_from(mut db, attrs, ops, .Some(record_of(session, plan)?), true)?
+}
+
+/// Says what `catch_up` would do, and changes nothing. In the plan `main` is what the session began on, as it is now.
+pub fn Db.preview_catch_up(mut session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
+    if session.mark.base is .None { fail refused("only a session can catch up, and this is a database") }
+    make_ready(mut session)?
+    let b = base_of(session.mark)
+    let db = look_at(session.on, session.limits, 0)?
+    defer Db.close(move db)
+    let names = Names { map: Map.new(), born: [] }
+    // It may have been moved up since, more than once. Then its entities can have other numbers.
+    let moves: Vec<Vec<Born>> = []
+    let from: u64 = 0
+    while from == 0 {
+        let x = look_at(session.on, session.limits, moves.len())?
+        defer Db.close(move x)
+        if has_base(x, b)? { from = last_merge(x, session, mut names)?; continue }
+        if base_of(x.mark).from == DATA { fail refused("the session didn't begin on this one") }
+        moves.push(if x.tx(base_of(x.mark).t + 1)? is .Some(tx) && tx.merged is .Some(m) { m.born.clone() } else { [] })
+    }
+    let first = true
+    while moves.try_pop() is .Some(born) {
+        let to: Map<u64, u64> = Map.new()
+        for x in born { let _ = to.put(x.session, x.main) }
+        let old = std.mem.replace(mut names, Names { map: Map.new(), born: [] })
+        for x in old.born { names.add(x.session, to.lookup(x.main) ?? x.main) }
+        // Who came there later isn't known here, and here the number can be of somebody else.
+        if first { for x in born { if !names.map.contains(x.session) && ever(session, b.t, x.session)? { names.add(x.session, x.main) } } }
+        first = false
+    }
+    let p = compare_with(db, session, from, move names)?
+    p.broken = broken_by(mut db, p.attrs, p.ops)?
+    p
+}
+
+/// Moves the start of the session to what it began on as that is now, with the work so far as one transaction after it, or changes nothing. That
+/// transaction has the ones before in `Tx.merged`, but `as_of` shows none of those moments any more. Gives its number.
+///
+/// Errors are as for `merge`.
+pub fn Db.catch_up(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if session.mark.base is .None { fail refused("only a session can catch up, and this is a database") }
+    if session.mark.hash != plan.roots.1 { fail Error.Outdated }
+    let (attrs, ops) = with_picks(plan)?
+    make_ready(mut session)?
+    let old = session.mark.clone()
+    let b = base_of(old)
+    let m = record_of(session, plan)?
+    session.under[0].back = 0
+    look_again(mut session.under[0])?
+    if session.under[0].mark.hash != plan.roots.0 { if !has_base(session.under[0], b)? { find_base(mut session, b)? }; fail Error.Outdated }
+    if plan.roots.0 == b.hash { return old.t }
+    let begins = Base { t: session.under[0].mark.t, hash: session.under[0].mark.hash, top: session.under[0].top, from: old.end + MARK_OF_SESSION }
+    session.poisoned = true
+    try { let _ = std.sys.Fs.write_at(session.fd, old.end, bytes_of(old).view_of())? } catch { e => fail Error.Io { what: "$e" } }
+    session.poisoned = false
+    // Until the first mark, the file means what it meant, and what is behind its end is cut off.
+    clear_all(mut session)
+    session.mark = Mark { list: old.list + 1, ..origin(Mark { base: .Some(begins), ..old }) }
+    let t = try {
+        begin_at(mut session, begins)?
+        session.reach = begins.from
+        let bad = no_change_for(session, attrs)
+        if !bad.is_empty() { fail Error.Rejected { broken: bad } }
+        change_from(mut session, attrs, ops, .Some(m.clone()), true)?
+    } catch { e => {
+        if session.poisoned { fail e }
+        cut_off(session.fd, old.end)?
+        look_again(mut session)?
+        fail e
+    } }
+    // Twice, so that both lead to the same version.
+    let last = session.mark.clone()
+    session.poisoned = true
+    put_mark(mut session, last)?
+    session.poisoned = false
+    t
+}
+
+/// The attributes and changes of a plan with the picks. Refused if one is missing.
+priv fn with_picks(plan: MergePlan) -> (Vec<Attr>, Vec<Op>) fails { Error } {
+    let (attrs, ops, open): (Vec<Attr>, Vec<Op>, Vec<Broken>) = (plan.attrs.clone(), plan.ops.clone(), [])
+    for c in plan.attr_clashes {
+        if c.pick is .None { open.push(Broken { e: 0, attr: c.main.name.clone(), why: "${c.why}: pick a side" }) }
+        if c.pick is .Some(.Session) {
+            if c.main.kind != c.session.kind { open.push(Broken { e: 0, attr: c.main.name.clone(), why: "is ${kind_name(c.main.kind)} already: give the session's another name there" }) }
+            attrs.push(c.session.clone())
+        }
+    }
     for c in plan.clashes {
         if c.pick is .None { open.push(Broken { e: c.e, attr: c.attr.clone(), why: "${c.why}: pick a side" }) }
         if c.pick is .Some(.Session) { ops.append_move(c.ops.clone()) }
     }
     if !open.is_empty() { fail Error.Rejected { broken: open } }
-    session.refresh()?
+    (attrs, ops)
+}
+
+/// What the transaction says about where it comes from.
+priv fn record_of(session: Db, plan: MergePlan) -> FromSession needs { std.sys.Fs } fails { Error } {
     let steps: Vec<Tx> = []
     // ponytail: all of it is in memory at once, as each transaction is. For sessions of millions of facts, merge now and then.
     for t in plan.from..plan.to + 1 { if session.tx(t)? is .Some(x) { steps.push(x.clone()) } }
-    let m = FromSession { base: base_of(session.mark).t, from: plan.from, to: plan.to, root: Sum { b: session.mark.hash }, born: plan.born.clone(), steps: move steps }
-    change_from(mut db, ops, .Some(move m))?
+    FromSession { base: base_of(session.mark).t, from: plan.from, to: plan.to, root: Sum { b: session.mark.hash }, born: plan.born.clone(), steps }
 }
 
-/// The last merge of `session`. Its hash covers all steps before it, so it is this one if that is the same.
+/// The first transaction of `session` that was not merged into `db`, and the numbers that its entities got there. The hash in a merge covers all steps before it, so
+/// it is of this session if that is the same.
 // ponytail: reads each transaction since the session began, some 50 microseconds for each. An index when that is too slow.
-priv fn last_merge(db: Db, session: Db) -> Option<FromSession> needs { std.sys.Fs } fails { Error } {
+priv fn last_merge(db: Db, session: Db, mut names: Names) -> u64 needs { std.sys.Fs } fails { Error } {
     let base = base_of(session.mark).t
     let last: Option<FromSession> = .None
     for t in base + 1..db.mark.t + 1 {
         if db.tx(t)? is .Some(x) && x.merged is .Some(m) && m.base == base && m.to <= session.mark.t && hash_after(session, m.to)? == four(m.root.b) { last = .Some(m.clone()) }
     }
-    last
+    let .Some(m) = last else { return base + 1 }
+    for b in m.born { names.add(b.session, b.main) }
+    m.to + 1
 }
 
-priv fn compare_with(db: Db, session: Db) -> MergePlan needs { std.sys.Fs } fails { Error } {
-    let .Some(base) = session.mark.base else { fail refused("only a session can be merged, and this is a database") }
-    if db.mark.base is .Some(_) { fail refused("a session can't be merged into another one") }
-    if base.t > db.mark.t || hash_after(db, base.t)? != four(base.hash) { fail refused("the session didn't begin on this database") }
-    let names = Names { map: Map.new(), born: [] }
-    let from = base.t + 1
-    if last_merge(db, session)? is .Some(m) { from = m.to + 1; for b in m.born { names.add(b.session, b.main) } }
-    let p = MergePlan { ops: [], clashes: [], broken: [], from, to: session.mark.t, born: [], roots: (db.mark.hash, session.mark.hash) }
+priv fn attr_named(s: State, name: str) -> Option<Attr> { if s.attr_id(name) is .Some(i) { .Some(s.attrs[i].clone()) } else { .None } }
+
+/// What `session` changed from its transaction `from` on, for `db` as it is now.
+priv fn compare_with(db: Db, session: Db, from: u64, move names: Names) -> MergePlan needs { std.sys.Fs } fails { Error } {
+    let p = MergePlan { attrs: [], attr_clashes: [], ops: [], clashes: [], broken: [], from, to: session.mark.t, born: [], roots: (db.mark.hash, session.mark.hash) }
+    let base = base_of(session.mark).t
     let (was, then, now) = (view_at(session, from - 1), session.now(), db.now())
     // What was touched, in order.
-    let (entities, parts): (Vec<u64>, Map<u64, Vec<u64>>) = ([], Map.new())
+    let (entities, parts, used, empty): (Vec<u64>, Map<u64, Vec<u64>>, Set<u64>, bool) = ([], Map.new(), Set.new(), true)
     for t in from..p.to + 1 {
         let .Some(x) = session.tx(t)? else { continue }
+        if !x.attrs.is_empty() || !x.datoms.is_empty() { empty = false }
         for d in x.datoms {
+            let _ = used.insert(d.a)
             if !parts.contains(d.e) { entities.push(d.e); parts.insert(d.e, []) }
             let _ = parts.modify(d.e) { as_ => if !as_.contains(d.a) { as_.push(d.a) } }
         }
     }
+    if empty { p.from = p.to + 1 }
+    // Attributes are the same if they have the same name. Those of two kinds can't meet, so their values stay out.
+    let out: Vec<str> = []
+    for i in 0..then.attrs.len() {
+        let mine = then.attrs[i].clone()
+        let (old, here) = (attr_named(was, mine.name), attr_named(now, mine.name))
+        let changed = old != .Some(mine.clone())
+        let .Some(y) = here else { if changed { p.attrs.push(mine.clone()) }; continue }
+        if y.kind != mine.kind {
+            out.push(mine.name.clone())
+            if changed || used.contains(i) { p.attr_clashes.push(AttrClash { was: old, main: y.clone(), session: mine.clone(), why: "it is ${kind_name(y.kind)} in the main database, and ${kind_name(mine.kind)} in the session" }) }
+            continue
+        }
+        // That it can be searched can't be taken back.
+        let next = Attr { fulltext: mine.fulltext || y.fulltext, ..mine.clone() }
+        if !changed || next == y { continue }
+        if old == .Some(y.clone()) { p.attrs.push(move next) } else { p.attr_clashes.push(AttrClash { was: old, main: y.clone(), session: move next, why: "both changed the attribute" }) }
+    }
     // Who is new gets a number that the main database never used. All of them first, since they can point to each other.
     let next = std.num.max(db.top, session.top) + 1
     for e in entities {
-        if names.map.contains(e) || ever(db, base.t, e)? || !has_facts(then, e)? { continue }
+        if names.map.contains(e) || ever(session, base, e)? || !has_facts(then, e)? { continue }
         if ever(db, db.mark.t, e)? { names.add(e, next); next += 1 } else { names.add(e, e) }
     }
     for e in entities {
         let to = name_of(names, e)
-        let (old, new, here) = (with_names(was, names, e)?, with_names(then, names, e)?, with_names(now, names_none(), to)?)
+        let (old, new, here) = (with_names(was, names, e, out)?, with_names(then, names, e, out)?, with_names(now, names_none(), to, [])?)
         if ops_from(to, old, new).is_empty() || ops_from(to, here, new).is_empty() { continue }
         let gone = new.is_empty()
         if !old.is_empty() && (gone || here.is_empty()) {
@@ -238,9 +419,10 @@ priv fn compare_with(db: Db, session: Db) -> MergePlan needs { std.sys.Fs } fail
             continue
         }
         for a in parts.get_cloned(e) ?? [] {
-            let attr = session.schemas[session.schemas.len() - 1].attrs[a].name.clone()
-            let (x, y, z) = (in_main(names, was.all(e, attr)?), now.all(to, attr)?, in_main(names, then.all(e, attr)?))
-            if now.attr_id(attr) is .Some(i) && now.attrs[i].many {
+            let attr = then.attrs[a].name.clone()
+            if out.contains(attr) { continue }
+            let (x, y, z) = (values_in(was, names, e, attr)?, values_in(now, names_none(), to, attr)?, values_in(then, names, e, attr)?)
+            if (attr_named(now, attr) ?? then.attrs[a].clone()).many {
                 // A set: what the session added or took out, whatever else is there.
                 for v in less(less(x, z), less(x, y)) { p.ops.push(.Del { e: to, attr: attr.clone(), v: v.clone() }) }
                 for v in less(less(z, x), y) { p.ops.push(.Add { e: to, attr: attr.clone(), v: v.clone() }) }
@@ -254,6 +436,9 @@ priv fn compare_with(db: Db, session: Db) -> MergePlan needs { std.sys.Fs } fail
     p.born = move names.born
     p
 }
+
+/// The values that an entity has under an attribute, if there is one of that name.
+priv fn values_in(s: State, n: Names, e: u64, attr: str) -> Vec<Value> needs { std.sys.Fs } fails { Error } { if s.attr_id(attr) is .None { [] } else { in_main(n, s.all(e, attr)?) } }
 
 priv fn names_none() -> Names { Names { map: Map.new(), born: [] } }
 

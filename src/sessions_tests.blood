@@ -21,7 +21,7 @@ priv fn all_answers(db: Db) -> str needs { std.sys.Fs } {
     let out: Vec<str> = []
     for q in [
         "[:find ?e ?a ?v ?t :where [?e ?a ?v ?t]]", "[:find (count ?e) . :where [?e :task/state ?v]]", "[:find ?v (count ?e) :where [?e :task/tag ?v]]",
-        "[:find ?e ?v :where [(fulltext $ :task/tag \"ana\") [[?e ?v]]]]", "[:find ?t ?at :where [?t :db/txInstant ?at]]", "[:find ?n ?s :where [?x :task/owner ?u] [?u :user/name ?n] [?x :task/state ?s]]",
+        "[:find ?e ?v :where [(fulltext $ :task/tag \"ana\") [[?e ?v]]]]", "[:find ?e ?v :where [(fulltext $ :user/name \"ana\") [[?e ?v]]]]", "[:find ?t ?at :where [?t :db/txInstant ?at]]", "[:find ?n ?s :where [?x :task/owner ?u] [?u :user/name ?n] [?x :task/state ?s]]",
     ] {
         out.push(said_by(try { db.now().q(q, [])? }))
         out.push(said_by(try { db.history().q(q, [])? }))
@@ -37,10 +37,24 @@ priv fn differ(a: Db, b: Db) -> str needs { std.sys.Fs } fails { Error } {
     for t in 0..a.t() + 2 { if a.tx(t)? != b.tx(t)? { return "tx $t" }; if insides(a.as_of(t))? != insides(b.as_of(t))? { return "as_of $t: ${insides(a.as_of(t))?}\n and not ${insides(b.as_of(t))?}" } }
     if insides(a.history().s)? != insides(b.history().s)? { return "history: ${insides(a.history().s)?}\n and not ${insides(b.history().s)?}" }
     let (x, y) = (all_answers(a), all_answers(b))
-    if x == y { "" } else { "answers: $x\n and not $y" }
+    let (xs, ys) = (x.split("\n"), y.split("\n"))
+    for i in 0..xs.len() { if xs[i] != ys[i] { return "answer $i: ${xs[i]}\n and not ${ys[i]}" } }
+    ""
 }
 
 /// `n`: how often a session read a main database that had changed, wrote a run, was refused, and lost its place.
+/// Moves a session up with random picks. False if that is refused, and then nothing may have changed.
+priv fn caught_up(mut t: std.Tape, mut s: Db) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let p = s.preview_catch_up()?
+    for c in mut p.clashes { c.pick = .Some(if t.bool() { .Main } else { .Session }) }
+    for c in mut p.attr_clashes { c.pick = .Some(if t.bool() { .Main } else { .Session }) }
+    let (root, was, end) = (s.root(), insides(s.history().s)?, s.mark.end)
+    let done = try { let _ = s.catch_up(p)?; true } catch { Error.Rejected { .. } => false, e => fail e }
+    if !done && (s.root() != root || insides(s.history().s)? != was) { fail refused("a refusal changed something") }
+    if !done && (try { std.sys.Fs.size(s.fd)? } catch { std.sys.IoError { .. } => 0 }) != end { fail refused("a refusal left something in the file") }
+    done
+}
+
 priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let (l, k) = (some_limits(mut t), some_limits(mut t))
     let main = start("/m.clot", true, l)?
@@ -50,17 +64,35 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
     copy_of("/m.clot", "/c.clot")?
     let copy = start("/c.clot", false, k)?
     defer Db.close(move copy)
+    // On the database, or on a session on it that goes on and is moved up too.
+    let deep = t.bool()
+    let middle = session_with(["/m.clot"], "/a.clot", .Make, l)?
+    defer Db.close(move middle)
+    if deep { for _i in 0..t.pick(6) { let ops = some_ops(mut t); for db in [0u64, 1] { let _ = try { if db == 0 { middle.transact(ops)? } else { copy.transact(ops)? } } catch { Error.Rejected { .. } => 0, e => fail e } } } }
+    let on: Vec<str> = if deep { ["/m.clot", "/a.clot"] } else { ["/m.clot"] }
     let begun = false
     for round in 0..4u64 {
-        let s = session_with("/m.clot", "/s.clot", if begun { .Open } else { .Make }, k)?
+        let s = session_with(on, "/s.clot", if begun { .Open } else { .Make }, k)?
         begun = true
         defer Db.close(move s)
         for _i in 0..1 + t.pick(4) {
             // The main database goes its own way, and its runs go to other places.
             for _j in 0..t.pick(3) { let _ = try { main.transact(some_ops(mut t))? } catch { Error.Rejected { .. } => 0, e => fail e } }
             if t.pick(9) == 0 { let _ = main.declare([Attr { name: "new/$round", kind: .Int }, Attr { name: "user/name", kind: .Text, fulltext: true }])? }
+            if deep {
+                for _j in 0..t.pick(3) { let _ = try { middle.transact(some_ops(mut t))? } catch { Error.Rejected { .. } => 0, e => fail e } }
+                if t.pick(4) == 0 && caught_up(mut t, mut middle)? { n[4] += 1 }
+                if !middle.verify()?.is_empty() { return "damage in the middle: ${middle.verify()?}" }
+            }
+            if t.pick(5) == 0 {
+                let x = [Attr { name: "user/name", kind: .Text, fulltext: true }, Attr { name: "mine/$round", kind: .Int }, Attr { name: "task/state", kind: .Text, many: true }, Attr { name: "user/name", kind: .Text, fulltext: true, rules: [.Length { min: 0, max: 3 }] }][t.pick(4)].clone()
+                let a = try { let _ = s.declare([x.clone()])?; "" } catch { e => reasons(e) }
+                let b = try { let _ = copy.declare([x.clone()])?; "" } catch { e => reasons(e) }
+                if a != b { return "declared: $a\n and not $b" }
+                if a.is_empty() { n[5] += 1 }
+            }
             let ops = some_ops(mut t)
-            if last_list(s.under[0].fd)? != s.under[0].mark.list { n[3] += 1 }
+            if last_list(s.under[0].fd)? != s.under[0].seen { n[3] += 1 }
             let a = try { let _ = s.transact(ops)?; "" } catch { e => reasons(e) }
             let b = try { let _ = copy.transact(ops)?; "" } catch { e => reasons(e) }
             if a != b { return "said $a\n and not $b" }
@@ -74,8 +106,8 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
             if !harm.is_empty() { return "a sound session: $harm" }
         }
     }
-    { let db = session_with("/m.clot", "/s.clot", .Again, k)?; Db.close(move db) }
-    let again = session_with("/m.clot", "/s.clot", .Open, k)?
+    { let db = session_with(on, "/s.clot", .Again, k)?; Db.close(move db) }
+    let again = session_with(on, "/s.clot", .Open, k)?
     defer Db.close(move again)
     let harm = again.verify()?
     if !harm.is_empty() { return "damage after reindex: $harm" }
@@ -83,18 +115,20 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
 }
 
 priv fn assert_like_copies(seed: u64) needs { std.test.Asserts } {
-    let n: Vec<u64> = [0, 0, 0, 0]
-    let proof = verify.check(name: "copies", seed: seed, trials: 60) { mut t => provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let n: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    let proof = verify.check(name: "copies", seed: seed, trials: 30) { mut t => provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let wrong = try { like_a_copy(mut t, mut n)? } catch { e => "$e" }
         if !wrong.is_empty() { std.test.fail_msg(wrong) }
         wrong.is_empty()
     } }
     proof.assert_ok()
-    assert n[0] > 300 && n[1] > 120 && n[2] > 300 && n[3] > 60
+    assert n[0] > 150 && n[1] > 60 && n[2] > 100 && n[3] > 30 && n[4] > 10 && n[5] > 20
 }
 
-test "a session answers all that a full copy does, whatever happens to its main database, 1 of 2" { assert_like_copies(21) }
-test "a session answers all that a full copy does, whatever happens to its main database, 2 of 2" { assert_like_copies(22) }
+test "a session answers all that a full copy does, whatever happens to its main database, 1 of 4" { assert_like_copies(21) }
+test "a session answers all that a full copy does, whatever happens to its main database, 2 of 4" { assert_like_copies(22) }
+test "a session answers all that a full copy does, whatever happens to its main database, 3 of 4" { assert_like_copies(23) }
+test "a session answers all that a full copy does, whatever happens to its main database, 4 of 4" { assert_like_copies(24) }
 
 // ---- Merges ----
 
@@ -124,19 +158,65 @@ priv fn some_changes(mut t: std.Tape, mut db: Db) needs { std.sys.Clock, std.sys
 /// Every entity that is ever used has the fact `here` from the beginning, so none is new and none goes. Then a merge is what sets say.
 priv fn merges_as_sets(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let (l, k) = (some_limits(mut t), some_limits(mut t))
-    let db = start("/a.clot", true, l)?
+    // Into the database, or into a session on it.
+    let deep = t.bool()
+    let main = start("/m.clot", true, l)?
+    defer Db.close(move main)
+    let _ = main.declare([Attr { name: "one", kind: .Int }, Attr { name: "many", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }])?
+    let _ = main.transact([1u64, 2, 3, 4, 5, 6].to_vec().map { e => add(e, "here", .Bool { b: true }) })?
+    some_changes(mut t, mut main)?
+    { let a = session_with(["/m.clot"], "/a.clot", .Make, l)?; Db.close(move a) }
+    merges_into(mut t, mut n, mut main, deep, l, k)?
+}
+
+priv fn merges_into(mut t: std.Tape, mut n: Vec<u64>, mut main: Db, deep: bool, l: Limits, k: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if !deep {
+        let odd = merge_rounds(mut t, mut n, mut main, ["/m.clot"], k)?
+        return if odd.is_empty() { after_reindex(["/m.clot"], "/s.clot", ["/m.clot"], "/s.clot", k)? } else { odd }
+    }
+    let odd = into_session(mut t, mut n, mut main, l, k)?
+    if !odd.is_empty() { return odd }
+    // The session at the end reads a version of the one in the middle, which can be an old one. It has to stay as it is.
+    let odd2 = after_reindex(["/m.clot"], "/a.clot", ["/m.clot", "/a.clot"], "/s.clot", k)?
+    if odd2.is_empty() { after_reindex(["/m.clot", "/a.clot"], "/s.clot", ["/m.clot", "/a.clot"], "/s.clot", k)? } else { odd2 }
+}
+
+/// Reindexes one session, and looks whether another is as before.
+priv fn after_reindex(on: Vec<str>, path: str, on2: Vec<str>, other: str, l: Limits) -> str needs { std.sys.Fs } fails { Error } {
+    let was = { let s = session_with(on2, other, .Open, l)?; defer Db.close(move s); (s.root(), insides(s.history().s)?) }
+    { let s = session_with(on, path, .Again, l)?; Db.close(move s) }
+    { let s = session_with(on, path, .Open, l)?; defer Db.close(move s); if !s.verify()?.is_empty() { return "damage after a reindex: ${s.verify()?}" } }
+    let s = session_with(on2, other, .Open, l)?
+    defer Db.close(move s)
+    if (s.root(), insides(s.history().s)?) != was || !s.verify()?.is_empty() { return "a reindex of $path changed $other: ${s.verify()?}" }
+    ""
+}
+
+priv fn into_session(mut t: std.Tape, mut n: Vec<u64>, mut main: Db, l: Limits, k: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = session_with(["/m.clot"], "/a.clot", .Open, l)?
     defer Db.close(move db)
-    let _ = db.declare([Attr { name: "one", kind: .Int }, Attr { name: "many", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }])?
-    let _ = db.transact([1u64, 2, 3, 4, 5, 6].to_vec().map { e => add(e, "here", .Bool { b: true }) })?
     some_changes(mut t, mut db)?
-    let s = session_with("/a.clot", "/s.clot", .Make, k)?
+    some_changes(mut t, mut main)?
+    merge_rounds(mut t, mut n, mut db, ["/m.clot", "/a.clot"], k)?
+}
+
+priv fn merge_rounds(mut t: std.Tape, mut n: Vec<u64>, mut db: Db, on: Vec<str>, k: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let s = session_with(on, "/s.clot", .Make, k)?
     defer Db.close(move s)
     let was = facts_in(s.now())?
     let from = s.t() + 1
+    let up = false
     for round in 0..3u64 {
         some_changes(mut t, mut db)?
         some_changes(mut t, mut s)?
-        let p = db.preview(mut s)?
+        // What it began on can be moved up itself, and then this has to be too.
+        if on.len() > 1 && t.pick(3) == 0 && caught_up(mut t, mut db)? {
+            if (try { let _ = db.preview(mut s)?; "" } catch { e => "$e" }).contains("catch up") { n[3] += 1 }
+            up = true
+        }
+        let ups = up || t.bool()
+        up = false
+        let p = if ups { s.preview_catch_up()? } else { db.preview(mut s)? }
         s.refresh()?
         let (before, x, y) = (db.t(), facts_in(db.now())?, facts_in(s.now())?)
         let odd: Vec<(u64, str)> = []
@@ -157,6 +237,29 @@ priv fn merges_as_sets(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.
             if (if side is .Some(z) { if z == .Main { i } else { j } } else { (i && j) || ((i || j) && !was.contains(f)) }) { let _ = want.insert(f.clone()) }
         }
         let news = p.from <= p.to
+        if ups {
+            n[2] += 1
+            let old = s.root()
+            let t2 = s.catch_up(p)?
+            if facts_in(s.now())? != want { return "caught up in round $round: ${facts_in(s.now())?.to_vec_cloned()}\n and not ${want.to_vec_cloned()}" }
+            if !s.verify()?.is_empty() { return "damage after catching up: ${s.verify()?}" }
+            if facts_in(s.as_of(before))? != x && s.root() != old { return "what was before isn't the main database" }
+            if s.root() != old {
+                from = before + 1
+                if t2 != from { return "it is in $t2 and not in $from" }
+                let .Some(tx) = s.tx(t2)? else { return "no transaction" }
+                let .Some(m) = tx.merged else { return "it doesn't say what was moved" }
+                if m.steps.len() != p.to + 1 - p.from { return "${m.steps.len()} steps" }
+            }
+            let p3 = db.preview(mut s)?
+            if !p3.clashes.is_empty() { return "a clash after catching up" }
+            let steps = p3.from <= p3.to
+            let t3 = db.merge(mut s, p3)?
+            if t3 != before + (if steps { 1 } else { 0 }) || facts_in(db.now())? != want { return "merged after catching up: ${facts_in(db.now())?.to_vec_cloned()}\n and not ${want.to_vec_cloned()}" }
+            if steps { from = s.t() + 1 }
+            was = facts_in(s.now())?
+            continue
+        }
         let t1 = db.merge(mut s, p)?
         if t1 != before + (if news { 1 } else { 0 }) { return "merged in $t1 after $before" }
         if facts_in(db.now())? != want { return "round $round: ${facts_in(db.now())?.to_vec_cloned()}\n and not ${want.to_vec_cloned()}\n was ${was.to_vec_cloned()}\n main ${x.to_vec_cloned()}\n session ${y.to_vec_cloned()}" }
@@ -178,16 +281,18 @@ priv fn merges_as_sets(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.
     ""
 }
 
-test "a merge is what sets of facts say, again and again" {
-    let n: Vec<u64> = [0, 0]
-    let proof = verify.check(name: "merges", seed: 31, trials: 150) { mut t => provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+priv fn assert_merges(seed: u64) needs { std.test.Asserts } {
+    let n: Vec<u64> = [0, 0, 0, 0]
+    let proof = verify.check(name: "merges", seed: seed, trials: 75) { mut t => provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let wrong = try { merges_as_sets(mut t, mut n)? } catch { e => "$e" }
         if !wrong.is_empty() { std.test.fail_msg(wrong) }
         wrong.is_empty()
     } }
     proof.assert_ok()
-    assert n[0] > 250 && n[1] > 90
+    assert n[0] > 50 && n[1] > 45 && n[2] > 75 && n[3] > 12
 }
+test "a merge is what sets of facts say, again and again, 1 of 2" { assert_merges(31) }
+test "a merge is what sets of facts say, again and again, 2 of 2" { assert_merges(32) }
 
 priv fn ana_and_ben(mut db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let _ = db.declare([Attr { name: "name", kind: .Text, unique: true }, Attr { name: "city", kind: .Text }, Attr { name: "tag", kind: .Text, many: true }, Attr { name: "knows", kind: .Ref, many: true, rules: [.Target { attr: "name" }] }])?
@@ -200,7 +305,7 @@ test "new entities keep apart, their links follow, and later merges know them" {
     let db = Db.create("/a.clot")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session("/a.clot", "/s.clot")?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
     defer Db.close(move s)
     let _ = db.transact([add(3, "name", text("Cleo"))])?
     let _ = s.transact([add(3, "name", text("Dan")), add(3, "knows", .Ref { e: 4 }), add(4, "name", text("Eva")), add(2, "knows", .Ref { e: 3 })])?
@@ -223,7 +328,7 @@ test "a clash has all three values, and nothing is written before each has a sid
     let db = Db.create("/a.clot")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session("/a.clot", "/s.clot")?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
     defer Db.close(move s)
     let _ = db.transact([add(1, "city", text("Paris")), del(2, "name", text("Ben")), del(2, "city", text("Rome"))])?
     let _ = s.transact([add(1, "city", text("Milan")), add(2, "tag", text("x"))])?
@@ -244,7 +349,7 @@ test "a clash has all three values, and nothing is written before each has a sid
     let .Some(m) = tx.merged else { std.test.fail_msg("no steps"); return }
     assert m.steps.len() == 2 && m.steps[1].datoms.any({ d => d.v == text("Turin") })
     // The session removes someone whom the main database changed.
-    let s2 = Db.start_session("/a.clot", "/s2.clot")?
+    let s2 = Db.start_session(["/a.clot"], "/s2.clot")?
     defer Db.close(move s2)
     let _ = s2.transact([del(2, "name", text("Ben")), del(2, "city", text("Rome")), del(2, "tag", text("x"))])?
     let alone = db.preview(mut s2)?
@@ -261,7 +366,7 @@ test "rules of the main database hold for a merge, and an old plan is refused" {
     let db = Db.create("/a.clot")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session("/a.clot", "/s.clot")?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
     defer Db.close(move s)
     let _ = db.transact([add(3, "name", text("Dan"))])?
     let _ = s.transact([add(3, "name", text("Dan"))])?
@@ -284,18 +389,18 @@ test "a session is told from a database, and belongs to one" { provide { std.sim
     { let db = Db.create("/a.clot")?; defer Db.close(move db); ana_and_ben(mut db)? }
     copy_of("/a.clot", "/old.clot")?
     { let db = Db.open("/a.clot")?; defer Db.close(move db); let _ = db.transact([add(1, "tag", text("x"))])? }
-    { let s = Db.start_session("/a.clot", "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(1, "tag", text("y"))])?; assert (try { let _ = s.declare([Attr { name: "z", kind: .Int }])?; "" } catch { e => "$e" }).contains("Rejected") }
+    { let s = Db.start_session(["/a.clot"], "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(1, "tag", text("y"))])? }
     assert (try { Db.close(move Db.open("/s.clot")?); "" } catch { e => "$e" }).contains("this is a session")
-    assert (try { Db.close(move Db.open_session("/a.clot", "/a.clot")?); "" } catch { e => "$e" }).contains("not a session")
-    assert (try { Db.close(move Db.open_session("/old.clot", "/s.clot")?); "" } catch { e => "$e" }).contains("didn't begin on this database")
-    assert (try { Db.close(move Db.start_session("/a.clot", "/s.clot")?); "" } catch { e => "$e" }).contains("Exists")
-    assert (try { Db.close(move Db.start_session("/s.clot", "/t.clot")?); "" } catch { e => "$e" }).contains("this is a session")
+    assert (try { Db.close(move Db.open_session(["/a.clot"], "/a.clot")?); "" } catch { e => "$e" }).contains("not a session")
+    assert (try { Db.close(move Db.open_session(["/old.clot"], "/s.clot")?); "" } catch { e => "$e" }).contains("didn't begin on this database")
+    assert (try { Db.close(move Db.start_session(["/a.clot"], "/s.clot")?); "" } catch { e => "$e" }).contains("Exists")
+    assert (try { Db.close(move Db.start_session(["/s.clot"], "/t.clot")?); "" } catch { e => "$e" }).contains("this is a session")
     let db = Db.open("/a.clot")?
     defer Db.close(move db)
     // While that one is open, others can begin and work.
-    let s = Db.open_session("/a.clot", "/s.clot")?
+    let s = Db.open_session(["/a.clot"], "/s.clot")?
     defer Db.close(move s)
-    assert (try { Db.close(move Db.open_session("/a.clot", "/s.clot")?); "" } catch { e => "$e" }) == "Error.Locked"
+    assert (try { Db.close(move Db.open_session(["/a.clot"], "/s.clot")?); "" } catch { e => "$e" }) == "Error.Locked"
     let old = Db.open("/old.clot")?
     defer Db.close(move old)
     assert (try { let _ = old.preview(mut s)?; "" } catch { e => "$e" }).contains("Rejected")
@@ -309,7 +414,7 @@ test "who reads what was written over is told, and finds it again" { provide { s
     defer Db.close(move db)
     ana_and_ben(mut db)?
     for i in 0..60u64 { let _ = db.transact([add(10 + i, "name", text("n$i")), add(10 + i, "city", text("Oslo"))])? }
-    let s = session_with("/a.clot", "/s.clot", .Make, l)?
+    let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
     defer Db.close(move s)
     let want = insides(s.now())?
     let moved: u64 = 0
@@ -328,7 +433,7 @@ test "counts of whole blocks leave out what came later" { provide { std.sim.SimD
     ana_and_ben(mut db)?
     let more = in_city(10, 200, "Oslo")
     let _ = db.transact(more)?
-    let s = session_with("/a.clot", "/s.clot", .Make, l)?
+    let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
     defer Db.close(move s)
     let _ = s.transact([add(3, "city", text("Bonn"))])?
     let _ = s.transact([add(4, "city", text("Bonn"))])?
@@ -351,11 +456,11 @@ test "a session can begin on a file of format 1, and on an empty one" { provide 
     old_file("/a.clot")?
     let db = Db.open("/a.clot")?
     defer Db.close(move db)
-    let none = Db.start_session("/a.clot", "/n.clot")?
+    let none = Db.start_session(["/a.clot"], "/n.clot")?
     defer Db.close(move none)
     assert none.t() == 0 && none.verify()?.is_empty() && db.preview(mut none)?.ops.is_empty()
     ana_and_ben(mut db)?
-    let s = Db.start_session("/a.clot", "/s.clot")?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
     defer Db.close(move s)
     let _ = s.transact([add(1, "city", text("Rome"))])?
     let _ = db.transact([add(2, "tag", text("x"))])?
@@ -365,17 +470,26 @@ test "a session can begin on a file of format 1, and on an empty one" { provide 
     assert db.now().get(1, "city")? == .Some(text("Rome")) && db.verify()?.is_empty() && s.verify()?.is_empty()
 } }
 
-test "each damaged byte of a session is reported, and repaired if it isn't in the log" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+/// `up`: the session was moved up before, and what the file had until then is only for others.
+priv fn assert_damage_is_seen(up: bool) needs { std.test.Asserts, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
     let l = Limits { facts: 6, cache: 0, block: 200 }
     let main = start("/a.clot", true, l)?
     defer Db.close(move main)
     ana_and_ben(mut main)?
     let log: Vec<Piece> = []
     let want = ""
+    let begins = DATA
     {
-        let s = session_with("/a.clot", "/s.clot", .Make, l)?
+        let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
         defer Db.close(move s)
         for i in 0..6u64 { let _ = s.transact([add(1, "city", text("c$i")), add(3 + i, "name", text("n$i"))])? }
+        if up {
+            let _ = main.transact([add(2, "city", text("Potsdam"))])?
+            let p = s.preview_catch_up()?
+            let _ = s.catch_up(p)?
+            for i in 0..4u64 { let _ = s.transact([add(1, "city", text("d$i")), add(9 + i, "name", text("m$i"))])? }
+            begins = base_of(s.mark).from
+        }
         for t in base_of(s.mark).t + 1..s.t() + 1 { let x = spot_of(s, t)?; log.push(Piece { from: x.from, to: x.from + x.len }) }
         assert !s.runs.is_empty() && s.verify()?.is_empty()
         want = insides(s.now())?
@@ -383,17 +497,220 @@ test "each damaged byte of a session is reported, and repaired if it isn't in th
     let good = std.sys.Fs.read("/s.clot")?
     let met: Vec<u64> = [0, 0]
     for i in 0..good.len() {
-        if i % 3 > 0 || (i < DATA && i % SLOT >= 192) { continue }
+        if i % 3 > 0 || (i < DATA && i % SLOT >= MARK_OF_SESSION) || (i >= DATA && i < begins) { continue }
         let b = good.clone()
         b[i] = b[i] ^ [1u8, 128, 255][(i / 3) % 3]
         std.sys.Fs.write("/s.clot", b)?
-        let said = try { let s = session_with("/a.clot", "/s.clot", .Again, l)?; Db.close(move s); "" } catch { e => "$e" }
+        let said = try { let s = session_with(["/a.clot"], "/s.clot", .Again, l)?; Db.close(move s); "" } catch { e => "$e" }
         if log.any({ p => p.from <= i && i < p.to }) { met[0] += 1; if !said.starts_with("Error.Corrupt") { std.test.fail_msg("byte $i of the log: $said") }; continue }
         met[1] += 1
         if !said.is_empty() { std.test.fail_msg("byte $i: $said"); return }
-        let s = session_with("/a.clot", "/s.clot", .Open, l)?
+        let s = session_with(["/a.clot"], "/s.clot", .Open, l)?
         defer Db.close(move s)
         if !s.verify()?.is_empty() || insides(s.now())? != want { std.test.fail_msg("byte $i, afterwards: ${s.verify()?}") }
     }
     assert met[0] > 200 && met[1] > 200
+}
+
+test "each damaged byte of a session is reported, and repaired if it isn't in the log" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { assert_damage_is_seen(false)? } }
+test "each damaged byte of a session that was moved up is reported, and repaired if it isn't in the log" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { assert_damage_is_seen(true)? } }
+
+test "two new entities of one number stay apart, also when they changed since" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/a.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    defer Db.close(move s)
+    let _ = db.transact([add(3, "name", text("Dan"))])?
+    let _ = db.transact([add(3, "name", text("Dana"))])?
+    let _ = s.transact([add(3, "name", text("Eve")), add(3, "city", text("Bonn"))])?
+    let _ = s.transact([add(3, "name", text("Eva"))])?
+    let p = db.preview(mut s)?
+    assert p.clashes.is_empty() && p.born == [Born { session: 3, main: 4 }]
+    let _ = db.merge(mut s, p)?
+    assert db.now().get(3, "name")? == .Some(text("Dana")) && db.now().get(3, "city")? is .None && db.now().get(4, "name")? == .Some(text("Eva"))
+} }
+
+test "a session makes attributes, and they come along by name" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/a.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    defer Db.close(move s)
+    // Both hand out the same number.
+    let _ = db.declare([Attr { name: "age", kind: .Int }])?
+    let _ = db.transact([add(1, "age", int(40))])?
+    let _ = s.declare([Attr { name: "nick", kind: .Text, fulltext: true }, Attr { name: "city", kind: .Text, fulltext: true }])?
+    let _ = s.transact([add(1, "nick", text("Annie Oak")), add(2, "city", text("New York"))])?
+    assert "${s.now().q("[:find [?e ...] :where [(fulltext $ :city \"oslo\") [[?e]]]]", [])?}" == "[1]"
+    let p = db.preview(mut s)?
+    assert p.attrs.len() == 2 && p.attr_clashes.is_empty() && p.broken.is_empty()
+    let before = db.t()
+    assert db.merge(mut s, p)? == before + 1
+    assert db.now().get(1, "nick")? == .Some(text("Annie Oak")) && db.now().get(1, "age")? == .Some(int(40))
+    assert "${db.now().q("[:find [?e ...] :where [(fulltext $ :city \"york\") [[?e]]]]", [])?} ${db.now().q("[:find [?e ...] :where [(fulltext $ :city \"oslo\") [[?e]]]]", [])?}" == "[2] [1]"
+    assert "${db.now().q("[:find [?e ...] :where [(fulltext $ :nick \"annie\") [[?e]]]]", [])?}" == "[1]"
+    assert db.verify()?.is_empty() && s.verify()?.is_empty() && db.as_of(before).attr_id("nick") is .None
+    assert db.preview(mut s)?.attrs.is_empty()
+} }
+
+test "both changed an attribute" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/a.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    defer Db.close(move s)
+    let max = short_city(4)
+    let _ = db.declare([short_city(9), Attr { name: "size", kind: .Int }])?
+    let _ = db.transact([add(1, "size", int(7)), add(3, "city", text("Potsdam"))])?
+    let _ = s.declare([max.clone(), Attr { name: "size", kind: .Text }])?
+    let _ = s.transact([add(2, "size", text("XL")), add(2, "name", text("Benno"))])?
+    let p = db.preview(mut s)?
+    assert p.attrs.is_empty() && p.attr_clashes.len() == 2 && p.ops.len() == 2
+    assert p.attr_clashes[0].main == short_city(9) && p.attr_clashes[0].session == max && p.attr_clashes[0].was is .Some(_)
+    assert p.attr_clashes[1].main.kind == .Int && p.attr_clashes[1].session.kind == .Text && p.attr_clashes[1].was is .None
+    let said = try { let _ = db.merge(mut s, p)?; "" } catch { e => reasons(e) }
+    assert said.contains("both changed the attribute: pick a side") && said.contains("it is Int in the main database, and Text in the session: pick a side")
+    let root = db.root()
+    p.attr_clashes[0].pick = .Some(.Session)
+    p.attr_clashes[1].pick = .Some(.Session)
+    assert (try { let _ = db.merge(mut s, p)?; "" } catch { e => reasons(e) }).contains("is Int already")
+    p.attr_clashes[1].pick = .Some(.Main)
+    // Potsdam is in the main database only, and it is too long for the rule of the session.
+    assert (try { let _ = db.merge(mut s, p)?; "" } catch { e => reasons(e) }).contains("breaks") && db.root() == root && db.verify()?.is_empty()
+    p.attr_clashes[0].pick = .Some(.Main)
+    let _ = db.merge(mut s, p)?
+    assert db.now().get(2, "size")? is .None && db.now().get(2, "name")? == .Some(text("Benno")) && db.now().get(1, "size")? == .Some(int(7))
+    // More values of that attribute are not left out in silence.
+    let _ = s.transact([add(1, "size", text("S"))])?
+    assert db.preview(mut s)?.attr_clashes.len() == 1
+} }
+
+priv fn short_city(max: u64) -> Attr { Attr { name: "city", kind: .Text, rules: [.Length { min: 1, max }] } }
+
+test "numbers follow through a session that was moved up" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/m.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let a = Db.start_session(["/m.clot"], "/a.clot")?
+    defer Db.close(move a)
+    let _ = a.transact([add(3, "name", text("Dan"))])?
+    let b = Db.start_session(["/m.clot", "/a.clot"], "/b.clot")?
+    defer Db.close(move b)
+    let _ = b.transact([add(1, "knows", .Ref { e: 3 }), add(4, "name", text("Eva")), add(4, "knows", .Ref { e: 3 })])?
+    let _ = b.transact([add(3, "city", text("Bonn"))])?
+    // Twice, and each time somebody has his number. And 4 is somebody else in the session in the middle.
+    let _ = db.transact([add(3, "name", text("Cleo"))])?
+    let _ = a.transact([add(4, "name", text("Finn"))])?
+    let p = a.preview_catch_up()?
+    let _ = a.catch_up(p)?
+    let dan = p.born[0].main
+    assert dan > 3 && a.now().get(dan, "name")? == .Some(text("Dan"))
+    let _ = db.transact([add(dan, "name", text("Gus"))])?
+    let p2 = a.preview_catch_up()?
+    let _ = a.catch_up(p2)?
+    b.refresh()?
+    assert b.now().get(3, "name")? == .Some(text("Dan")) && b.verify()?.is_empty()
+    assert (try { let _ = a.preview(mut b)?; "" } catch { e => reasons(e) }).contains("catch up with it first")
+    let p3 = b.preview_catch_up()?
+    assert p3.clashes.is_empty() && p3.attr_clashes.is_empty()
+    let _ = b.catch_up(p3)?
+    let p4 = a.preview(mut b)?
+    let _ = a.merge(mut b, p4)?
+    let p5 = db.preview(mut a)?
+    assert p5.clashes.is_empty() && p5.broken.is_empty()
+    let _ = db.merge(mut a, p5)?
+    assert "${db.now().q(KNOWS, [])?}" == "[[\"Ana\" \"Dan\"] [\"Eva\" \"Dan\"]]"
+    assert "${db.now().q("[:find [?n ...] :where [_ :name ?n] :order-by ?n]", [])?}" == "[\"Ana\" \"Ben\" \"Cleo\" \"Dan\" \"Eva\" \"Finn\" \"Gus\"]"
+    assert "${db.now().q("[:find ?n . :where [?e :city \"Bonn\"] [?e :name ?n]]", [])?}" == "\"Dan\""
+    assert db.verify()?.is_empty() && a.verify()?.is_empty() && b.verify()?.is_empty()
+} }
+
+// ---- Power cuts ----
+
+/// A session with work in it, and a database that went on.
+priv fn move_setup(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db")?
+    let db = start("/m.clot", true, l)?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let s = session_with(["/m.clot"], "/db/s.clot", .Make, l)?
+    defer Db.close(move s)
+    for i in 0..4u64 { let _ = s.transact([add(1, "city", text("c$i"))])? }
+    let _ = s.declare([Attr { name: "city", kind: .Text, fulltext: true }])?
+    let _ = db.transact([add(2, "city", text("Bonn"))])?
+}
+
+priv fn move_run(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = session_with(["/m.clot"], "/db/s.clot", .Open, l)?
+    defer Db.close(move s)
+    let p = s.preview_catch_up()?
+    let _ = s.catch_up(p)?
+    std.sys.Fs.write(ACK, [1u8])?
+    let _ = s.transact([add(2, "tag", text("x"))])?
+    std.sys.Fs.write(ACK, [2u8])?
+}
+
+/// All of the old session, or all of the new one, and never less than was acknowledged.
+priv fn move_verify(l: Limits) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let acked: u64 = if std.sys.Fs.exists(ACK)? { std.sys.Fs.read(ACK)?[0].to_u64() } else { 0 }
+    let s = session_with(["/m.clot"], "/db/s.clot", .Open, l)?
+    defer Db.close(move s)
+    let moved = s.now().get(2, "city")? == .Some(text("Bonn"))
+    let (old, tag) = (s.t() == 7, s.now().get(2, "tag")? is .Some(_))
+    let right = s.now().get(1, "city")? == .Some(text("c3")) && moved != old && (moved || acked == 0) && (tag || acked < 2) && s.verify()?.is_empty()
+    let found = "${s.now().q("[:find [?e ...] :where [(fulltext $ :city \"c3\") [[?e]]]]", [])?}" == "[1]"
+    let p = s.preview_catch_up()?
+    let _ = s.catch_up(p)?
+    right && found && s.now().get(2, "city")? == .Some(text("Bonn")) && s.verify()?.is_empty()
+}
+
+priv layer MoveCuts(l: Limits): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { try { move_setup(l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") } }
+    fn run() fails { std.sys.IoError } { try { move_run(l)? } catch { _ => fail std.sys.io(.Invalid, "a step failed") } }
+    fn verify() -> bool fails { std.sys.IoError } { try { move_verify(l)? } catch { Error.Corrupt { .. } | Error.Rejected { .. } => false, _ => fail std.sys.io(.Invalid, "it can't be read") } }
+}
+
+test "a power cut while a session is moved up leaves the old one or the new one" {
+    for l in [Limits {}, tiny()] { swept("moves", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, MoveCuts(l) } { std.sim.sim_fs_cut_sweep()? }) }
+}
+
+test "a session doesn't catch up by an old plan, and what is refused leaves nothing" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/a.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    defer Db.close(move s)
+    let _ = s.transact([add(3, "name", text("Dan"))])?
+    let _ = db.transact([add(1, "city", text("Bonn"))])?
+    let p = s.preview_catch_up()?
+    let _ = db.transact([add(1, "city", text("Rome"))])?
+    let root = s.root()
+    assert (try { let _ = s.catch_up(p)?; "" } catch { e => "$e" }) == "Error.Outdated" && s.root() == root
+    // Two that have one name, which is seen only on top of the new start.
+    let _ = db.transact([add(4, "name", text("Dan"))])?
+    let p2 = s.preview_catch_up()?
+    assert sorted(p2.broken).contains("is taken")
+    let size = std.sys.Fs.size(s.fd)?
+    assert (try { let _ = s.catch_up(p2)?; "" } catch { e => reasons(e) }) == sorted(p2.broken)
+    assert s.root() == root && std.sys.Fs.size(s.fd)? == size && s.verify()?.is_empty() && s.now().get(3, "name")? == .Some(text("Dan"))
+    let _ = s.transact([add(3, "name", text("Dora"))])?
+    let p3 = s.preview_catch_up()?
+    let _ = s.catch_up(p3)?
+    assert s.now().get(1, "city")? == .Some(text("Rome")) && s.now().get(3, "name")? == .Some(text("Dora"))
+} }
+
+test "what one side made searchable stays so when the other changes the attribute" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create("/a.clot")?
+    defer Db.close(move db)
+    ana_and_ben(mut db)?
+    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    defer Db.close(move s)
+    let _ = db.declare([Attr { name: "city", kind: .Text, fulltext: true }])?
+    let _ = s.declare([short_city(9)])?
+    let p = db.preview(mut s)?
+    assert p.attr_clashes.len() == 1 && p.attr_clashes[0].session == Attr { fulltext: true, ..short_city(9) }
+    p.attr_clashes[0].pick = .Some(.Session)
+    let _ = db.merge(mut s, p)?
+    assert "${db.now().q("[:find [?e ...] :where [(fulltext $ :city \"oslo\") [[?e]]]]", [])?}" == "[1]" && db.verify()?.is_empty()
 } }
