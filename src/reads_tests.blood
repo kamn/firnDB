@@ -165,6 +165,53 @@ test "what was read goes along through a session on a session, also one that was
     assert news(db.preview(mut m)?) == "1 budget 50>40"
 } }
 
+test "what changed two sessions down is told after both were moved up" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create(TEAM)?
+    defer Db.close(move db)
+    budgets(mut db)?
+    let n = Db.start_session([TEAM], "/n.clot")?
+    defer Db.close(move n)
+    let _ = n.transact([add(3, "plan", text("a"))])?
+    let _ = n.transact([add(3, "plan", text("b"))])?
+    let m = Db.start_session([TEAM, "/n.clot"], "/m.clot")?
+    defer Db.close(move m)
+    let _ = m.transact([add(3, "tag", text("m"))])?
+    let s = Db.start_session([TEAM, "/n.clot", "/m.clot"], "/s.clot")?
+    defer Db.close(move s)
+    let _ = s.now().get(1, "budget")?
+    let _ = s.transact([add(2, "plan", text("s"))])?
+    // It has the number of a transaction of `n`.
+    let _ = db.transact([add(1, "budget", int(50))])?
+    let p = n.preview_catch_up()?
+    let _ = n.catch_up(p)?
+    let p = m.preview_catch_up()?
+    let _ = m.catch_up(p)?
+    assert news(s.preview_catch_up()?) == "1 budget 100>50"
+} }
+
+test "an entity of the main database isn't the one of that number in the session" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let db = Db.create(TEAM)?
+    defer Db.close(move db)
+    budgets(mut db)?
+    let s = Db.start_session([TEAM], "/s.clot")?
+    defer Db.close(move s)
+    let _ = s.transact([add(4, "budget", int(1))])?
+    let _ = db.transact([add(4, "name", text("eve"))])?
+    let p = db.preview(mut s)?
+    assert p.born == [Born { session: 4, main: 5 }]
+    let _ = db.merge(mut s, p)?
+    let _ = s.now().get(4, "budget")?
+    let _ = s.transact([add(2, "plan", text("a"))])?
+    // The session's 4 is 5 here.
+    let _ = db.transact([add(4, "budget", int(1))])?
+    assert news(db.preview(mut s)?) == ""
+    let _ = db.transact([add(5, "budget", int(6))])?
+    assert news(db.preview(mut s)?) == "5 budget 1>6"
+    let _ = s.now().q("[:find ?e ?b :where [?e :budget ?b]]", [])?
+    let _ = s.transact([add(2, "plan", text("b"))])?
+    assert news(db.preview(mut s)?) == "5 budget 1>6, 4 budget >1"
+} }
+
 test "what a part read is told, and only of its own entities if it asked only about those" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let db = Db.create(TEAM)?
     defer Db.close(move db)

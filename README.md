@@ -430,6 +430,11 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   other changed, that is a clash, and all of them are listed at once. `merge` refuses until each has a side. An attribute
   with many values is a set: what the session added or took out, whatever else is there.
 - **The rules of the main database hold.** `plan.broken` says what they would refuse. Two sides that each kept a rule can break it together.
+- **`plan.outdated` says what the session read and the main database changed meanwhile.** Say it read that a budget is 100 and planned for that, and
+  now it is 50. Each has `e`, `attr`, `was`, `main`, and `t`, the first transaction that came after the read. It is only told: `merge` goes on. What was asked counts, not
+  the answer, so "who has this email" is told if somebody has it now. A question about all values of an attribute is told each one that changed.
+  What was read after the last `transact` isn't in it, since nothing rests on that, and neither is `as_of`. A session keeps up to 1,000 questions for each
+  transaction, in `Tx.read`. With more it keeps only their attributes, and then tells too much rather than too little.
 - **`Outdated`** if either side changed after the preview.
 - **New entities stay apart.** If both sides made an entity 7, the session's gets another number, and what points to it follows. `plan.born` says which.
   Nobody guesses that two entities are the same: with a `unique` attribute that is refused.
@@ -505,7 +510,8 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   go back to the beginning. `history().here()` is the past that there is.
 - **The database isn't locked, and doesn't know of the part.** It goes on, and a part may never come back. If both changed a value, that is a clash in the preview.
 - **What a part can't check, the merge does**: whether a unique value is taken elsewhere, whether an entity that isn't here still is there, and a `Total` or `Count` over
-  entities that aren't here. A preview has those in `plan.broken`. A merge doesn't say that a value was changed which the part only read.
+  entities that aren't here. A preview has those in `plan.broken`. What the part read and the database changed is in `plan.outdated`. For a question with `here()` that is only about entities of the
+  part, if it has no more than 1,000.
 - In a part an entity that isn't in it can't be changed, but pointed to. New attributes can be declared, and those that came along can't be changed.
 - **`take_back` takes only the log of the part, and checks every transaction of it.** If what came along was damaged, the work isn't lost. A transaction with more than
   256 MB of JSON is refused, and a part doesn't write one.

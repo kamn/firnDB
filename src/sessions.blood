@@ -53,7 +53,7 @@ pub struct MergePlan {
     pub ops: Vec<Op>,
     pub clashes: Vec<Clash>,
     pub broken: Vec<Broken>,
-    /// What the session read that is something else in the main database now. `merge` doesn't refuse it.
+    /// What the session read that is something else in the main database now, in the order in which it changed. `merge` doesn't refuse it.
     pub outdated: Vec<Outdated>,
     /// The transactions of the session that are new. If `from` is above `to` there are none.
     pub from: u64,
