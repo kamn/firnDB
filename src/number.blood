@@ -1,5 +1,5 @@
 /// Exact decimals and instants: their arithmetic and their text.
-namespace clot
+namespace firn
 
 priv const MAX_SCALE: u64 = 18
 

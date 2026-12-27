@@ -1,5 +1,5 @@
 /// Pull: an entity as a map, in the shape that a pattern asks for.
-namespace clot
+namespace firn
 
 priv const MAX_PATH: u64 = 1000
 

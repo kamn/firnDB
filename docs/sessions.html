@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sessions in clot</title>
-<meta name="claude:search" content="An explainer of how sessions (branches) work in the clot fact database: kept inside the main file or in a small one beside it, merged back as one transaction. The reader can try merges by choosing what each side changed and sees the result or the clash. White page with red and slate, a timeline drawing, code and measured speeds.">
+<title>Sessions in firnDB</title>
+<meta name="claude:search" content="An explainer of how sessions (branches) work in the firnDB fact database: kept inside the main file or in a small one beside it, merged back as one transaction. The reader can try merges by choosing what each side changed and sees the result or the clash. White page with red and slate, a timeline drawing, code and measured speeds.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Source+Serif+4:wght@600&display=swap">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--ink:light-dark(#121212,#eef3f5);--soft:light-dark(#4a5459,#a9b8bf);--red:light-dark(#d30f08,#ff6a5f);--slate:light-dark(#2e6f8e,#7fbcd8);--pale:light-dark(#e3ecf0,#1b2a32);--line:light-dark(#121212,#5b6d76)}
@@ -30,8 +30,8 @@ ul{padding-left:20px;margin:0}li{margin-bottom:9px;max-width:68ch}
 <p>Start one, change what you like, and look at the result with every query you already have. Your main database isn’t touched until you merge. Then everything goes in as one transaction, or nothing does.</p>
 <figure><div class="scroll"><svg viewBox="0 0 1000 318" role="img" aria-label="Main has transactions 1 to 5. A session begins after 3 and makes three steps. The merge is transaction 6 in main, with the three steps kept behind it." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
-<text x="20" y="52" font-weight="600">team.clot</text><text x="20" y="72" font-size="13">the main file</text>
-<text x="20" y="222" font-weight="600">monday.clot</text><text x="20" y="242" font-size="13">the session</text>
+<text x="20" y="52" font-weight="600">team.firn</text><text x="20" y="72" font-size="13">the main file</text>
+<text x="20" y="222" font-weight="600">monday.firn</text><text x="20" y="242" font-size="13">the session</text>
 <path d="M150 60H940" stroke="currentColor" stroke-width="4"/>
 <path d="M370 60C400 230 420 230 470 230H700" fill="none" stroke="#e3120b" stroke-width="4"/>
 <path d="M700 230C770 230 800 200 828 92" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="6 5" marker-end="url(#a)"/>
@@ -48,20 +48,20 @@ ul{padding-left:20px;margin:0}li{margin-bottom:9px;max-width:68ch}
 
 <section class="band"><div class="in"><h2>Inside the file, or in one of its own</h2>
 <p>Start a session inside the main file, and there is one file to keep, copy and back up. When many need to write at once, split it off. You can bring it back later. Its history, previews and merges are the same in both places.</p>
-<figure><div class="scroll"><svg viewBox="0 0 1000 250" role="img" aria-label="Left: team.clot holds main, the session monday and the session try-idea on top of it. Right: after try-idea is split off, team.clot holds main and monday, and try-idea.clot is a file of its own that builds on monday." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
+<figure><div class="scroll"><svg viewBox="0 0 1000 250" role="img" aria-label="Left: team.firn holds main, the session monday and the session try-idea on top of it. Right: after try-idea is split off, team.firn holds main and monday, and try-idea.firn is a file of its own that builds on monday." font-family="Inter,sans-serif" font-size="15" fill="currentColor">
 <text x="20" y="28" font-weight="600">All inside</text><text x="470" y="28" font-weight="600">#try-idea split off</text>
 <g fill="none" stroke="currentColor" stroke-width="2.5"><rect x="20" y="44" width="370" height="150"/><rect x="470" y="44" width="260" height="150"/><rect x="800" y="44" width="170" height="150"/></g>
 <g><rect x="36" y="80" width="150" height="98" fill="#2e6f8e"/><rect x="196" y="80" width="86" height="98" fill="#e3120b"/><rect x="292" y="80" width="86" height="98" fill="#e3120b"/><rect x="486" y="80" width="130" height="98" fill="#2e6f8e"/><rect x="626" y="80" width="90" height="98" fill="#e3120b"/><rect x="816" y="80" width="138" height="98" fill="#e3120b"/></g>
 <g fill="#fff" text-anchor="middle" font-weight="600"><text x="111" y="134">main</text><text x="239" y="134">#monday</text><text x="335" y="134">#try-idea</text><text x="551" y="134">main</text><text x="671" y="134">#monday</text><text x="885" y="134">its changes</text></g>
-<g font-size="14"><text x="36" y="68">team.clot</text><text x="486" y="68">team.clot</text><text x="816" y="68">try-idea.clot</text><text x="20" y="222">one writer at a time</text><text x="470" y="222">one writer here</text><text x="800" y="222">and one more here</text></g>
+<g font-size="14"><text x="36" y="68">team.firn</text><text x="486" y="68">team.firn</text><text x="816" y="68">try-idea.firn</text><text x="20" y="222">one writer at a time</text><text x="470" y="222">one writer here</text><text x="800" y="222">and one more here</text></g>
 <path d="M796 128H736" stroke="currentColor" stroke-width="2.5" marker-end="url(#a)"/>
 </svg></div><figcaption>A file outside may need the main file, but nothing inside may need a file outside. So #monday can’t be split off while #try-idea is inside on top of it. The error says which sessions are in the way.</figcaption></figure>
-<pre style="margin-top:26px"><code>let s = clot.Db.start_session(["team.clot"], "#monday")?   // # means inside
+<pre style="margin-top:26px"><code>let s = firn.Db.start_session(["team.firn"], "#monday")?   // # means inside
 let plan = s.preview_land()?                              // merge from inside
 let t = s.land(plan)?
 
-db.split_off("#monday", "monday.clot")?                   // out
-db.bring_in("monday.clot", "#monday")?                    // and back in
+db.split_off("#monday", "monday.firn")?                   // out
+db.bring_in("monday.firn", "#monday")?                    // and back in
 db.drop_session("#monday")?                               // delete it</code></pre></div></section>
 
 <section class="band pale"><div class="in"><h2>Nothing is copied</h2>
@@ -81,7 +81,7 @@ db.drop_session("#monday")?                               // delete it</code></p
 <section class="band pale"><div class="in"><h2>What history says afterwards</h2>
 <p>Main shows one change, at the time of the merge. Behind it are the session’s own steps, as they were, with their times. A value that the session tried and dropped is in those steps, but main never says that it was true.</p>
 <p>The session can go on after a merge. The next merge brings in only what is new. An older copy of a session that was merged is refused, so nothing comes in twice.</p>
-<pre><code>let s = clot.Db.start_session(["team.clot"], "monday.clot")?
+<pre><code>let s = firn.Db.start_session(["team.firn"], "monday.firn")?
 let _ = s.transact([.Add { e: 1, attr: "city", v: .Text { s: "Rome" } }])?
 
 let plan = db.preview(mut s)?                 // changes nothing
@@ -109,7 +109,7 @@ db.tx(t)?                                     // .merged has the session’s ste
 
 <section class="band"><div class="in"><h2>How others do it</h2>
 <table class="stack"><thead><tr><th>Database</th><th>A branch is</th><th>If both changed one value</th><th>History after a merge</th></tr></thead><tbody>
-<tr class="us"><td data-l="Database">clot</td><td data-l="A branch is">A small file on top of main</td><td data-l="Both changed">Stops, shows all three values</td><td data-l="History">One transaction, steps kept inside</td></tr>
+<tr class="us"><td data-l="Database">firnDB</td><td data-l="A branch is">A small file on top of main</td><td data-l="Both changed">Stops, shows all three values</td><td data-l="History">One transaction, steps kept inside</td></tr>
 <tr><td data-l="Database">Datahike</td><td data-l="A branch is">A name in the same store</td><td data-l="Both changed">No check: you say what to write</td><td data-l="History">One transaction, and a link to both parents</td></tr>
 <tr><td data-l="Database">BloodDB</td><td data-l="A branch is">A name in the same store</td><td data-l="Both changed">Stops, compares per key</td><td data-l="History">A commit with two parents</td></tr>
 <tr><td data-l="Database">Dolt</td><td data-l="A branch is">A name in the same store, like Git</td><td data-l="Both changed">Conflict tables, per cell</td><td data-l="History">You choose: merge, squash or rebase</td></tr>

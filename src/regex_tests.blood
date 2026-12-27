@@ -1,4 +1,4 @@
-namespace clot
+namespace firn
 
 /// All matches of `pattern` in `text` as `re-seq` gives them, or the error.
 priv fn seq(pattern: str, text: str) -> str {

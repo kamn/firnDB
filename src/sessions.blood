@@ -11,7 +11,7 @@
 ///
 /// The main database is read without a lock, while others write there. Its log and what a block says never change, but
 /// the space of a run that was merged gets other bytes. The hash tells, and `refresh` finds where the facts are now.
-namespace clot
+namespace firn
 
 /// Which entity of the main database one that began in a session became.
 @derive(Copy, std.Json, Eq, Show)

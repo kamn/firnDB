@@ -4,7 +4,7 @@
 /// since kept them right. So after it, one is right if it moved by as much as what it adds up did. For that, an
 /// entity without the total must have a total of nothing, or old values would come in later that nobody counted.
 /// This is why `by` must have a `Target` for the total: nobody can point to an entity that has none.
-namespace clot
+namespace firn
 
 /// What `v` adds to a total, times 10^18 for a decimal. It has no largest number, so the order in which values
 /// are added can't matter, and only the result has to fit a value.

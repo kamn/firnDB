@@ -1,7 +1,7 @@
-/// `clot` for a terminal.
+/// `firn` for a terminal.
 Package {
-    name: "clot_cli"
-    entry: "clot_cli.main"
+    name: "firn_cli"
+    entry: "firn_cli.main"
     caps: [.Clock, .Fs, .Env, .Stdio]
-    deps: [Dep { name: "clot", source: .Path { path: ".." }, caps: [.Clock, .Fs] }]
+    deps: [Dep { name: "firn", source: .Path { path: ".." }, caps: [.Clock, .Fs] }]
 }

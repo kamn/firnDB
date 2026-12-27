@@ -1,20 +1,20 @@
-/// `clot` for a terminal: each command opens the file, does one thing and closes it. `run` is all of it but the process around it.
-namespace clot_cli
+/// `firn` for a terminal: each command opens the file, does one thing and closes it. `run` is all of it but the process around it.
+namespace firn_cli
 
 const HELP: str = "Texts are in EDN. Where one is asked for, give the text itself, the name of a file with it, or - to read it from standard input.
 Exit codes: 0 done, 1 refused, damaged or failed (nothing was changed unless it says so), 2 not understood.
 
-  clot create team.clot
-  clot declare team.clot '[{:name :user/name, :kind :text} {:name :task/owner, :kind :ref}]'
-  clot add team.clot '[{:db/id \"ana\", :user/name \"Ana\"} {:db/id \"job\", :task/owner \"ana\"}]'
-  clot query team.clot '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
-  clot show team.clot 1
+  firn create team.firn
+  firn declare team.firn '[{:name :user/name, :kind :text} {:name :task/owner, :kind :ref}]'
+  firn add team.firn '[{:db/id \"ana\", :user/name \"Ana\"} {:db/id \"job\", :task/owner \"ana\"}]'
+  firn query team.firn '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
+  firn show team.firn 1
 
 Work apart, and bring it back:
-  clot start monday.clot --on team.clot        # or '#monday', which is kept inside team.clot
-  clot add monday.clot --on team.clot changes.edn
-  clot preview team.clot monday.clot
-  clot merge team.clot monday.clot --take 3:task/percent=session"
+  firn start monday.firn --on team.firn        # or '#monday', which is kept inside team.firn
+  firn add monday.firn --on team.firn changes.edn
+  firn preview team.firn monday.firn
+  firn merge team.firn monday.firn --take 3:task/percent=session"
 
 @derive(cli.Command)
 priv struct App {
@@ -119,18 +119,18 @@ priv enum Cmd {
 }
 
 /// What a command has to say: `text` for people, and `data` for --json. `bad` if it found damage.
-priv struct Said { text: str, data: clot.Cell, bad: bool = false }
+priv struct Said { text: str, data: firn.Cell, bad: bool = false }
 
 pub fn main() -> u8 { provide { std.sys.Host } { run(std.os.args()) } }
 
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let app = try { cli.parse_versioned<App>("clot", "0.1.0", args)? } catch { u => {
+    let app = try { cli.parse_versioned<App>("firn", "0.1.0", args)? } catch { u => {
         let first = u.kind is .Help { .. } && args.len() <= 1
         let code = cli.report(move u)
         return if first { say("\n$HELP\n") } else { code }
     } }
     let said = try { act(app.common.on, app.cmd)? } catch { e => {
-        std.sys.Stdio.eprintln(if app.common.json { json(error_data(e)) } else { "clot: ${error_text(e)}" })
+        std.sys.Stdio.eprintln(if app.common.json { json(error_data(e)) } else { "firn: ${error_text(e)}" })
         return 1
     } }
     let out = if app.common.json { json(said.data) } else { said.text.clone() }
@@ -140,29 +140,29 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdi
 
 /// Who reads may stop when they have enough, as `head` does.
 priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
-    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0u8 } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("clot: it is done, but the answer could not be written: $kind"); 1u8 } }
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0u8 } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("firn: it is done, but the answer could not be written: $kind"); 1u8 } }
 }
 
-priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
+priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
     match cmd {
         .Create { file } => {
-            let db = clot.Db.create(file)?
-            clot.Db.close(move db)
+            let db = firn.Db.create(file)?
+            firn.Db.close(move db)
             Said { text: "made $file", data: map([("t", number(0))]) }
         },
         .Declare { file, attributes } => {
-            let attrs = clot.read_attrs(text_of(attributes)?)?
+            let attrs = firn.read_attrs(text_of(attributes)?)?
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let t = db.declare(attrs)?
             keep_asked(on, file, db)
             Said { text: "saved as transaction $t", data: map([("t", number(t))]) }
         },
         .Schema { file } => {
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let lines: Vec<str> = []
-            let all: Vec<clot.Cell> = []
+            let all: Vec<firn.Cell> = []
             for a in db.now().attrs {
                 lines.push(a.text())
                 all.push(map([("name", word(a.name)), ("kind", word(kind_of(a))), ("many", .Bool { b: a.many }), ("unique", .Bool { b: a.unique }), ("fulltext", .Bool { b: a.fulltext }), ("edn", word(a.text()))]))
@@ -172,7 +172,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         .Add { file, changes } => {
             let text = text_of(changes)?
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let was = db.t()
             let c = db.read_changes(text)?
             let t = db.transact(c.ops)?
@@ -183,10 +183,10 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         },
         .Query { file, query, inputs, as_of, since, history, here } => {
             let text = text_of(query)?
-            let given: Vec<clot.Cell> = []
-            for i in inputs { given.push(if i.starts_with("@") { word(read_file(i[1..i.len()].clone())?) } else { clot.Cell.read(i)? }) }
+            let given: Vec<firn.Cell> = []
+            for i in inputs { given.push(if i.starts_with("@") { word(read_file(i[1..i.len()].clone())?) } else { firn.Cell.read(i)? }) }
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let c = if history || since is .Some(_) {
                 let p = if since is .Some(x) { let t = moment(db, x)?; db.since(t) } else { db.history() }
                 if here { p.here().q(text, given)? } else { p.q(text, given)? }
@@ -199,7 +199,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         },
         .Show { file, entity, as_of } => {
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let s = if as_of is .Some(x) { let t = moment(db, x)?; db.as_of(t) } else { db.now() }
             if s.facts(entity)?.is_empty() { fail refused("entity $entity has no facts") }
             let c = s.pull("[*]", entity)?
@@ -210,20 +210,20 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         },
         .Check { file } => {
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let found = db.verify()?
             if found.is_empty() { return Said { text: "no damage in ${db.t()} transactions", data: map([("t", number(db.t())), ("damage", .List { items: [] })]) } }
             Said {
-                text: "damaged:\n${std.text.join(found.map { d => "  at byte ${d.at}: ${d.why}" }, "\n")}\nMake a copy of the file first. Then `clot reindex` repairs indexes. A damaged transaction needs a backup.",
+                text: "damaged:\n${std.text.join(found.map { d => "  at byte ${d.at}: ${d.why}" }, "\n")}\nMake a copy of the file first. Then `firn reindex` repairs indexes. A damaged transaction needs a backup.",
                 data: map([("t", number(db.t())), ("damage", damage_data(found))]),
                 bad: true,
             }
         },
         .Backup { file, to } => {
-            let b = clot.Db.backup(file, to, on)?
+            let b = firn.Db.backup(file, to, on)?
             let found = b.mended.map { d => "  at byte ${d.at}: ${d.why}" }
             Said {
-                text: "$to has everything up to transaction ${b.t}, and no damage${if found.is_empty() { "" } else { ". But $file has, and `clot reindex` repairs it:\n${std.text.join(found, "\n")}" }}",
+                text: "$to has everything up to transaction ${b.t}, and no damage${if found.is_empty() { "" } else { ". But $file has, and `firn reindex` repairs it:\n${std.text.join(found, "\n")}" }}",
                 data: map([("t", number(b.t)), ("damage", damage_data(b.mended))]),
             }
         },
@@ -238,32 +238,32 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
                 std.sys.Clock.sleep(std.time.millis(200))
                 found = changes_of(on, file, t, root, limit ?? 1000)?
             }
-            let next = if found.is_empty() { place } else { let x: view clot.Commit = found[found.len() - 1]; "${x.t}:${x.root}" }
+            let next = if found.is_empty() { place } else { let x: view firn.Commit = found[found.len() - 1]; "${x.t}:${x.root}" }
             let lines: Vec<str> = []
-            let all: Vec<clot.Cell> = []
+            let all: Vec<firn.Cell> = []
             for c in found {
-                lines.push("transaction ${c.t} ${clot.Cell.Instant { ms: c.at }}")
+                lines.push("transaction ${c.t} ${firn.Cell.Instant { ms: c.at }}")
                 for a in c.attrs { lines.push("  attribute ${a.text()}") }
                 for x in c.changes { lines.push("  ${op_text(if x.add { .Add { e: x.e, attr: x.attr.clone(), v: x.v.clone() } } else { .Del { e: x.e, attr: x.attr.clone(), v: x.v.clone() } })}") }
                 all.push(map([("t", number(c.t)), ("at", .Instant { ms: c.at }), ("attributes", .List { items: c.attrs.map { a => word(a.text()) } }),
-                    ("changes", .List { items: c.changes.map { x => map([("e", number(x.e)), ("attr", word(x.attr)), ("v", clot.Cell.of(x.v)), ("add", .Bool { b: x.add })]) } })]))
+                    ("changes", .List { items: c.changes.map { x => map([("e", number(x.e)), ("attr", word(x.attr)), ("v", firn.Cell.of(x.v)), ("add", .Bool { b: x.add })]) } })]))
             }
             lines.push("next $next")
             Said { text: std.text.join(lines, "\n"), data: map([("changes", .List { items: all }), ("next", word(next))]) }
         },
         .Reindex { file } => {
-            if on.is_empty() { clot.Db.reindex(file)? } else { clot.Db.reindex_session(below(on, file)?, file)? }
+            if on.is_empty() { firn.Db.reindex(file)? } else { firn.Db.reindex_session(below(on, file)?, file)? }
             done("made the indexes of $file again")
         },
         .Start { session } => {
             if on.is_empty() { fail refused("say with --on what the session begins on") }
             let s = opened(on, session, true)?
-            defer clot.Db.close(move s)
+            defer firn.Db.close(move s)
             Said { text: "began $session at transaction ${s.t()}", data: map([("t", number(s.t()))]) }
         },
         .Sessions { file } => {
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let all = db.sessions()
             Said {
                 text: if all.is_empty() { "no sessions inside" } else { std.text.join(all.map { x => if x.1.is_empty() { x.0.clone() } else { "${x.0} on ${x.1}" } }, "\n") },
@@ -272,16 +272,16 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         },
         .Preview { file, session } => {
             let s = session_of(on, file, session)?
-            defer clot.Db.close(move s)
+            defer firn.Db.close(move s)
             if session.starts_with("#") { let p = s.preview_land()?; return told(p, .None) }
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let p = db.preview(mut s)?
             told(p, .None)
         },
         .Merge { file, session, take } => {
             let s = session_of(on, file, session)?
-            defer clot.Db.close(move s)
+            defer firn.Db.close(move s)
             if session.starts_with("#") {
                 let p = s.preview_land()?
                 settle(mut p, take)?
@@ -289,7 +289,7 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
                 return told(p, .Some(t))
             }
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let p = db.preview(mut s)?
             settle(mut p, take)?
             let t = db.merge(mut s, p)?
@@ -298,19 +298,19 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
         .CatchUp { session, take } => {
             if on.is_empty() { fail refused("say with --on what the session began on") }
             let s = open(on, session)?
-            defer clot.Db.close(move s)
+            defer firn.Db.close(move s)
             let p = s.preview_catch_up()?
             settle(mut p, take)?
             let t = s.catch_up(p)?
             keep_asked(on, session, s)
             Said { text: "$session has all of it now, and is at transaction $t", data: map([("t", number(t))]) }
         },
-        .SplitOff { file, session, to } => { let db = open(on, file)?; defer clot.Db.close(move db); db.split_off(session, to)?; move_asked(asked_file([file.clone()], session), asked_file([], to)); done("$session is in $to now: use it with --on $file") },
-        .BringIn { file, from, session } => { let db = open(on, file)?; defer clot.Db.close(move db); db.bring_in(from, session)?; move_asked(asked_file([], from), asked_file([file.clone()], session)); done("$from is $session in $file now") },
-        .DropSession { file, session } => { let db = open(on, file)?; defer clot.Db.close(move db); db.drop_session(session)?; move_asked(asked_file([file.clone()], session), ""); done("$session is gone") },
+        .SplitOff { file, session, to } => { let db = open(on, file)?; defer firn.Db.close(move db); db.split_off(session, to)?; move_asked(asked_file([file.clone()], session), asked_file([], to)); done("$session is in $to now: use it with --on $file") },
+        .BringIn { file, from, session } => { let db = open(on, file)?; defer firn.Db.close(move db); db.bring_in(from, session)?; move_asked(asked_file([], from), asked_file([file.clone()], session)); done("$from is $session in $file now") },
+        .DropSession { file, session } => { let db = open(on, file)?; defer firn.Db.close(move db); db.drop_session(session)?; move_asked(asked_file([file.clone()], session), ""); done("$session is gone") },
         .CopyOut { file, part, entities, find, past, all_past } => {
             let db = open(on, file)?
-            defer clot.Db.close(move db)
+            defer firn.Db.close(move db)
             let ents = entities.clone()
             if find is .Some(q) {
                 for c in db.now().q(text_of(q)?, [])?.items() { ents.push(if c is .Ref { e } { e } else { fail refused("--find has to give entities, as [:find [?e ...] ...] does, and gave $c") }) }
@@ -318,46 +318,46 @@ priv fn act(on: Vec<str>, cmd: Cmd) -> Said needs { std.sys.Clock, std.sys.Fs, s
             ents.sort()
             ents.dedup()
             if ents.is_empty() { fail refused("no entities: give their numbers, or --find") }
-            let h: clot.History = if all_past { .All } else if past is .Some(x) { .From { t: moment(db, x)? } } else { .None }
+            let h: firn.History = if all_past { .All } else if past is .Some(x) { .From { t: moment(db, x)? } } else { .None }
             db.copy_out(ents, part, h)?
             Said { text: "copied ${ents.len()} entities to $part", data: map([("entities", number(ents.len())), ("t", number(db.t()))]) }
         },
-        .TakeBack { file, part, session } => { clot.Db.take_back(whole(on, file)?, part, session)?; done("$session has the work of $part: now `clot preview $file $session`") },
+        .TakeBack { file, part, session } => { firn.Db.take_back(whole(on, file)?, part, session)?; done("$session has the work of $part: now `firn preview $file $session`") },
     }
 }
 
-priv fn damage_data(found: Vec<clot.Damage>) -> clot.Cell { .List { items: found.map { d => map([("at", number(d.at)), ("why", word(d.why))]) } } }
+priv fn damage_data(found: Vec<firn.Damage>) -> firn.Cell { .List { items: found.map { d => map([("at", number(d.at)), ("why", word(d.why))]) } } }
 
 /// What changed. A session inside has no file of its own to read beside its writer, so it is opened.
-priv fn changes_of(on: Vec<str>, file: str, after: u64, root: str, most: u64) -> Vec<clot.Commit> needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    if !file.starts_with("#") { return clot.Db.changes_in(file, after, root, most, on)? }
+priv fn changes_of(on: Vec<str>, file: str, after: u64, root: str, most: u64) -> Vec<firn.Commit> needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    if !file.starts_with("#") { return firn.Db.changes_in(file, after, root, most, on)? }
     let db = open(on, file)?
-    defer clot.Db.close(move db)
+    defer firn.Db.close(move db)
     db.changes(after, root, most)?
 }
 
 // ---- Files ----
 
 /// The text that an argument means.
-priv fn text_of(arg: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
+priv fn text_of(arg: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
     if arg == "-" {
-        return try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch { std.sys.IoError { kind, .. } => fail clot.Error.Io { what: "standard input: $kind" }, std.Malformed { at } => fail clot.Error.Io { what: "standard input: not UTF-8 at byte $at" } }
+        return try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch { std.sys.IoError { kind, .. } => fail firn.Error.Io { what: "standard input: $kind" }, std.Malformed { at } => fail firn.Error.Io { what: "standard input: not UTF-8 at byte $at" } }
     }
     let t = arg.trim()
     if t.starts_with("[") || t.starts_with("{") { arg.clone() } else { read_file(arg)? }
 }
 
-priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { clot.Error } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { kind, .. } => fail clot.Error.Io { what: "$path: $kind" }, std.Malformed { at } => fail clot.Error.Io { what: "$path: not UTF-8 at byte $at" } } }
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { firn.Error } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { kind, .. } => fail firn.Error.Io { what: "$path: $kind" }, std.Malformed { at } => fail firn.Error.Io { what: "$path: not UTF-8 at byte $at" } } }
 
 /// Opens a database, a part, or with `on` a session.
-priv fn open(on: Vec<str>, path: str) -> clot.Db needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } { opened(on, path, false)? }
+priv fn open(on: Vec<str>, path: str) -> firn.Db needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } { opened(on, path, false)? }
 
 /// What was asked in a session and nothing was saved after it. The next command that saves something rests on it, so that a preview can tell what
 /// of it is outdated. The library keeps that only while the session is open.
 priv fn asked_file(on: Vec<str>, path: str) -> str { "${if path.starts_with("#") && !on.is_empty() { "${on[0]}${path.replace("/", "%2F")}" } else { path.clone() }}.asked" }
 
 /// Writes that down before the session is closed, or takes it away. What was asked or saved is so all the same if this fails.
-priv fn keep_asked(on: Vec<str>, path: str, db: clot.Db) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn keep_asked(on: Vec<str>, path: str, db: firn.Db) needs { std.sys.Fs, std.sys.Stdio } {
     let file = asked_file(on, path)
     try { if db.asked() is .Some(x) { std.sys.write_text(file, x)? } else if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } } catch { std.sys.IoError { kind, .. } => unkept(file, "$kind") }
 }
@@ -371,19 +371,19 @@ priv fn move_asked(a: str, b: str) needs { std.sys.Fs, std.sys.Stdio } {
     } catch { std.sys.IoError { kind, .. } => unkept(a, "$kind") }
 }
 
-priv fn unkept(file: str, why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("clot: a later preview may not tell that what was read here is outdated: $file: $why") }
+priv fn unkept(file: str, why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("firn: a later preview may not tell that what was read here is outdated: $file: $why") }
 
 /// Another command may have the file for a moment, so this waits for up to 5 seconds.
-priv fn opened(on: Vec<str>, path: str, make: bool) -> clot.Db needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    for _i in 0..100u64 { try { return once(on, path, make)? } catch { clot.Error.Locked => std.sys.Clock.sleep(std.time.millis(50)), e => fail e } }
+priv fn opened(on: Vec<str>, path: str, make: bool) -> firn.Db needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    for _i in 0..100u64 { try { return once(on, path, make)? } catch { firn.Error.Locked => std.sys.Clock.sleep(std.time.millis(50)), e => fail e } }
     once(on, path, make)?
 }
 
-priv fn once(on: Vec<str>, path: str, make: bool) -> clot.Db needs { std.sys.Fs } fails { clot.Error } {
+priv fn once(on: Vec<str>, path: str, make: bool) -> firn.Db needs { std.sys.Fs } fails { firn.Error } {
     let db = found(on, path, make)?
-    errdefer clot.Db.close(move db)
+    errdefer firn.Db.close(move db)
     let file = asked_file(on, path)
-    let there = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError { kind, .. } => fail clot.Error.Io { what: "$file: $kind" } }
+    let there = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError { kind, .. } => fail firn.Error.Io { what: "$file: $kind" } }
     if !make && there {
         let x = read_file(file)?
         try { db.asked_before(x)? } catch { _ => fail refused("$file is damaged: it is only for warnings, so delete it") }
@@ -391,22 +391,22 @@ priv fn once(on: Vec<str>, path: str, make: bool) -> clot.Db needs { std.sys.Fs 
     db
 }
 
-priv fn found(on: Vec<str>, path: str, make: bool) -> clot.Db needs { std.sys.Fs } fails { clot.Error } {
-    if make { return clot.Db.start_session(on, path)? }
-    if !on.is_empty() { return clot.Db.open_session(below(on, path)?, path)? }
+priv fn found(on: Vec<str>, path: str, make: bool) -> firn.Db needs { std.sys.Fs } fails { firn.Error } {
+    if make { return firn.Db.start_session(on, path)? }
+    if !on.is_empty() { return firn.Db.open_session(below(on, path)?, path)? }
     if path.starts_with("#") { fail refused("$path is inside a database: say which with --on") }
-    try { clot.Db.open(path)? } catch {
+    try { firn.Db.open(path)? } catch {
         // It is a part, or what is wrong is something else and `open` said it.
-        clot.Error.Rejected { broken } => try { clot.Db.open_part(path)? } catch { clot.Error.Rejected { .. } => fail clot.Error.Rejected { broken: broken.clone() }, e => fail e },
+        firn.Error.Rejected { broken } => try { firn.Db.open_part(path)? } catch { firn.Error.Rejected { .. } => fail firn.Error.Rejected { broken: broken.clone() }, e => fail e },
         e => fail e,
     }
 }
 
 /// What the session at `path` began on. One inside can be on others inside, and the database knows which.
-priv fn below(on: Vec<str>, path: str) -> Vec<str> needs { std.sys.Fs } fails { clot.Error } {
+priv fn below(on: Vec<str>, path: str) -> Vec<str> needs { std.sys.Fs } fails { firn.Error } {
     if !path.starts_with("#") || on.len() != 1 { return on.clone() }
-    let db = clot.Db.open(on[0])?
-    defer clot.Db.close(move db)
+    let db = firn.Db.open(on[0])?
+    defer firn.Db.close(move db)
     let names = db.path_to(path)
     let out = on.clone()
     for n in names { if n != path { out.push(n.clone()) } }
@@ -414,22 +414,22 @@ priv fn below(on: Vec<str>, path: str) -> Vec<str> needs { std.sys.Fs } fails { 
 }
 
 /// `file` with all below it, as what a session on it begins on.
-priv fn whole(on: Vec<str>, file: str) -> Vec<str> needs { std.sys.Fs } fails { clot.Error } {
+priv fn whole(on: Vec<str>, file: str) -> Vec<str> needs { std.sys.Fs } fails { firn.Error } {
     let out = if on.is_empty() { on.clone() } else { below(on, file)? }
     out.push(file.clone())
     out
 }
 
-priv fn session_of(on: Vec<str>, file: str, session: str) -> clot.Db needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } { opened(whole(on, file)?, session, false)? }
+priv fn session_of(on: Vec<str>, file: str, session: str) -> firn.Db needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } { opened(whole(on, file)?, session, false)? }
 
 /// A transaction: its number, or the last one at a time.
-priv fn moment(db: clot.Db, x: str) -> u64 needs { std.sys.Fs } fails { clot.Error } {
+priv fn moment(db: firn.Db, x: str) -> u64 needs { std.sys.Fs } fails { firn.Error } {
     let n: Option<u64> = try { std.text.parse_u64(x)? }
     if n is .Some(t) {
         if t > db.t() { fail refused("there is no transaction $t: the last one is ${db.t()}") }
         return t
     }
-    let c = try { clot.Cell.read("#inst ${std.text.fmt_quoted(x)}")? } catch { _ => fail refused("$x is not a transaction, nor a time such as 2026-12-25 or 2026-12-25T10:00:00Z") }
+    let c = try { firn.Cell.read("#inst ${std.text.fmt_quoted(x)}")? } catch { _ => fail refused("$x is not a transaction, nor a time such as 2026-12-25 or 2026-12-25T10:00:00Z") }
     let .Instant { ms } = c else { fail refused("$x is not a time") }
     db.t_at(ms)?
 }
@@ -437,13 +437,13 @@ priv fn moment(db: clot.Db, x: str) -> u64 needs { std.sys.Fs } fails { clot.Err
 // ---- Merging ----
 
 /// Gives each clash the side that `take` says. One pick for a single clash wins over one for all.
-priv fn settle(mut p: clot.MergePlan, take: Vec<str>) fails { clot.Error } {
+priv fn settle(mut p: firn.MergePlan, take: Vec<str>) fails { firn.Error } {
     for one in [false, true] {
         for x in take {
             if x.contains("=") != one { continue }
             let at = if one { x.rfind("=") ?? 0 } else { 0 }
             let (key, name) = if one { (x[0..at].clone(), x[at + 1..x.len()].clone()) } else { ("", x.clone()) }
-            let side: clot.Side = match name { "main" => .Main, "session" => .Session, _ => fail refused("--take $x: the side is main or session") }
+            let side: firn.Side = match name { "main" => .Main, "session" => .Session, _ => fail refused("--take $x: the side is main or session") }
             let met = !one
             for c in mut p.clashes { if !one || key_of(c) == key { c.pick = .Some(side); met = true } }
             for c in mut p.attr_clashes { if !one || c.main.name == key { c.pick = .Some(side); met = true } }
@@ -452,10 +452,10 @@ priv fn settle(mut p: clot.MergePlan, take: Vec<str>) fails { clot.Error } {
     }
 }
 
-priv fn key_of(c: clot.Clash) -> str { if c.attr.is_empty() { "${c.e}" } else { "${c.e}:${c.attr}" } }
+priv fn key_of(c: firn.Clash) -> str { if c.attr.is_empty() { "${c.e}" } else { "${c.e}:${c.attr}" } }
 
 /// What a merge would do, or did as transaction `t`.
-priv fn told(p: clot.MergePlan, t: Option<u64>) -> Said {
+priv fn told(p: firn.MergePlan, t: Option<u64>) -> Said {
     let out: Vec<str> = []
     if t is .Some(n) { out.push("merged as transaction $n") }
     else if p.from > p.to { out.push("nothing new in the session") }
@@ -472,7 +472,7 @@ priv fn told(p: clot.MergePlan, t: Option<u64>) -> Said {
     }
     for o in p.outdated { out.push("OUTDATED entity ${o.e}, ${o.attr}: the session read ${values(o.was)}, and transaction ${o.t} rests on that. Now it is ${values(o.main)}") }
     if t is .None && p.clashes.is_empty() && p.attr_clashes.is_empty() && p.broken.is_empty() && p.from <= p.to { out.push("ready to merge") }
-    let data: Vec<(str, clot.Cell)> = [
+    let data: Vec<(str, firn.Cell)> = [
         ("t", if t is .Some(n) { number(n) } else { .Nil }), ("from", number(p.from)), ("to", number(p.to)),
         ("attributes", .List { items: p.attrs.map { a => word(a.text()) } }),
         ("changes", .List { items: p.ops.map { o => op_data(o) } }),
@@ -485,35 +485,35 @@ priv fn told(p: clot.MergePlan, t: Option<u64>) -> Said {
     Said { text: std.text.join(out, "\n"), data: .Dict { entries: data } }
 }
 
-priv fn op_text(o: clot.Op) -> str { match o { .Add { e, attr, v } => "+ $e :$attr ${clot.Cell.of(v)}", .Del { e, attr, v } => "- $e :$attr ${clot.Cell.of(v)}" } }
+priv fn op_text(o: firn.Op) -> str { match o { .Add { e, attr, v } => "+ $e :$attr ${firn.Cell.of(v)}", .Del { e, attr, v } => "- $e :$attr ${firn.Cell.of(v)}" } }
 
-priv fn op_data(o: clot.Op) -> clot.Cell {
+priv fn op_data(o: firn.Op) -> firn.Cell {
     match o {
-        .Add { e, attr, v } => map([("add", .Bool { b: true }), ("e", number(e)), ("attr", word(attr)), ("v", clot.Cell.of(v))]),
-        .Del { e, attr, v } => map([("add", .Bool { b: false }), ("e", number(e)), ("attr", word(attr)), ("v", clot.Cell.of(v))]),
+        .Add { e, attr, v } => map([("add", .Bool { b: true }), ("e", number(e)), ("attr", word(attr)), ("v", firn.Cell.of(v))]),
+        .Del { e, attr, v } => map([("add", .Bool { b: false }), ("e", number(e)), ("attr", word(attr)), ("v", firn.Cell.of(v))]),
     }
 }
 
-priv fn pick_data(p: Option<clot.Side>) -> clot.Cell { match p { .None => .Nil, .Some(.Main) => word("main"), .Some(.Session) => word("session") } }
-priv fn values(vs: Vec<clot.Value>) -> str { if vs.is_empty() { "nothing" } else { std.text.join(vs.map { v => "${clot.Cell.of(v)}" }, " ") } }
+priv fn pick_data(p: Option<firn.Side>) -> firn.Cell { match p { .None => .Nil, .Some(.Main) => word("main"), .Some(.Session) => word("session") } }
+priv fn values(vs: Vec<firn.Value>) -> str { if vs.is_empty() { "nothing" } else { std.text.join(vs.map { v => "${firn.Cell.of(v)}" }, " ") } }
 
 // ---- What is said ----
 
-priv fn list(vs: Vec<clot.Value>) -> clot.Cell { .List { items: vs.map { v => clot.Cell.of(v) } } }
-priv fn word(s: str) -> clot.Cell { .Text { s: s.clone() } }
-priv fn number(n: u64) -> clot.Cell { .Ref { e: n } }
-priv fn map(xs: Vec<(str, clot.Cell)>) -> clot.Cell { .Dict { entries: xs.clone() } }
+priv fn list(vs: Vec<firn.Value>) -> firn.Cell { .List { items: vs.map { v => firn.Cell.of(v) } } }
+priv fn word(s: str) -> firn.Cell { .Text { s: s.clone() } }
+priv fn number(n: u64) -> firn.Cell { .Ref { e: n } }
+priv fn map(xs: Vec<(str, firn.Cell)>) -> firn.Cell { .Dict { entries: xs.clone() } }
 priv fn done(text: str) -> Said { Said { text: text.clone(), data: map([("done", word(text))]) } }
-priv fn refused(why: str) -> clot.Error { .Rejected { broken: [clot.Broken { e: 0, attr: "", why: why.clone() }] } }
+priv fn refused(why: str) -> firn.Error { .Rejected { broken: [firn.Broken { e: 0, attr: "", why: why.clone() }] } }
 
-priv fn broken_text(b: clot.Broken) -> str {
+priv fn broken_text(b: firn.Broken) -> str {
     if b.e == 0 && b.attr.is_empty() { return b.why.clone() }
     if b.e == 0 { "${b.attr} ${b.why}" } else if b.attr.is_empty() { "entity ${b.e} ${b.why}" } else { "entity ${b.e}, ${b.attr}: ${b.why}" }
 }
 
-priv fn broken_data(b: clot.Broken) -> clot.Cell { map([("e", if b.e == 0 { .Nil } else { number(b.e) }), ("attr", if b.attr.is_empty() { .Nil } else { word(b.attr) }), ("why", word(b.why))]) }
+priv fn broken_data(b: firn.Broken) -> firn.Cell { map([("e", if b.e == 0 { .Nil } else { number(b.e) }), ("attr", if b.attr.is_empty() { .Nil } else { word(b.attr) }), ("why", word(b.why))]) }
 
-priv fn error_text(e: clot.Error) -> str {
+priv fn error_text(e: firn.Error) -> str {
     match e {
         .Rejected { broken } => std.text.join(broken.map { b => broken_text(b) }, "\n      "),
         .Exists => "there is a database already",
@@ -531,7 +531,7 @@ priv fn error_text(e: clot.Error) -> str {
 }
 
 /// `error` is a word that a program can compare.
-priv fn error_data(e: clot.Error) -> clot.Cell {
+priv fn error_data(e: firn.Error) -> firn.Cell {
     let kind = match e {
         .Rejected { .. } => "refused", .Exists => "exists", .Corrupt { .. } => "damaged", .Locked => "locked", .Io { .. } => "io", .CommitUnknown { .. } => "unknown", .Query { .. } => "text",
         .Moved => "moved", .Outdated => "outdated", .NotHere { .. } => "not-here", .Poisoned | .Full { .. } => "failed",
@@ -540,7 +540,7 @@ priv fn error_data(e: clot.Error) -> clot.Cell {
 }
 
 /// Decimals, times, uuids and bytes are texts in JSON: a number there may lose digits.
-priv fn json(c: clot.Cell) -> str {
+priv fn json(c: firn.Cell) -> str {
     match c {
         .Nil => "null",
         .Bool { b } => "$b",
@@ -557,4 +557,4 @@ priv fn json(c: clot.Cell) -> str {
     }
 }
 
-priv fn kind_of(a: clot.Attr) -> str { let s = "${a.kind}"; std.text.lower(s[5..s.len()].clone()) }
+priv fn kind_of(a: firn.Attr) -> str { let s = "${a.kind}"; std.text.lower(s[5..s.len()].clone()) }

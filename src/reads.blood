@@ -2,7 +2,7 @@
 ///
 /// A question is kept and not its answer: "who has this email" can change although nobody had it. Each transaction of a session has what was
 /// asked since the one before, since it may rest on that. What was asked and led to nothing isn't kept.
-namespace clot
+namespace firn
 
 /// A question about facts: of entity `e`, with `attr`, with the value `v` or with the word `word` in it. What is left out can be any.
 @derive(std.Json, Eq, Show)

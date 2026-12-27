@@ -1,5 +1,5 @@
 /// Uuids and bytes: their text and their JSON.
-namespace clot
+namespace firn
 
 /// `std.Uuid`, which has no JSON of its own. `Uuid { id: std.Uuid.v7()? }` is a new one.
 @derive(Eq, Ord, Hash, Copy)

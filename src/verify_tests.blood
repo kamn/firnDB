@@ -1,5 +1,5 @@
 /// `verify` finds each damaged byte and each mistake in an index, and `reindex` brings back all that is in the log.
-namespace clot
+namespace firn
 
 priv fn put_byte(db: Db, at: u64, x: u8) needs { std.sys.Fs } fails { std.sys.IoError } { let _ = std.sys.Fs.write_at(db.fd, at, [x])? }
 
@@ -13,11 +13,11 @@ priv fn unused(db: Db, good: Vec<u8>) -> Vec<bool> {
 /// Every byte of the part `part` of four, damaged in three ways under an open handle, which is told of all but the unused.
 priv fn assert_each_byte_reported(part: u64, old: bool) needs { std.test.Asserts } fails { Error, std.sys.IoError } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        if old { old_file("/b.clot")? }
-        let db = start("/b.clot", !old, small())?
+        if old { old_file("/b.firn")? }
+        let db = start("/b.firn", !old, small())?
         defer Db.close(move db)
         busy(mut db)?
-        let good = std.sys.Fs.read("/b.clot")?
+        let good = std.sys.Fs.read("/b.firn")?
         let spare = unused(db, good)
         assert db.verify()?.is_empty() && (old || (db.runs.len() == 2 && spare.contains(true)))
         for i in 0..good.len() {
@@ -29,7 +29,7 @@ priv fn assert_each_byte_reported(part: u64, old: bool) needs { std.test.Asserts
             }
             put_byte(db, i, good[i])?
         }
-        assert db.verify()?.is_empty() && std.sys.Fs.read("/b.clot")? == good
+        assert db.verify()?.is_empty() && std.sys.Fs.read("/b.firn")? == good
     }
 }
 
@@ -46,34 +46,34 @@ priv fn assert_each_byte_reindexed(part: u64) needs { std.test.Asserts } fails {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let log: Vec<Piece> = []
         {
-            let db = start("/b.clot", true, small())?
+            let db = start("/b.firn", true, small())?
             defer Db.close(move db)
             busy(mut db)?
             for t in 1..db.t() + 1 { let x = spot_of(db, t)?; log.push(Piece { from: x.from, to: x.from + x.len }) }
         }
-        let good = std.sys.Fs.read("/b.clot")?
-        std.sys.Fs.write("/d.clot", good)?
-        let want = opened_answers("/d.clot", 0)?
+        let good = std.sys.Fs.read("/b.firn")?
+        std.sys.Fs.write("/d.firn", good)?
+        let want = opened_answers("/d.firn", 0)?
         let met: Vec<u64> = [0, 0, 0]
         for i in 0..good.len() {
             if i % 4 != part || (i < DATA && i % SLOT >= 144) { continue }
             let b = good.clone()
             b[i] = b[i] ^ [1u8, 128, 255][(i / 4) % 3]
-            std.sys.Fs.write("/d.clot", b)?
-            let said = reindex_said("/d.clot", small())
+            std.sys.Fs.write("/d.firn", b)?
+            let said = reindex_said("/d.firn", small())
             if log.any({ p => p.from <= i && i < p.to }) {
-                if !said.starts_with("Error.Corrupt") || std.sys.Fs.read("/d.clot")? != b { std.test.fail_msg("byte $i of the log: $said") }
+                if !said.starts_with("Error.Corrupt") || std.sys.Fs.read("/d.firn")? != b { std.test.fail_msg("byte $i of the log: $said") }
                 met[0] += 1
                 continue
             }
             met[if i < DATA { 1 } else { 2 }] += 1
             if !said.is_empty() { std.test.fail_msg("byte $i: $said"); return }
-            let db = start("/d.clot", false, small())?
+            let db = start("/d.firn", false, small())?
             defer Db.close(move db)
             let odd = db.verify()?
             if !odd.is_empty() || answers(db) != want { std.test.fail_msg("byte $i, afterwards: $odd") }
             // The log is never written over.
-            if i % 5 == 0 { let now = std.sys.Fs.read("/d.clot")?; for p in log { assert now.slice(p.from, p.to) == b.slice(p.from, p.to) } }
+            if i % 5 == 0 { let now = std.sys.Fs.read("/d.firn")?; for p in log { assert now.slice(p.from, p.to) == b.slice(p.from, p.to) } }
         }
         assert met[0] > 500 && met[1] > 60 && met[2] > 700
     }
@@ -86,10 +86,10 @@ test "reindex repairs each damaged byte of a run and refuses one of the log, 4 o
 
 test "verify goes on after damage, and finds all of it" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/b.clot", true, small())?
+        let db = start("/b.firn", true, small())?
         defer Db.close(move db)
         busy(mut db)?
-        let good = std.sys.Fs.read("/b.clot")?
+        let good = std.sys.Fs.read("/b.firn")?
         // In all trees but the one of the transactions a leaf, and frames next to each other and apart.
         let want: Vec<u64> = []
         for r in db.runs { for tree in [BY_ENTITY, BY_ATTR] { if r.trees[tree] is .Some(l) { let links = load(file_of(db), l)?.links; want.push(if links.is_empty() { l.at } else { links[0].at }) } } }
@@ -201,7 +201,7 @@ const LENGTH: str = "where the list of runs has none"
 
 priv fn oops(name: str, says: str, make: fn(mut Db) -> ()) -> Mistake { Mistake { name: name.clone(), says: says.clone(), make } }
 
-test "a mistake of clot in an index is reported, in memory and in a run, and reindex mends it" {
+test "a mistake of firn in an index is reported, in memory and in a run, and reindex mends it" {
     let cases = [oops("nothing", "", { _db => }),
         oops("a fact lost", SUM, lose_fact), oops("a fact lost by entity", "by entity $SUM", lose_by_entity), oops("a fact lost by attribute", "by attribute $SUM", lose_by_attr),
         oops("an end lost", SUM, lose_end), oops("an ended fact lost", SUM, lose_past), oops("a fact too many", SUM, one_more),
@@ -216,7 +216,7 @@ test "a mistake of clot in an index is reported, in memory and in a run, and rei
     for c in cases { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let want: Vec<str> = []
         {
-            let db = sorts("/m.clot")?
+            let db = sorts("/m.firn")?
             defer Db.close(move db)
             assert db.runs.len() == 1 && db.tail.past.by_entity.len() == 3 && db.verify()?.is_empty()
             want = answers(db)
@@ -234,12 +234,12 @@ test "a mistake of clot in an index is reported, in memory and in a run, and rei
             if (then == "[]") != (c.name == "nothing") || !then.contains(c.says) { std.test.fail_msg("${c.name}, in a run: $then") }
         }
         {
-            let db = start("/m.clot", false, small())?
+            let db = start("/m.firn", false, small())?
             defer Db.close(move db)
             assert db.verify()?.is_empty() == (c.name == "nothing" || c.name == "an end twice" || c.name == "not met")
         }
-        assert reindex_said("/m.clot", small()) == ""
-        let db = start("/m.clot", false, small())?
+        assert reindex_said("/m.firn", small()) == ""
+        let db = start("/m.firn", false, small())?
         defer Db.close(move db)
         assert db.verify()?.is_empty() && answers(db) == want
     } }
@@ -296,7 +296,7 @@ test "a log that contradicts itself is reported, also when the indexes say the s
     // True already, of no entity, of no attribute, and the end of what never was.
     let cases = [(Datom { e: 9, a: 6, v: int(2), add: true }, PLACE), (Datom { e: 0, a: 6, v: int(2), add: true }, "no entity"), (Datom { e: 9, a: 9, v: int(2), add: true }, "no attribute"), (Datom { e: 9, a: 6, v: int(77), add: false }, SUM)]
     for c in cases { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = sorts("/m.clot")?
+        let db = sorts("/m.firn")?
         defer Db.close(move db)
         assert db.now().all(9, "task/percent")? == [int(2)]
         force(mut db, c.0)?
@@ -307,7 +307,7 @@ test "a log that contradicts itself is reported, also when the indexes say the s
 
 test "each fact and each end must be in the run of its transaction, and in its order" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = sorts("/m.clot")?
+        let db = sorts("/m.firn")?
         defer Db.close(move db)
         assert db.covered == 5
         for tree in [BY_ENTITY, BY_ATTR] {
@@ -329,10 +329,10 @@ test "each fact and each end must be in the run of its transaction, and in its o
 
 test "verify knows a mark that is whole and in the wrong place" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/b.clot", true, small())?
+        let db = start("/b.firn", true, small())?
         defer Db.close(move db)
         busy(mut db)?
-        let b = std.sys.Fs.read("/b.clot")?
+        let b = std.sys.Fs.read("/b.firn")?
         let (last, older) = (SLOT - db.slot, db.slot)
         // The older one twice, one of another file, and one with another end.
         let other = Mark { hash: [7u8; 32], ..db.mark }
@@ -371,15 +371,15 @@ priv fn foot_and_frame(mut b: Vec<u8>) {
 priv fn reindex_setup(change: fn(mut Vec<u8>) -> ()) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     cut_setup(tiny(), false)?
     cut_run(tiny())?
-    let b = std.sys.Fs.read("/db/c.clot")?
+    let b = std.sys.Fs.read("/db/c.firn")?
     change(mut b)
-    std.sys.Fs.write("/db/c.clot", b)?
+    std.sys.Fs.write("/db/c.firn", b)?
 }
 
 priv fn reindex_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    try { reindex_with("/db/c.clot", tiny())? } catch { e => fail io(e) }
+    try { reindex_with("/db/c.firn", tiny())? } catch { e => fail io(e) }
     std.sys.Fs.write("/done", [1u8])?
-    let db = try { start("/db/c.clot", false, tiny())? } catch { e => fail io(e) }
+    let db = try { start("/db/c.firn", false, tiny())? } catch { e => fail io(e) }
     defer Db.close(move db)
     let t = try { db.transact([add(1, "user/name", text("t${db.t() + 1}"))])? } catch { e => fail io(e) }
     std.sys.Fs.write(ACK, [t.to_u8()])?
@@ -389,9 +389,9 @@ priv fn reindex_run() needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoErro
 priv fn reindex_verify() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let (acked, done) = (std.sys.Fs.read(ACK)?[0].to_u64(), std.sys.Fs.exists("/done")?)
     try {
-        try { let db = start("/db/c.clot", false, tiny())?; Db.close(move db) } catch { Error.Corrupt { at, why } => if done { fail Error.Corrupt { at, why } }, e => fail e }
-        if !done { reindex_with("/db/c.clot", tiny())? }
-        let db = start("/db/c.clot", false, tiny())?
+        try { let db = start("/db/c.firn", false, tiny())?; Db.close(move db) } catch { Error.Corrupt { at, why } => if done { fail Error.Corrupt { at, why } }, e => fail e }
+        if !done { reindex_with("/db/c.firn", tiny())? }
+        let db = start("/db/c.firn", false, tiny())?
         defer Db.close(move db)
         let right = db.t() >= acked && db.t() <= std.num.max(acked, 8) + 1 && is_whole(db)? && db.verify()?.is_empty()
         let _ = db.declare(schema())?
@@ -440,15 +440,15 @@ test "a write, flush or read of reindex that fails is an error, and it can be do
     let want: Vec<str> = []
     for kind in 0..3u64 { for at in 60..220u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         reindex_setup(bad_foot)?
-        let b = std.sys.Fs.read("/db/c.clot")?
+        let b = std.sys.Fs.read("/db/c.firn")?
         std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
-        let said = reindex_said("/db/c.clot", tiny())
+        let said = reindex_said("/db/c.firn", tiny())
         if !said.is_empty() { met[kind] += 1; assert said.starts_with("Error.Io") }
         // It took off again what it had written.
-        if kind == 2 && !said.is_empty() { assert std.sys.Fs.read("/db/c.clot")?.len() == b.len() }
+        if kind == 2 && !said.is_empty() { assert std.sys.Fs.read("/db/c.firn")?.len() == b.len() }
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-        if !said.is_empty() { assert reindex_said("/db/c.clot", tiny()) == "" }
-        let db = start("/db/c.clot", false, tiny())?
+        if !said.is_empty() { assert reindex_said("/db/c.firn", tiny()) == "" }
+        let db = start("/db/c.firn", false, tiny())?
         defer Db.close(move db)
         let got = answers(db)
         if want.is_empty() { want = got.clone() }
@@ -464,9 +464,9 @@ test "a file that opened still opens after a reindex that failed" {
         // Only the older mark is damaged. It is repaired first, and must lead to the runs that are there.
         reindex_setup({ mut b => let i = SLOT - best_at(b) + 60; b[i] = b[i] ^ 255 })?
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-        if !reindex_said("/db/c.clot", tiny()).is_empty() { met += 1 }
+        if !reindex_said("/db/c.firn", tiny()).is_empty() { met += 1 }
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-        let db = start("/db/c.clot", false, tiny())?
+        let db = start("/db/c.firn", false, tiny())?
         defer Db.close(move db)
         assert db.t() == 7 && is_whole(db)? && db.verify()?.is_empty()
     } }
@@ -506,11 +506,11 @@ test "reindex refuses what it can't repair, and changes nothing" {
         let b = raw.view_of().to_vec()
         let m = bytes_of(last)
         for i in 0..m.len() { b[i] = m.byte(i); b[SLOT + i] = m.byte(i) }
-        std.sys.Fs.write("/x.clot", b)?
-        assert reindex_said("/x.clot", tiny()).contains("transaction 8 does not follow") && std.sys.Fs.read("/x.clot")? == b
+        std.sys.Fs.write("/x.firn", b)?
+        assert reindex_said("/x.firn", tiny()).contains("transaction 8 does not follow") && std.sys.Fs.read("/x.firn")? == b
         // The last transaction is a whole one of the same length, and not the one that the marks know.
         cut_setup(tiny(), false)?
-        let was = std.sys.Fs.read("/db/c.clot")?
+        let was = std.sys.Fs.read("/db/c.firn")?
         let best = read_mark(was.view_of(), best_at(was)) ?? genesis(false)
         let tx = Tx { t: 4, at: 0, attrs: [], datoms: [Datom { e: 5, a: 1, v: text("ab"), add: true }] }
         let f = frame(hash_at(was.view_of(), was.len() - 32), tx, false)
@@ -519,24 +519,24 @@ test "reindex refuses what it can't repair, and changes nothing" {
         let marks = bytes_of(Mark { t: 4, end: best.end + f.len(), hash: hash_at(f.view_of(), f.len() - 32), ..best })
         for i in 0..marks.len() { was[i] = marks.byte(i); was[SLOT + i] = marks.byte(i) }
         was.push_bytes(g.view_of())
-        std.sys.Fs.write("/z.clot", was)?
-        let opened = try { let db = start("/z.clot", false, tiny())?; Db.close(move db); "" } catch { e => "$e" }
-        assert opened.contains("not the one that was acknowledged") && reindex_said("/z.clot", tiny()) == opened && std.sys.Fs.read("/z.clot")? == was
-        assert reindex_said("/none.clot", tiny()).starts_with("Error.Io") && !std.sys.Fs.exists("/none.clot")?
+        std.sys.Fs.write("/z.firn", was)?
+        let opened = try { let db = start("/z.firn", false, tiny())?; Db.close(move db); "" } catch { e => "$e" }
+        assert opened.contains("not the one that was acknowledged") && reindex_said("/z.firn", tiny()) == opened && std.sys.Fs.read("/z.firn")? == was
+        assert reindex_said("/none.firn", tiny()).starts_with("Error.Io") && !std.sys.Fs.exists("/none.firn")?
         // Format 1 has no indexes, and stays as it is.
-        old_file("/o.clot")?
-        { let db = start("/o.clot", false, tiny())?; defer Db.close(move db); busy(mut db)?; assert db.verify()?.is_empty(); assert reindex_said("/o.clot", tiny()).starts_with("Error.Locked") }
-        let old = std.sys.Fs.read("/o.clot")?
-        assert reindex_said("/o.clot", tiny()) == "" && std.sys.Fs.read("/o.clot")? == old
+        old_file("/o.firn")?
+        { let db = start("/o.firn", false, tiny())?; defer Db.close(move db); busy(mut db)?; assert db.verify()?.is_empty(); assert reindex_said("/o.firn", tiny()).starts_with("Error.Locked") }
+        let old = std.sys.Fs.read("/o.firn")?
+        assert reindex_said("/o.firn", tiny()) == "" && std.sys.Fs.read("/o.firn")? == old
         old[old.len() - 5] = old[old.len() - 5] ^ 1
-        std.sys.Fs.write("/o.clot", old)?
-        assert reindex_said("/o.clot", tiny()).starts_with("Error.Corrupt") && std.sys.Fs.read("/o.clot")? == old
+        std.sys.Fs.write("/o.firn", old)?
+        assert reindex_said("/o.firn", tiny()).starts_with("Error.Corrupt") && std.sys.Fs.read("/o.firn")? == old
         // A file without a transaction.
-        { let db = Db.create("/n.clot")?; Db.close(move db) }
-        let new = std.sys.Fs.read("/n.clot")?
-        assert reindex_said("/n.clot", tiny()) == "" && std.sys.Fs.read("/n.clot")? == new
+        { let db = Db.create("/n.firn")?; Db.close(move db) }
+        let new = std.sys.Fs.read("/n.firn")?
+        assert reindex_said("/n.firn", tiny()) == "" && std.sys.Fs.read("/n.firn")? == new
         // After a commit that failed nobody knows what is in the file.
-        let db = Db.open("/n.clot")?
+        let db = Db.open("/n.firn")?
         defer Db.close(move db)
         db.poisoned = true
         assert (try { "${db.verify()?}" } catch { e => "$e" }).contains("Poisoned")

@@ -1,4 +1,4 @@
-namespace clot
+namespace firn
 
 /// What `f` says when it fails, or "" when it doesn't.
 priv fn read_error(text: str) -> str { try { let _ = read_edn(text)?; "" } catch { Error.Query { line, why } => "$line: $why", e => "$e" } }
@@ -67,7 +67,7 @@ priv fn people_ops() -> Vec<Op> {
 
 /// A database with the people in transaction 2.
 priv fn people_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = start("/p.clot", true, tiny())?
+    let db = start("/p.firn", true, tiny())?
     try { let _ = db.declare(people())?; let _ = db.transact(people_ops())? } catch { e => { Db.close(move db); fail e } }
     db
 }
@@ -388,7 +388,7 @@ test "not and or" {
 
 // 1 tea 1.50 since day 1. 2 pot 10 since day 2, until day 3. 3 cup 1.5, and 3 of them. 4 has a price of 0.
 priv fn shop_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = start("/s.clot", true, tiny())?
+    let db = start("/s.firn", true, tiny())?
     try {
         let _ = db.declare([Attr { name: "name", kind: .Text }, Attr { name: "price", kind: .Decimal }, Attr { name: "n", kind: .Int }, Attr { name: "code", kind: .Decimal, unique: true },
             Attr { name: "from", kind: .Instant }, Attr { name: "to", kind: .Instant }, Attr { name: "next", kind: .Ref }])?
@@ -671,7 +671,7 @@ test "rows are counted while they are read, unless one could come twice" {
 
 test "sums leave 64 bits and come back" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/n.clot", true, Limits {})?
+        let db = start("/n.firn", true, Limits {})?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "n", kind: .Int }, Attr { name: "g", kind: .Int }, Attr { name: "d", kind: .Decimal }])?
         let _ = db.transact([add(1, "n", int(std.i64.MAX)), add(2, "n", int(std.i64.MAX)), add(3, "n", int(std.i64.MIN)), add(4, "n", int(std.i64.MIN)), add(5, "n", int(7)), add(6, "n", int(std.i64.MIN)),
@@ -691,7 +691,7 @@ test "sums leave 64 bits and come back" {
 
 test "a rule that ends in its own call goes on in one table" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/n.clot", true, Limits {})?
+        let db = start("/n.firn", true, Limits {})?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "next", kind: .Ref, many: true }, Attr { name: "n", kind: .Int }, Attr { name: "stop", kind: .Bool }, Attr { name: "root", kind: .Bool }, Attr { name: "far", kind: .Bool }])?
         let ops: Vec<Op> = []
@@ -1444,7 +1444,7 @@ test "random queries agree with brute force, in any order of clauses" {
             try {
                 // In runs, in memory, or in both.
                 let l = [Limits {}, tiny(), Limits { facts: 12, cache: 1200, block: 100 }][t.pick(3)]
-                let db = start("/q.clot", true, l)?
+                let db = start("/q.firn", true, l)?
                 defer Db.close(move db)
                 let _ = db.declare([Attr { name: "e", kind: .Ref, many: true }, Attr { name: "n", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }, Attr { name: "m", kind: .Decimal, many: true }, Attr { name: "w", kind: .Instant, many: true }, Attr { name: "u", kind: .Uuid, many: true }, Attr { name: "b", kind: .Bytes, many: true },
                     Attr { name: "o", kind: .Int }, Attr { name: "c", kind: .Int, many: true, unique: true }, Attr { name: "d", kind: .Int, unique: true }])?
@@ -1597,7 +1597,7 @@ test "rows are looked up in the order of the keys, and any cache gives the same 
     for r in mut rows { r[1] = .Nil }
     assert by_key(step, rows) == .None
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/p.clot", true, tiny())?
+        let db = start("/p.firn", true, tiny())?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "team", kind: .Int }, Attr { name: "boss", kind: .Ref }, Attr { name: "here", kind: .Bool }])?
         let ops: Vec<Op> = []

@@ -1,5 +1,5 @@
 /// Functions, aggregates, the schema and transactions as data, and functions of the caller, in queries.
-namespace clot
+namespace firn
 
 test "split gives what Java gives" {
     // Made with `String.split` of Java 21, with the limits 0, 1, 2, 3 and -1. Each part ends with a point, and a new line is ~.
@@ -187,8 +187,8 @@ test "transactions between two times" {
             old.resize((i - 1) * SLOT, 0)
         }
         old.push_bytes(frames.view_of())
-        std.sys.Fs.write("/t.clot", old.view_of().to_vec())?
-        let db = Db.open("/t.clot")?
+        std.sys.Fs.write("/t.firn", old.view_of().to_vec())?
+        let db = Db.open("/t.firn")?
         defer Db.close(move db)
         for (from, to, want) in [(std.i64.MIN, 10i64, "[]"), (std.i64.MIN, 11, "[1]"), (10, 20, "[1]"), (11, 21, "[2 3]"), (20, 30, "[2 3]"), (21, std.i64.MAX, "[4]"), (31, 99, "[]"), (0, std.i64.MIN, "[]")] {
             let got = ask(db.now(), "[:find ?t . :in $ ?a ?b :where [(tx-ids $ ?a ?b) ?t]]", [.Instant { ms: from }, .Instant { ms: to }])

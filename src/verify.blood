@@ -1,6 +1,6 @@
-/// A check of the whole file, which `open` doesn't do. The hashes find what the disk changed. What clot itself did wrong
+/// A check of the whole file, which `open` doesn't do. The hashes find what the disk changed. What firnDB itself did wrong
 /// has hashes that are right, so the indexes are compared with the log too.
-namespace clot
+namespace firn
 
 /// Something in the file that isn't as it was written, and about where.
 @derive(Eq, Show)

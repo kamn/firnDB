@@ -1,5 +1,5 @@
 /// Copies that are made while somebody writes, and who follows what changed.
-namespace clot
+namespace firn
 
 /// All that can be asked of the file at `path` and of the sessions inside, with the roots.
 priv fn whole_story(path: str, l: Limits) -> str needs { std.sys.Fs } fails { Error } {
@@ -18,7 +18,7 @@ priv fn churn(mut db: Db, from: u64, n: u64) needs { std.sys.Clock, std.sys.Fs }
 
 test "a copy made while somebody writes is as the file was when it began" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = tiny()
-    let db = start("/a.clot", true, l)?
+    let db = start("/a.firn", true, l)?
     defer Db.close(move db)
     let _ = db.declare(schema())?
     churn(mut db, 0, 30)?
@@ -28,7 +28,7 @@ test "a copy made while somebody writes is as the file was when it began" { prov
         let t = db.t()
         for k in 0..t + 1 { want.push(dump(db.as_of(k))?) }
         let root = db.root()
-        let seen = look_at(["/a.clot"], l, 0)?
+        let seen = look_at(["/a.firn"], l, 0)?
         defer Db.close(move seen)
         churn(mut db, 100 + 50 * n, n % 8)?
         assert copy_now(seen, [], "/half")? == (n % 8 > 0)
@@ -45,29 +45,29 @@ test "a copy made while somebody writes is as the file was when it began" { prov
 test "a backup has the sessions inside, and can be written on" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = Limits { facts: 9, cache: 1200, block: 100, inside: 20_000 }
     {
-        let db = start("/a.clot", true, l)?
+        let db = start("/a.firn", true, l)?
         defer Db.close(move db)
         let _ = db.declare(schema())?
         churn(mut db, 0, 20)?
     }
-    let on: Vec<str> = ["/a.clot"]
+    let on: Vec<str> = ["/a.firn"]
     for name in ["#one", "#two"] {
         let s = session_with(on, name, .Make, l)?
         on.push(name.clone())
         defer Db.close(move s)
         churn(mut s, 50, 15)?
     }
-    let want = whole_story("/a.clot", l)?
+    let want = whole_story("/a.firn", l)?
     assert want.contains("\n36 ") && want.contains("\n51 ")
     {
         // The writer has the lock, and that doesn't matter.
-        let db = start("/a.clot", false, l)?
+        let db = start("/a.firn", false, l)?
         defer Db.close(move db)
-        assert backup_with("/a.clot", "/b.clot", [], l)? == Backup { t: 21, mended: [] }
+        assert backup_with("/a.firn", "/b.firn", [], l)? == Backup { t: 21, mended: [] }
     }
-    assert whole_story("/b.clot", l)? == want
-    assert !std.sys.Fs.exists("/b.clot.part")?
-    let s = session_with(["/b.clot"], "#one", .Open, l)?
+    assert whole_story("/b.firn", l)? == want
+    assert !std.sys.Fs.exists("/b.firn.part")?
+    let s = session_with(["/b.firn"], "#one", .Open, l)?
     defer Db.close(move s)
     churn(mut s, 80, 10)?
     assert s.verify()?.is_empty()
@@ -76,18 +76,18 @@ test "a backup has the sessions inside, and can be written on" { provide { std.s
 test "a copy has the session inside as it was, though somebody writes that or moves it up" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = Limits { facts: 9, cache: 1200, block: 100, inside: 20_000 }
     {
-        let db = start("/a.clot", true, l)?
+        let db = start("/a.firn", true, l)?
         defer Db.close(move db)
         let _ = db.declare(schema())?
         churn(mut db, 0, 20)?
     }
-    let s = session_with(["/a.clot"], "#one", .Make, l)?
+    let s = session_with(["/a.firn"], "#one", .Make, l)?
     defer Db.close(move s)
     churn(mut s, 50, 5)?
     let torn: u64 = 0
     for n in 0..20u64 {
         let want = "${std.enc.hex_str(s.root())} ${dump(s.now())?}"
-        let seen = look_at(["/a.clot"], l, 0)?
+        let seen = look_at(["/a.firn"], l, 0)?
         defer Db.close(move seen)
         let marks = marks_inside(seen)?
         churn(mut s, 100 + 20 * n, n % 6)?
@@ -99,7 +99,7 @@ test "a copy has the session inside as it was, though somebody writes that or mo
     }
     assert torn > 0
     // It rests on more of the database than the copy has: only a new try helps.
-    let seen = look_at(["/a.clot"], l, 0)?
+    let seen = look_at(["/a.firn"], l, 0)?
     defer Db.close(move seen)
     churn(mut s.under[0], 900, 3)?
     let p = s.preview_catch_up()?
@@ -107,30 +107,30 @@ test "a copy has the session inside as it was, though somebody writes that or mo
     let _ = s.catch_up(p)?
     let marks = marks_inside(seen)?
     assert copy_now(seen, marks, "/half")? && !damage_in("/half", [], l)?.is_empty()
-    assert backup_with("/a.clot", "/b.clot", [], l)? == Backup { t: 24, mended: [] }
-    assert whole_story("/b.clot", l)?.contains("\n${s.t()} ${std.enc.hex_str(s.root())}")
+    assert backup_with("/a.firn", "/b.firn", [], l)? == Backup { t: 24, mended: [] }
+    assert whole_story("/b.firn", l)?.contains("\n${s.t()} ${std.enc.hex_str(s.root())}")
 } }
 
 test "a backup of a session in its own file, of format 1, and of nothing" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = tiny()
     for old in [false, true] {
-        let main = "/m$old.clot"
+        let main = "/m$old.firn"
         if old { old_file(main)? }
         let db = start(main, !old, l)?
         defer Db.close(move db)
-        let _ = backup_with(main, "/empty$old.clot", [], l)?
-        assert whole_story("/empty$old.clot", l)?.starts_with("0 ")
+        let _ = backup_with(main, "/empty$old.firn", [], l)?
+        assert whole_story("/empty$old.firn", l)?.starts_with("0 ")
         let _ = db.declare(schema())?
         churn(mut db, 0, 12)?
-        assert backup_with(main, "/copy$old.clot", [], l)?.t == 13
-        let c = start("/copy$old.clot", false, l)?
+        assert backup_with(main, "/copy$old.firn", [], l)?.t == 13
+        let c = start("/copy$old.firn", false, l)?
         defer Db.close(move c)
         assert c.root() == db.root() && dump(c.now())? == dump(db.now())?
-        let s = session_with([main.clone()], "/s$old.clot", .Make, l)?
+        let s = session_with([main.clone()], "/s$old.firn", .Make, l)?
         defer Db.close(move s)
         churn(mut s, 40, 9)?
-        assert backup_with("/s$old.clot", "/t$old.clot", [main.clone()], l)?.t == s.t()
-        let u = session_with([main.clone()], "/t$old.clot", .Open, l)?
+        assert backup_with("/s$old.firn", "/t$old.firn", [main.clone()], l)?.t == s.t()
+        let u = session_with([main.clone()], "/t$old.firn", .Open, l)?
         defer Db.close(move u)
         assert u.root() == s.root() && dump(u.now())? == dump(s.now())?
     }
@@ -140,30 +140,30 @@ test "a backup mends indexes, and is refused if a transaction is damaged or some
     let l = tiny()
     let (log, runs, want): (u64, Vec<Piece>, str) = (0, [], "")
     {
-        let db = start("/a.clot", true, l)?
+        let db = start("/a.firn", true, l)?
         defer Db.close(move db)
         let _ = db.declare(schema())?
         churn(mut db, 0, 30)?
         log = spot_of(db, 3)?.from + 60
         runs = parts_of(db.runs)
     }
-    want = whole_story("/a.clot", l)?
-    let good = std.sys.Fs.read("/a.clot")?
-    let _ = backup_with("/a.clot", "/b.clot", [], l)?
-    assert (try { let _ = backup_with("/a.clot", "/b.clot", [], l)?; "" } catch { e => "$e" }) == "Error.Exists"
+    want = whole_story("/a.firn", l)?
+    let good = std.sys.Fs.read("/a.firn")?
+    let _ = backup_with("/a.firn", "/b.firn", [], l)?
+    assert (try { let _ = backup_with("/a.firn", "/b.firn", [], l)?; "" } catch { e => "$e" }) == "Error.Exists"
     let mended: u64 = 0
     let places: Vec<(u64, bool)> = [(log, true)]
     for p in runs { for i in 0..(p.to - p.from) / 97 { places.push((p.from + 97 * i, false)) } }
     for (at, in_log) in places {
         let b = good.clone()
         b[at] ^= 1
-        std.sys.Fs.write("/a.clot", b)?
-        let to = "/c$at.clot"
-        let said = try { let x = backup_with("/a.clot", to, [], l)?; if x.mended.is_empty() { "quiet" } else { "mended" } } catch { Error.Corrupt { .. } => "corrupt", e => "$e" }
+        std.sys.Fs.write("/a.firn", b)?
+        let to = "/c$at.firn"
+        let said = try { let x = backup_with("/a.firn", to, [], l)?; if x.mended.is_empty() { "quiet" } else { "mended" } } catch { Error.Corrupt { .. } => "corrupt", e => "$e" }
         // Without the last transaction in the index the file doesn't open either.
         assert said == "corrupt" || (said == "mended" && !in_log)
         assert std.sys.Fs.exists(to)? == (said == "mended") && !std.sys.Fs.exists("$to.part")?
-        assert std.sys.Fs.read("/a.clot")? == b
+        assert std.sys.Fs.read("/a.firn")? == b
         if said == "mended" { mended += 1; assert whole_story(to, l)? == want }
     }
     assert mended > 9
@@ -182,9 +182,9 @@ priv fn assert_at(db: Db, t: u64) fails { Error } { if db.t() != t { fail refuse
 
 test "who follows what changed has the same at each transaction" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = tiny()
-    let db = start("/a.clot", true, l)?
+    let db = start("/a.firn", true, l)?
     defer Db.close(move db)
-    let c = start("/c.clot", true, l)?
+    let c = start("/c.firn", true, l)?
     defer Db.close(move c)
     let _ = db.declare(schema())?
     let (t, root): (u64, str) = (0, "")
@@ -193,7 +193,7 @@ test "who follows what changed has the same at each transaction" { provide { std
         if i == 5 { if db.now().get(1, "user/email")? is .Some(v) { let _ = db.transact([del(1, "user/email", v)])? } }
         // The database is open to be written. In small steps, and from the place where the last one ended.
         loop {
-            let got = Db.changes_in("/a.clot", t, root, 2)?
+            let got = Db.changes_in("/a.firn", t, root, 2)?
             assert got.len() == std.num.min(2, db.t() - t)
             if got.is_empty() { break }
             assert (try { redo(mut c, got)?; "" } catch { e => "$e" }) == ""
@@ -209,15 +209,15 @@ priv fn said_after(db: Db, c: Commit) -> str needs { std.sys.Fs } { try { let _ 
 
 test "who follows is told if the history is another one" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = tiny()
-    let db = start("/a.clot", true, l)?
+    let db = start("/a.firn", true, l)?
     defer Db.close(move db)
     let _ = db.declare(schema())?
     churn(mut db, 0, 5)?
-    let _ = backup_with("/a.clot", "/old.clot", [], l)?
+    let _ = backup_with("/a.firn", "/old.firn", [], l)?
     churn(mut db, 5, 5)?
     let all = db.changes(0)?
     let last = all[7].clone()
-    let old = start("/old.clot", false, l)?
+    let old = start("/old.firn", false, l)?
     defer Db.close(move old)
     assert said_after(db, last) == "fine"
     assert said_after(old, last).contains("there is no transaction 8")
@@ -225,10 +225,10 @@ test "who follows is told if the history is another one" { provide { std.sim.Sim
     assert said_after(old, last).contains("another one here")
     assert old.changes(last.t)?.len() == 3
     // A session shows what is below it too, and then its own.
-    let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
+    let s = session_with(["/a.firn"], "/s.firn", .Make, l)?
     defer Db.close(move s)
     churn(mut s, 200, 2)?
-    let got = Db.changes_in("/s.clot", 0, "", 1000, ["/a.clot"])?
+    let got = Db.changes_in("/s.firn", 0, "", 1000, ["/a.firn"])?
     assert got.len() == 13 && got.slice(0, 11) == all && got[12].root == std.enc.hex_str(s.root())
 } }
 
@@ -236,12 +236,12 @@ test "who follows is told if the history is another one" { provide { std.sim.Sim
 priv layer Copies: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn setup() fails { std.sys.IoError } { cut_setup(tiny(), false)? }
     fn run() fails { std.sys.IoError } {
-        if !std.sys.Fs.exists("/db/copy.clot")? { let _ = try { backup_with("/db/c.clot", "/db/copy.clot", [], tiny())? } catch { e => fail io(e) } }
+        if !std.sys.Fs.exists("/db/copy.firn")? { let _ = try { backup_with("/db/c.firn", "/db/copy.firn", [], tiny())? } catch { e => fail io(e) } }
         std.sys.Fs.write("/done", [1u8])?
     }
     fn verify() -> bool fails { std.sys.IoError } {
-        if !std.sys.Fs.exists("/db/copy.clot")? { return !std.sys.Fs.exists("/done")? }
-        try { whole_story("/db/copy.clot", tiny())? == whole_story("/db/c.clot", tiny())? && damage_in("/db/copy.clot", [], tiny())?.is_empty() } catch { e => fail io(e) }
+        if !std.sys.Fs.exists("/db/copy.firn")? { return !std.sys.Fs.exists("/done")? }
+        try { whole_story("/db/copy.firn", tiny())? == whole_story("/db/c.firn", tiny())? && damage_in("/db/copy.firn", [], tiny())?.is_empty() } catch { e => fail io(e) }
     }
 }
 

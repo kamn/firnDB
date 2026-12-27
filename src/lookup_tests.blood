@@ -1,4 +1,4 @@
-namespace clot
+namespace firn
 
 /// What `look` has to say about a block, from all its keys.
 priv fn looked(n: Unpacked, lo: str, prefix: str) -> str {

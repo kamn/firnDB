@@ -1,5 +1,5 @@
 /// Queries that read only some of an attribute, or only one end of it, against the same ones that read all.
-namespace clot
+namespace firn
 
 test "the first text above all that begin with another one" {
     for (k, want) in [("a", "b"), ("a\u{0}", "a\u{1}"), ("a\u{7f}", "a\u{80}"), ("\u{7ff}", "\u{800}"), ("x\u{d7ff}", "x\u{e000}"), ("\u{ffff}", "\u{10000}"), ("b\u{10ffff}", "c"), ("b\u{10ffff}\u{10ffff}", "c"), ("\u{10ffff}", "")] {
@@ -27,14 +27,14 @@ priv fn both_ways(srcs: Vec<Source>, q: str, inputs: Vec<Cell>, mut sums: [u64; 
 
 priv fn asks_some(mut t: std.Tape, mut sums: [u64; 4]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let l = [Limits {}, tiny(), Limits { facts: 12, cache: 1200, block: 100 }, Limits { facts: 40, cache: 20_000, block: 300 }][t.pick(4)]
-    let db = start("/r.clot", true, l)?
+    let db = start("/r.firn", true, l)?
     defer Db.close(move db)
     let _ = db.declare([Attr { name: "n", kind: .Int }, Attr { name: "s", kind: .Text, many: true, fulltext: t.bool() }, Attr { name: "w", kind: .Instant }, Attr { name: "ok", kind: .Bool }, Attr { name: "of", kind: .Ref }])?
     for _round in 0..2 + t.pick(6) { let _ = db.transact(some_values(mut t))? }
     let mid = db.t()
     for _round in 0..t.pick(4) { let _ = db.transact(some_values(mut t))? }
-    let on: Vec<str> = ["/r.clot"]
-    let s = session_with(on, "/rs.clot", .Make, l)?
+    let on: Vec<str> = ["/r.firn"]
+    let s = session_with(on, "/rs.firn", .Make, l)?
     defer Db.close(move s)
     for _round in 0..t.pick(3) { let _ = s.transact(some_values(mut t))? }
     let _ = db.transact(some_values(mut t))?
@@ -111,7 +111,7 @@ test "who reads only some values answers as who reads all, 3 of 3" { assert_same
 
 /// `n` goes up with the entity, `mod` says which third it is in, and `rare` is only at the start.
 priv fn stairs(l: Limits) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = start("/ladder.clot", true, l)?
+    let db = start("/ladder.firn", true, l)?
     try {
         let _ = db.declare([Attr { name: "n", kind: .Int }, Attr { name: "mod", kind: .Int }, Attr { name: "rare", kind: .Bool }, Attr { name: "name", kind: .Text }])?
         for k in 0..10u64 {
@@ -182,7 +182,7 @@ test "about how many facts are in a range" {
 test "a session notes all that its answer rests on, and a part doesn't answer for others" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let db = stairs(Limits { facts: 100, cache: 60_000, block: 300 })?
     defer Db.close(move db)
-    let s = session_with(["/ladder.clot"], "/s.clot", .Make, Limits { facts: 100, cache: 60_000, block: 300 })?
+    let s = session_with(["/ladder.firn"], "/s.firn", .Make, Limits { facts: 100, cache: 60_000, block: 300 })?
     defer Db.close(move s)
     let m = Meter {}
     let _ = answer("[:find [?n ...] :where [?e :n ?n] [(> ?n 2990)] :order-by [?n :desc] :limit 1]", [.Now { s: s.now() }], [], mut m)?
@@ -193,8 +193,8 @@ test "a session notes all that its answer rests on, and a part doesn't answer fo
     // Another way to begin would ask for more.
     let _ = answer("[:find [?n ...] :where [?e :rare true] [?e :n ?n] :order-by [?n :desc] :limit 1]", [.Now { s: s.now() }], [], mut m)?
     assert m.ahead[0] == 1 && m.ahead[1] == 0
-    db.copy_out([3, 4], "/p.clot")?
-    let p = Db.open_part("/p.clot")?
+    db.copy_out([3, 4], "/p.firn")?
+    let p = Db.open_part("/p.firn")?
     defer Db.close(move p)
     let q = "[:find (max ?n) . :where [?e :n ?n]]"
     assert ask(p.now(), q, []).contains("NotHere") && ask(p.now().here(), q, []) == "4"

@@ -1,10 +1,10 @@
-namespace clot
+namespace firn
 
 const ID: str = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
 
 // 1 has the id ID and the hash 00ff. 2 has the largest id, and an empty hash and 01. 3 points to 1.
 priv fn ids_db() -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = start("/i.clot", true, tiny())?
+    let db = start("/i.firn", true, tiny())?
     try {
         let _ = db.declare([Attr { name: "id", kind: .Uuid, unique: true }, Attr { name: "hash", kind: .Bytes, many: true }, Attr { name: "name", kind: .Text }, Attr { name: "next", kind: .Ref }, Attr { name: "at", kind: .Instant }])?
         let _ = db.transact([add(1, "id", id(ID)), add(1, "hash", hex("00ff")), add(1, "name", text("a")), add(2, "id", id("ffffffff-ffff-ffff-ffff-ffffffffffff")), add(2, "hash", hex("")), add(2, "hash", hex("01")), add(3, "next", ref_to(1)), add(3, "at", at(0))])?
@@ -37,7 +37,7 @@ test "uuids and bytes in rules, queries, frames and rows" {
                 assert (try { let _ = db.transact([add(e, a, v)])?; "" } catch { x => "$x" }).contains(why)
             }
         }
-        let db = Db.open("/i.clot")?
+        let db = Db.open("/i.firn")?
         defer Db.close(move db)
         let s = db.now()
         assert s.find("id", id(ID))? == [1] && s.find("hash", hex("00ff"))? == [1] && s.find("hash", hex("00"))?.is_empty() && db.verify()?.is_empty()

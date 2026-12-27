@@ -3,7 +3,7 @@
 ///
 /// The log is never written over, and nor is what the last mark leads to before there is a newer list of runs. So what was read is whole, or
 /// that list has changed and this begins again.
-namespace clot
+namespace firn
 
 const TRIES: u64 = 5
 

@@ -1,5 +1,5 @@
 /// Reads EDN, the notation of Datomic's and Datahike's queries.
-namespace clot
+namespace firn
 
 @derive(Eq, Show)
 priv enum Form {

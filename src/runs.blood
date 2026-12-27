@@ -6,7 +6,7 @@
 /// `shared` is how many bytes a key has in common with the one before it. The keys of a branch are the
 /// shortest that part its blocks. Who has the link to the root can check every block before it reads a key in
 /// it: the keys of a damaged one could be read as anything.
-namespace clot
+namespace firn
 
 /// A BLAKE3. In JSON it is text in hexadecimal.
 @derive(Copy, Eq, Show)
@@ -404,7 +404,7 @@ priv fn place(mut w: Writer, len: u64) -> u64 needs { std.sys.Fs } fails { Error
 }
 
 priv fn put_key(mut w: Writer, k: str) needs { std.sys.Fs } fails { Error } {
-    if !(w.last < k) { fail Error.Corrupt { at: w.at, why: "keys of an index are out of order: this is a mistake in clot" } }
+    if !(w.last < k) { fail Error.Corrupt { at: w.at, why: "keys of an index are out of order: this is a mistake in firnDB" } }
     // What is enough to tell it from the key before. Not half a character, since a key is a text.
     let n = std.bytes.common_prefix_len(w.last, k) + 1
     while !k.is_char_boundary(n) { n += 1 }

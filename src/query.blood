@@ -4,7 +4,7 @@
 /// rules without a name, so there are five kinds of step: a pattern over facts, one over transaction
 /// times, one over rows, a call of a rule, and a function. Each distinct call has one table of answers. A caller waits
 /// at the call, and goes on from there with each new answer once. So recursion over a circle ends.
-namespace clot
+namespace firn
 
 // ---- Results ----
 
@@ -1868,7 +1868,7 @@ priv fn Engine.table(mut e: Engine, p: Program, goal: Goal, mut m: Meter) -> u64
     if e.done.lookup(goal) is .Some(i) { return i }
     if e.open.lookup(goal) is .Some(i) { return i }
     let bound: Vec<bool> = goal.args.map { c => c != Cell.Nil }
-    let .Some(plan) = p.shapes.lookup(Shape { rule: goal.rule, bound }) else { fail bad(0, "a call has no plan: this is a mistake in clot") }
+    let .Some(plan) = p.shapes.lookup(Shape { rule: goal.rule, bound }) else { fail bad(0, "a call has no plan: this is a mistake in firnDB") }
     let at = e.tables.len()
     if e.first[plan] is .Some(f) { e.share(p, goal.rule, f, mut m) } else { e.first[plan] = .Some(at) }
     let mark = m.used
@@ -2313,7 +2313,7 @@ priv fn names_of_fns(fns: Vec<Func>) -> Vec<str> fails { Error } {
     let names: Vec<str> = []
     for g in fns {
         let name = g.name.clone()
-        if signature(name) is .Some(_) || ["q", "get-else", "get-some", "missing?", "tx-ids", "tx-data", "fulltext", "not="].any({ x => x == name }) { fail bad(0, "($name) is a function of clot already: give yours another name") }
+        if signature(name) is .Some(_) || ["q", "get-else", "get-some", "missing?", "tx-ids", "tx-data", "fulltext", "not="].any({ x => x == name }) { fail bad(0, "($name) is a function of firnDB already: give yours another name") }
         let f: Form = if (try read_edn(name)) is .Ok(x) { x } else { .Nil }
         if f != (Form.Symbol { s: name.clone() }) || is_var(name) || name.starts_with("$") { fail bad(0, "${std.text.fmt_quoted(name)} can't be the name of a function") }
         if names.contains(name) { fail bad(0, "($name) is given twice") }

@@ -1,6 +1,6 @@
 /// Where in the index a query has to read, if it asks for values from one to another, or for the first or last ones. The keys by attribute are in
 /// the order of the values, but for decimals. All this is only about what is read: a comparison is still made for each row.
-namespace clot
+namespace firn
 
 /// Whether the order of the keys is that of the values.
 priv fn is_sorted(k: Kind) -> bool { k == .Int || k == .Instant || k == .Text }

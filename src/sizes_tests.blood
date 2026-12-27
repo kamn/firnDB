@@ -1,10 +1,10 @@
-namespace clot
+namespace firn
 
 priv const MANY_THERE: u64 = 1200
 
 /// Many entities, most of them alike. `rare` is an attribute of few, `team` has 3 values and `spot` 300.
 priv fn crowd(l: Limits) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = start("/crowd.clot", true, l)?
+    let db = start("/crowd.firn", true, l)?
     try {
         let _ = db.declare([Attr { name: "id", kind: .Int, unique: true }, Attr { name: "team", kind: .Int }, Attr { name: "spot", kind: .Int }, Attr { name: "rare", kind: .Bool }, Attr { name: "note", kind: .Text, fulltext: true }, Attr { name: "of", kind: .Ref, many: true }])?
         for k in 0..6u64 {
@@ -93,7 +93,7 @@ test "a look at the sizes isn't a question, and what it can't read is no error" 
             let .Some(span) = span_of(raw.view_of(), prefix) else { std.test.fail_msg("no block"); return }
             assert span.before > 0 && about(db.now(), prefix)?.0 < REFUSED
             let at = link_at(raw.view_of(), span.before).at
-            let was = std.sys.Fs.read("/crowd.clot")?[at + 5]
+            let was = std.sys.Fs.read("/crowd.firn")?[at + 5]
             put_byte(db, at + 5, was ^ 1)?
             db.cache.with({ mut c => forget(mut c, at) })
             assert about(db.now(), prefix)?.0 == REFUSED
@@ -101,7 +101,7 @@ test "a look at the sizes isn't a question, and what it can't read is no error" 
             assert ask(db.now(), "[:find (count ?e) . :where [?e :id ?t]]", []).contains("Corrupt")
             put_byte(db, at + 5, was)?
         }
-        let s = Db.start_session(["/crowd.clot"], "/s.clot")?
+        let s = Db.start_session(["/crowd.firn"], "/s.firn")?
         defer Db.close(move s)
         let _ = s.now().q("[:find ?e :where [?e :team ?t] [?e :rare ?r]]", [])?
         // All of `rare`, and `team` only of those who have it.
@@ -128,8 +128,8 @@ test "in a part a query begins with what the part has" {
         let mine: Vec<u64> = [i for i in 1..200u64]
         // All who are rare, but not all who have a spot. Only one here has this one.
         mine.append_move([401, 801])
-        db.copy_out(mine, "/part.clot")?
-        let p = Db.open_part("/part.clot")?
+        db.copy_out(mine, "/part.firn")?
+        let p = Db.open_part("/part.firn")?
         defer Db.close(move p)
         for q in ["[?e :rare ?r] [?e :spot 1]", "[?e :spot 1] [?e :rare ?r]"] { assert ask(p.now(), "[:find ?e :where $q]", []) == "[[1]]" }
     }

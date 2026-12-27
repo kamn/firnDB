@@ -1,5 +1,5 @@
 /// `Total` and `Count`: tables of ways to break them. Random changes are in model_tests.blood.
-namespace clot
+namespace firn
 
 priv fn entity(e: u64) -> Value { .Ref { e } }
 
@@ -36,7 +36,7 @@ priv fn each_said(mut db: Db, cases: Vec<(Vec<Op>, str)>) needs { std.sys.Clock,
 
 test "in a ledger, what a transfer takes it gives, and no account with a floor falls below it" {
     for l in [Limits {}, tiny()] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/a.clot", true, l)?
+        let db = start("/a.firn", true, l)?
         defer Db.close(move db)
         let _ = db.declare(ledger())?
         // 1 is the world outside, 2 and 3 are accounts, 4 to 6 are transfers, and entries come after them.
@@ -79,7 +79,7 @@ priv fn off(e: u64, is: i64, right: str) -> str { "$e points $is breaks Total: s
 test "a total is held whichever way it could change" {
     let (max, min) = (std.i64.MAX, std.i64.MIN)
     for l in [Limits {}, tiny()] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/a.clot", true, l)?
+        let db = start("/a.firn", true, l)?
         defer Db.close(move db)
         let _ = db.declare(game())?
         each_said(mut db, [
@@ -125,7 +125,7 @@ test "a total is held whichever way it could change" {
 
 test "the debits of a transfer equal its credits, as two totals of one value" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/a.clot", true, tiny())?
+        let db = start("/a.firn", true, tiny())?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "amount", kind: .Int, rules: [.Total { of: "debit", by: "in" }, .Total { of: "credit", by: "in" }] },
             Attr { name: "debit", kind: .Int }, Attr { name: "credit", kind: .Int }, Attr { name: "in", kind: .Ref, rules: [.Target { attr: "amount" }] }])?
@@ -143,7 +143,7 @@ test "no fewer and no more than a count allows point to an entity" {
     let none = "1 project breaks Count: at least 1 must point here with owns, and 0 do"
     let many = "1 project breaks Count: no more than 2 may point here with owns, and there are more"
     for l in [Limits {}, tiny()] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/a.clot", true, l)?
+        let db = start("/a.firn", true, l)?
         defer Db.close(move db)
         let _ = db.declare(game())?
         each_said(mut db, [
@@ -173,7 +173,7 @@ test "no fewer and no more than a count allows point to an entity" {
 
 test "a rule over several entities is not declared on data that breaks it, or where it could not hold" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/a.clot", true, tiny())?
+        let db = start("/a.firn", true, tiny())?
         defer Db.close(move db)
         let free = game()
         for i in 0..free.len() { free[i].rules = [] }
@@ -217,7 +217,7 @@ test "a commit reads a few blocks, however many point to what it changes" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let l = Limits { facts: 100, cache: 100_000_000, block: 100 }
         {
-            let db = start("/a.clot", true, l)?
+            let db = start("/a.firn", true, l)?
             defer Db.close(move db)
             let _ = db.declare(game())?
             let ops: Vec<Op> = [add(1, "points", int(2000)), add(1, "project", text("p"))]
@@ -227,7 +227,7 @@ test "a commit reads a few blocks, however many point to what it changes" {
             // Writes a run with all of that.
             let _ = db.transact([add(5, "score", int(0))])?
         }
-        let db = start("/a.clot", false, l)?
+        let db = start("/a.firn", false, l)?
         defer Db.close(move db)
         let blocks = Mutex.with(db.cache) { c => c.slots.len() }
         let _ = db.transact([add(9, "team", entity(1)), add(9, "score", int(4)), add(10, "team", entity(1)), add(10, "score", int(3)), add(1, "points", int(2006)), del(10, "owns", entity(1)), add(9, "owns", entity(1))])?
@@ -241,7 +241,7 @@ test "a commit reads a few blocks, however many point to what it changes" {
 
 test "a refusal shows uuids and bytes as a person writes them" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = Db.create("a.clot")?
+        let db = Db.create("a.firn")?
         defer Db.close(move db)
         let _ = db.declare([
             Attr { name: "file/hash", kind: .Bytes, rules: [.Length { min: 2, max: 4 }] },

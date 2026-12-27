@@ -15,13 +15,13 @@
 ///
 /// A file of format 1 has no runs, and never gets one: all its facts are in memory, and older versions can read it. The
 /// JSON in it isn't compressed.
-namespace clot
+namespace firn
 
 const SLOT: u64 = 4096
 const DATA: u64 = 8192
 const FRAME_EXTRA: u64 = 72
 const FOOT_EXTRA: u64 = 40
-const OLD_MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", format 1
+const OLD_MAGIC: u64 = 0x0000_0001_746f_6c63 // "clot", the name when format 1 was made
 const MAGIC: u64 = 0x0000_0004_746f_6c63
 /// A session: see sessions.blood. The rest is as in format 4, and who doesn't know of sessions refuses it.
 const SESSION: u64 = 0x0000_0005_746f_6c63
@@ -158,7 +158,7 @@ pub enum Error {
     Rejected { broken: Vec<Broken> },
     /// `create` found a database there.
     Exists,
-    /// Data that was acknowledged is damaged, or this is not a clot file. Nothing was changed.
+    /// Data that was acknowledged is damaged, or this is not a firnDB file. Nothing was changed.
     Corrupt { at: u64, why: str },
     /// Another handle has the file open.
     Locked,
@@ -169,7 +169,7 @@ pub enum Error {
     Poisoned,
     /// A query that can't be answered as asked. `line` is in the text of the query, or 0.
     Query { line: u64, why: str },
-    /// A session inside needs so many bytes. Nobody but clot sees this: it makes room and goes on.
+    /// A session inside needs so many bytes. Nobody but firnDB sees this: it makes room and goes on.
     Full { need: u64 },
     /// The main database of a session was written while this read it. `refresh` the session and ask again.
     Moved,
@@ -738,7 +738,7 @@ priv fn read_mark(b: [u8], at: u64) -> Option<Mark> {
     .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, list: if old { 0 } else { u64_at(b, at + 104) }, old, base: if session { .Some(Base { t: u64_at(b, at + 112), hash: hash_at(b, at + 120), top: u64_at(b, at + 152), from: u64_at(b, at + 160) }) } else { .None }, book: if host { .Some(Link { at: u64_at(b, at + 112), len: u64_at(b, at + 120), hash: Sum { b: hash_at(b, at + 128) } }) } else { .None }, part })
 }
 
-/// Runs had another form in format 2, and frames in format 3. Both were trials, and nothing in clot reads them any more.
+/// Runs had another form in format 2, and frames in format 3. Both were trials, and nothing in firnDB reads them any more.
 priv fn trial_of(marks: [u8]) -> Option<u64> {
     for at in [0u64, SLOT] { let n = u64_at(marks, at); if n & 0xffff_ffff == MAGIC & 0xffff_ffff && (n >> 32 == 2 || n >> 32 == 3) { return .Some(n >> 32) } }
     .None
@@ -981,7 +981,7 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
         (.Some(x), .Some(y)) => if x.t == y.t && x.list == y.list { (x, (x.t + 1) % 2) } else if (x.list, x.t) > (y.list, y.t) { (x, 1) } else { (y, 0) },
         (.Some(x), .None) => (x, 1),
         (.None, .Some(y)) => (y, 0),
-        (.None, .None) => fail Error.Corrupt { at: 0, why: if marks.len() == DATA && trial_of(marks.view_of()) is .Some(n) { "the file is of format $n, which this version of clot can't read" } else { "not a clot file, or both of its marks are damaged" } },
+        (.None, .None) => fail Error.Corrupt { at: 0, why: if marks.len() == DATA && trial_of(marks.view_of()) is .Some(n) { "the file is of format $n, which this version of firnDB can't read" } else { "not a firnDB file, or both of its marks are damaged" } },
     }
     db.slot = other * SLOT
     db.seen = std.num.max(if s0 is .Some(x) { x.list } else { 0 }, if s1 is .Some(y) { y.list } else { 0 })
@@ -1177,7 +1177,7 @@ pub fn Db.now(db: Db) -> State from { db } { State { noted: true, ..db.as_of(db.
 /// Where the frame of transaction `t` is.
 priv fn spot_of(db: Db, t: u64) -> Spot needs { std.sys.Fs } fails { Error } {
     let m = walks(db, [BY_TX], 0, of_tx(t))
-    let .Some((k, _)) = next_key(mut m)? else { fail Error.Corrupt { at: 0, why: "transaction $t is in no index: this is a mistake in clot" } }
+    let .Some((k, _)) = next_key(mut m)? else { fail Error.Corrupt { at: 0, why: "transaction $t is in no index: this is a mistake in firnDB" } }
     read_spot(k)
 }
 
@@ -1540,7 +1540,7 @@ priv fn gather(db: Db, mut g: Merge, memory: bool, budget: u64, mut w: Writer) -
             if past != (tree >= PAST) { continue }
             put_key(mut w, k)?
             // All facts are here, except for a session, so none of them can end without having begun.
-            if g.from == 0 && db.under.is_empty() && tree < BY_TX && ends_alone(k, tree == BY_ENTITY) { fail Error.Corrupt { at: w.at, why: "an index has the end of a fact that never began: this is a mistake in clot" } }
+            if g.from == 0 && db.under.is_empty() && tree < BY_TX && ends_alone(k, tree == BY_ENTITY) { fail Error.Corrupt { at: w.at, why: "an index has the end of a fact that never began: this is a mistake in firnDB" } }
             if tree % PAST != BY_ATTR || is_word(k) { g.run.size += 1 }
             if tree % PAST == BY_ENTITY {
                 let r = Reading { k, at: 0 }

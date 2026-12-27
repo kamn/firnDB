@@ -6,7 +6,7 @@
 ///
 /// A part doesn't know much, and must never take that for "there is none". A number above the highest one of the database was made
 /// here. Any other entity without facts in front didn't come along. `guard` says so, and each question about facts goes through it.
-namespace clot
+namespace firn
 
 /// How much of the past comes along with a part. With `From`, `t` is the earliest transaction for `as_of`: `t_at` finds one by its time.
 @derive(Copy, Eq, Show)

@@ -2,7 +2,7 @@
 ///
 /// Each run is counted by itself, and so is what is in memory. The end of a fact that is in an older run is a key of its
 /// own among those that are live, so it takes one away, and the sum is right though the two never meet.
-namespace clot
+namespace firn
 
 /// One of the runs or sets of a `Merged`, and the leaf of it that is being read, as it is in the file. `key` is the one that
 /// comes next, if it isn't `over`. Its value ends at `from`, and it starts with `group`.

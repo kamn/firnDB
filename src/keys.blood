@@ -9,7 +9,7 @@
 ///
 /// A key is a `str`, since one of up to 23 bytes needs no memory of its own, which most are: that halves
 /// the memory and the time of a lookup. So all bytes but those of texts are below 128.
-namespace clot
+namespace firn
 
 /// One fact of entity `e`, and the place of its datom in its transaction.
 @derive(Eq, Show)

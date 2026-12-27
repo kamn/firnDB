@@ -3,7 +3,7 @@
 ///
 /// A mark leads to a list of runs, which says what is free too. Only what is free in the list of both marks is written
 /// over, so that after a crash the older mark still has all that it leads to.
-namespace clot
+namespace firn
 
 /// The bytes from `from` on and before `to`.
 @derive(std.Json, Copy, Eq, Show)

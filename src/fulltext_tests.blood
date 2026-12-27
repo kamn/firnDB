@@ -1,5 +1,5 @@
 /// Texts found by their words, compared with a look at every fact.
-namespace clot
+namespace firn
 
 priv fn notes() -> Vec<Attr> { [Attr { name: "note", kind: .Text, fulltext: true }, Attr { name: "tag", kind: .Text, many: true, fulltext: true }, Attr { name: "n", kind: .Int, many: true }] }
 
@@ -13,7 +13,7 @@ test "words are runs of letters and digits, in lower case" {
 
 test "a query finds texts by their words, the best ones first" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = Db.create("/w.clot")?
+        let db = Db.create("/w.firn")?
         defer Db.close(move db)
         let _ = db.declare(notes())?
         let _ = db.transact([add(1, "note", text("Send the invoice, then send the invoice again")), add(2, "note", text("Invoice")), add(3, "note", text("Invoice for tea")), add(4, "note", text("Nothing here")),
@@ -65,7 +65,7 @@ test "a query finds texts by their words, the best ones first" {
     }
 }
 
-/// What the words of a text of `random_text` are, in another way than clot finds them.
+/// What the words of a text of `random_text` are, in another way than firnDB finds them.
 priv fn plain_words(s: str) -> Vec<str> {
     let x = std.text.lower(s)
     for c in ["-", ",", "!", "\n"] { x = x.replace(c, " ") }
@@ -149,7 +149,7 @@ priv fn search_trial(mut t: std.Tape, mut n: Work) -> str needs { std.sys.Clock,
     let flags: Vec<bool> = [t.bool(), t.bool()]
     let (steps, fresh) = (6 + t.pick(30), true)
     while steps > 0 {
-        let db = start("/r.clot", fresh, l)?
+        let db = start("/r.firn", fresh, l)?
         defer Db.close(move db)
         n.open += 1
         if fresh {
@@ -213,8 +213,8 @@ priv fn search_trial(mut t: std.Tape, mut n: Work) -> str needs { std.sys.Clock,
     }
     let want: Vec<str> = []
     for again in [false, true] {
-        if again { reindex_with("/r.clot", l)? }
-        let db = start("/r.clot", false, l)?
+        if again { reindex_with("/r.firn", l)? }
+        let db = start("/r.firn", false, l)?
         defer Db.close(move db)
         let harm = db.verify()?
         if !harm.is_empty() { return "damage at the end, $again: $harm" }
@@ -249,7 +249,7 @@ test "words that many texts have, over many runs, and some that few have" {
     let proof = verify.check(name: "many", seed: 61, trials: 4) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             try {
-                let db = start("/q.clot", true, Limits { facts: 200 + t.pick(300), cache: 20000, block: 300 })?
+                let db = start("/q.firn", true, Limits { facts: 200 + t.pick(300), cache: 20000, block: 300 })?
                 defer Db.close(move db)
                 let _ = db.declare(notes())?
                 for _i in 0..15u64 {
@@ -296,7 +296,7 @@ test "a word that is missing, too many, or has another end is reported, and rein
     ]
     for (name, says, change) in cases { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         {
-            let db = start("/m.clot", true, Limits { block: 100 })?
+            let db = start("/m.firn", true, Limits { block: 100 })?
             defer Db.close(move db)
             let _ = db.declare(notes())?
             let _ = db.transact([add(1, "note", text("green tea")), add(2, "note", text("tea")), add(3, "note", text("cup")), add(3, "n", int(1)), add(4, "note", text("pot")), add(5, "tag", text("red tea")), add(5, "tag", text("red cup"))])?
@@ -314,8 +314,8 @@ test "a word that is missing, too many, or has another end is reported, and rein
             let then = "${db.verify()?}"
             if (then == "[]") != (name == "nothing") || !then.contains(says) { std.test.fail_msg("$name, in a run: $then") }
         }
-        assert reindex_said("/m.clot", small()) == ""
-        let db = start("/m.clot", false, small())?
+        assert reindex_said("/m.firn", small()) == ""
+        let db = start("/m.firn", false, small())?
         defer Db.close(move db)
         assert db.verify()?.is_empty() && ask(db.now(), "[:find [?e ...] :in $ ?w :where [(fulltext $ :note ?w) [[?e]]]]", [.Text { s: "tea" }]) == "[1 2]"
     } }
@@ -354,7 +354,7 @@ priv fn all_found(db: Db) -> str needs { std.sys.Fs } fails { Error } {
 test "a flag that comes later finds the texts that were there, also the old ones, and can't be taken back" {
     for l in [small(), Limits { facts: 1, cache: 0, block: 100 }, Limits { facts: 30, cache: 1200, block: 100, merge: 100 }, Limits {}] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         {
-            let db = unflagged("/f.clot", l, 12)?
+            let db = unflagged("/f.firn", l, 12)?
             defer Db.close(move db)
             assert all_found(db)? == "no flag"
             let t = db.declare(notes())?
@@ -373,8 +373,8 @@ test "a flag that comes later finds the texts that were there, also the old ones
             assert all_found(db)? == ""
         }
         for again in [false, true] {
-            if again { reindex_with("/f.clot", l)? }
-            let db = start("/f.clot", false, l)?
+            if again { reindex_with("/f.firn", l)? }
+            let db = start("/f.firn", false, l)?
             defer Db.close(move db)
             let said = all_found(db)?
             if !said.is_empty() { std.test.fail_msg("opened, $again: $said") }
@@ -384,7 +384,7 @@ test "a flag that comes later finds the texts that were there, also the old ones
 
 test "texts that all ended before the flag came are found in the past" {
     for l in [small(), Limits {}] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = unflagged("/e.clot", l, 0)?
+        let db = unflagged("/e.firn", l, 0)?
         defer Db.close(move db)
         let _ = db.transact([add(1, "note", text("old tea"))])?
         let _ = db.transact([del(1, "note", text("old tea"))])?
@@ -395,7 +395,7 @@ test "texts that all ended before the flag came are found in the past" {
 
 test "a refused transaction leaves the words as they were" {
     for l in [small(), Limits {}] { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/r.clot", true, l)?
+        let db = start("/r.firn", true, l)?
         defer Db.close(move db)
         let attrs = notes()
         attrs[0].rules = [.Length { min: 1, max: 12 }]
@@ -409,10 +409,10 @@ test "a refused transaction leaves the words as they were" {
 
 test "what can't be searchable is refused, and nothing is written" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        old_file("/o.clot")?
-        let old = Db.open("/o.clot")?
+        old_file("/o.firn")?
+        let old = Db.open("/o.firn")?
         defer Db.close(move old)
-        let db = Db.create("/n.clot")?
+        let db = Db.create("/n.firn")?
         defer Db.close(move db)
         let said = try { let _ = old.declare(notes())?; "" } catch { e => "$e" }
         assert said.contains("attr: note, why: can't be searchable in a file of format 1") && old.t() == 0
@@ -435,7 +435,7 @@ test "an attribute is written as it always was, and one that can be searched so 
 
 test "matches go by one by one, and count for :max-rows" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/s.clot", true, Limits { facts: 500 })?
+        let db = start("/s.firn", true, Limits { facts: 500 })?
         defer Db.close(move db)
         let _ = db.declare(notes())?
         for i in 0..20u64 { let ops: Vec<Op> = []; for j in 1..101u64 { ops.push(add(i * 100 + j, "note", text("tea $j${if j == 7 { " rare" } else { "" }}"))) }; let _ = db.transact(ops)? }
@@ -456,12 +456,12 @@ test "matches go by one by one, and count for :max-rows" {
 priv layer Flags(l: Limits): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("/db")?
-        let db = try { unflagged("/db/c.clot", l, 5)? } catch { e => fail io(e) }
+        let db = try { unflagged("/db/c.firn", l, 5)? } catch { e => fail io(e) }
         Db.close(move db)
         std.sys.Fs.write(ACK, [0u8])?
     }
     fn run() fails { std.sys.IoError } {
-        let db = try { start("/db/c.clot", false, l)? } catch { e => fail io(e) }
+        let db = try { start("/db/c.firn", false, l)? } catch { e => fail io(e) }
         defer Db.close(move db)
         for i in 0..2u8 {
             try { let _ = if i == 0 { db.declare(notes())? } else { db.transact([add(2, "note", text("late tea")), del(4, "tag", text("tag 3 tea"))])? } } catch { e => fail io(e) }
@@ -471,7 +471,7 @@ priv layer Flags(l: Limits): std.sim.CutSweepTarget needs { std.sys.Clock, std.s
     fn verify() -> bool fails { std.sys.IoError } {
         let acked = std.sys.Fs.read(ACK)?[0]
         try {
-            let db = start("/db/c.clot", false, l)?
+            let db = start("/db/c.firn", false, l)?
             defer Db.close(move db)
             let said = all_found(db)?
             if !(said.is_empty() || (said == "no flag" && acked == 0 && db.verify()?.is_empty())) || db.t() < 7 + acked.to_u64() || std.sys.Fs.size(db.fd)? != db.mark.end { return false }
@@ -507,9 +507,9 @@ test "a write, flush or read that fails while the words of old texts are written
     let met: Vec<u64> = [0, 0, 0]
     for kind in 0..3u64 { for at in 1..80u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let l = small()
-        { let db = unflagged("/c.clot", l, 12)?; Db.close(move db) }
+        { let db = unflagged("/c.firn", l, 12)?; Db.close(move db) }
         {
-            let db = start("/c.clot", false, l)?
+            let db = start("/c.firn", false, l)?
             defer Db.close(move db)
             std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: reads + at } } else { std.sim.SimFsFaults { eio_at: writes + at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
             let said = try { let _ = db.declare(notes())?; "" } catch { e => "$e" }
@@ -525,7 +525,7 @@ test "a write, flush or read that fails while the words of old texts are written
                 } else { assert db.poisoned }
             } else { assert all_found(db)? == "" }
         }
-        let db = start("/c.clot", false, l)?
+        let db = start("/c.firn", false, l)?
         defer Db.close(move db)
         let then = all_found(db)?
         if !(then.is_empty() || (then == "no flag" && kind < 2 && db.verify()?.is_empty())) { std.test.fail_msg("$kind, $at: $then") }
@@ -536,7 +536,7 @@ test "a write, flush or read that fails while the words of old texts are written
 test "the words of old texts go through little memory" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let l = Limits { facts: 50, cache: 3000, block: 200 }
-        let db = unflagged("/l.clot", l, 12)?
+        let db = unflagged("/l.firn", l, 12)?
         defer Db.close(move db)
         let ops: Vec<Op> = []
         for i in 0..400u64 { ops.push(add(100 + i, "note", text("one two three four five ${i % 7} $i"))) }

@@ -1,6 +1,6 @@
 /// Regular expressions, with the notation and the meaning of Java's. All ways to match go through the text
 /// side by side (a Pike VM), so the time is at most the size of the pattern times that of the text.
-namespace clot
+namespace firn
 
 /// How many instructions a pattern can have, and how many times its groups.
 priv const MAX_REGEX: u64 = 10_000

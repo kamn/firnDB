@@ -1,5 +1,5 @@
 /// Changes and attributes from text.
-namespace clot
+namespace firn
 
 const HOUSE: str = "[{:name :p/id, :kind :text, :unique true} {:name :p/tag, :kind :text, :many true} {:name :p/boss, :kind :ref} {:name :p/likes, :kind :ref, :many true} {:name :p/pay, :kind :decimal} {:name :p/n, :kind :int}]"
 
@@ -14,7 +14,7 @@ priv fn named(xs: Vec<(str, u64)>) -> str { "$xs" }
 
 test "changes as text do what they say" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let db = Db.create("/w.clot")?
+        let db = Db.create("/w.firn")?
         defer Db.close(move db)
         let _ = db.declare(read_attrs(HOUSE)?)?
         assert wrote(mut db, "[{:db/id \"ana\", :p/id \"a\", :p/tag [\"x\" \"y\"], :p/pay 12} ; a name\n [:db/add \"bo\" :p/boss \"ana\"] [:db/add \"bo\" :p/id \"b\"] {:db/id \"ana\", :p/likes [\"bo\" \"ana\"]}]") == named([("ana", 1u64), ("bo", 2u64)])
@@ -33,7 +33,7 @@ test "changes as text do what they say" {
 
 test "a new name never gets a number that the text uses" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let db = Db.create("/w.clot")?
+        let db = Db.create("/w.firn")?
         defer Db.close(move db)
         let _ = db.declare(read_attrs(HOUSE)?)?
         assert wrote(mut db, "[{:db/id \"z\", :p/n 1} {:db/id 2, :p/n 2} {:db/id 1, :p/n 3}]") == named([("z", 3u64)])
@@ -45,7 +45,7 @@ test "a new name never gets a number that the text uses" {
 
 test "changes that can't be meant are refused with their line" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let db = Db.create("/w.clot")?
+        let db = Db.create("/w.firn")?
         defer Db.close(move db)
         let _ = db.declare(read_attrs(HOUSE)?)?
         let _ = wrote(mut db, "[{:db/id 1, :p/id \"a\"}]")
@@ -99,9 +99,9 @@ test "attributes survive being written as text and read again" {
 }
 
 priv fn pulled_over(mut t: std.Tape, mut many: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error } {
-    let a = Db.create("/a.clot")?
+    let a = Db.create("/a.firn")?
     defer Db.close(move a)
-    let b = Db.create("/b.clot")?
+    let b = Db.create("/b.firn")?
     defer Db.close(move b)
     let attrs = [Attr { name: "one/${kind_name(k)}", kind: k } for k in KINDS]
     for k in KINDS { attrs.push(Attr { name: "many/${kind_name(k)}", kind: k, many: true }) }

@@ -1,6 +1,6 @@
-/// `clot`: an immutable fact database in one file, with the rules of the data kept in the file.
+/// `firn`: an immutable fact database in one file, with the rules of the data kept in the file.
 Package {
-    name: "clot"
+    name: "firn"
     caps: [.Clock, .Fs]
     test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
 }

@@ -13,10 +13,10 @@ execution: code
 
 ## Goal Capsule
 
-- **Objective:** A program can ask a clot database any question that Datomic's or Datahike's Datalog can express over the data clot holds, now or in the past, and gets either the right answer or an error, never a silently wrong or cut-off one.
+- **Objective:** A program can ask a firnDB database any question that Datomic's or Datahike's Datalog can express over the data firnDB holds, now or in the past, and gets either the right answer or an error, never a silently wrong or cut-off one.
 - **Means:** An EDN text query, planned before any data is read and run over the in-memory state (KTD1, KTD3).
 - **Authority:** Product Contract, then Planning Contract, then units. `README.md` states the product's stance: strict where Datomic is loose.
-- **Stop conditions:** Stop if the file format would have to change, or if a crash or damage test in `src/clot_tests.blood` has to be weakened.
+- **Stop conditions:** Stop if the file format would have to change, or if a crash or damage test in `src/firn_tests.blood` has to be weakened.
 - **Execution profile:** One package, Blood 0.0.23, local repository without a remote.
 
 ---
@@ -25,11 +25,11 @@ execution: code
 
 ### Summary
 
-Add `q` and `pull` to clot. Queries are written in the EDN syntax of Datomic and Datahike. They cover patterns over entity, attribute, value, transaction and operation, plus inputs, predicates, functions, negation, disjunction, recursive rules, aggregates, result shapes, ordering, and several databases in one query. A database can also be read as `since` and `history`, beside `as_of`.
+Add `q` and `pull` to firnDB. Queries are written in the EDN syntax of Datomic and Datahike. They cover patterns over entity, attribute, value, transaction and operation, plus inputs, predicates, functions, negation, disjunction, recursive rules, aggregates, result shapes, ordering, and several databases in one query. A database can also be read as `since` and `history`, beside `as_of`.
 
 ### Problem Frame
 
-clot stores facts and their history, but can only look up one entity or one exact value. Every join, count or walk through references is hand-written code over `facts` and `find`, and "who changed this, and when" can't be asked at all. The README lists the lack of a query language as a limit.
+firnDB stores facts and their history, but can only look up one entity or one exact value. Every join, count or walk through references is hand-written code over `facts` and `find`, and "who changed this, and when" can't be asked at all. The README lists the lack of a query language as a limit.
 
 ### Key Decisions
 
@@ -96,7 +96,7 @@ clot stores facts and their history, but can only look up one entity or one exac
 **Outside this product**
 
 - Calls to host code from a query (Java methods, Clojure functions).
-- Component attributes and enum idents, which clot's schema doesn't have.
+- Component attributes and enum idents, which firnDB's schema doesn't have.
 
 ---
 
@@ -112,8 +112,8 @@ clot stores facts and their history, but can only look up one entity or one exac
 - KTD6. **Negation is stratified.** A rule that reaches itself through `not` is refused when the query is planned (R12). A rule call inside `not` is solved to its end before its answer is used, and complete tables are kept for the rest of the query. Reading a half-filled table there would give wrong rows.
 - KTD7. **What is local to `not` follows from the text, not from the order of evaluation.** A variable in `not` is shared if an input, `:find`, `:with`, the enclosing rule's head, or a clause outside any sibling `not` uses it. Otherwise it is local, even if a sibling `not` has the same name. A `not` runs once its shared variables are bound, and needs at least one. `or` requires the same variables in each branch.
 - KTD8. **Results have one type, `Cell`:** nil, a stored value, a real number, a list or a map. Stored `Value` stays as it is. Real numbers come only from `avg`, `median`, `variance` and `stddev`, after the joins, so they never take part in equality.
-- KTD9. **A keyword is its text without the colon.** clot has no keyword kind, so `:open` matches the stored text `open`, and a variable in the attribute position gets the attribute's name as text. Datahike binds the name as well.
-- KTD10. **A transaction number is an integer and not a reference.** Entity and transaction numbers overlap in clot, so sharing one kind would join unrelated things. An entity given through `:in` is a `Ref`; an integer there is an error (R4). `:db/txInstant` is answered from the transaction times and isn't a stored attribute.
+- KTD9. **A keyword is its text without the colon.** firnDB has no keyword kind, so `:open` matches the stored text `open`, and a variable in the attribute position gets the attribute's name as text. Datahike binds the name as well.
+- KTD10. **A transaction number is an integer and not a reference.** Entity and transaction numbers overlap in firnDB, so sharing one kind would join unrelated things. An entity given through `:in` is a `Ref`; an integer there is an error (R4). `:db/txInstant` is answered from the transaction times and isn't a stored attribute.
 - KTD11. **`variance` and `stddev` are of the whole population.** The Datomic page doesn't define them; the README will.
 
 ### High-Level Technical Design
@@ -157,7 +157,7 @@ run(body, step, rows):
 ### Assumptions
 
 - "Full" means the language of the Datomic query reference and pull pages, less the deferred list, plus `:order-by`, `:offset` and `:limit` from Datahike.
-- Real queries are over data that fits in memory, as clot already requires.
+- Real queries are over data that fits in memory, as firnDB already requires.
 - Several databases are given in a list apart from the other inputs, matched to the `$` names in the order of `:in`.
 
 ### Risks
@@ -185,7 +185,7 @@ run(body, step, rows):
 - **Goal:** `State` can answer patterns over transaction and operation, for now, `as_of`, `since` and `history`.
 - **Requirements:** R21, R22; KTD2.
 - **Dependencies:** none.
-- **Files:** `src/clot.blood`, `src/clot_tests.blood`.
+- **Files:** `src/firn.blood`, `src/firn_tests.blood`.
 - **Approach:** Add `t` and `add` to `Fact`. Keep entity sets in the value index and a new attribute index, changed in place. A history state only appends. Add `Db.since`, `Db.history`, and `Db.t_at(ms)` for the last transaction at or before a time, since Datomic's and Datahike's filters take a time as well. Undo of a refused transaction must bring back the old `t` of a fact.
 - **Test scenarios:**
   - Covers AE4. A changed name shows three entries in the history, with the right transaction and operation.

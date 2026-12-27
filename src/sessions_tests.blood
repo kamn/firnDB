@@ -1,5 +1,5 @@
 /// Sessions, compared with full copies of the database, and merges, compared with sets of facts.
-namespace clot
+namespace firn
 
 priv fn copy_of(a: str, b: str) needs { std.sys.Fs } fails { Error } { try { let x = std.sys.Fs.read(a)?; std.sys.Fs.write(b, x)? } catch { e => fail Error.Io { what: "$e" } } }
 
@@ -57,22 +57,22 @@ priv fn caught_up(mut t: std.Tape, mut s: Db) -> bool needs { std.sys.Clock, std
 
 priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let (l, k) = (some_limits(mut t), some_limits(mut t))
-    let main = start("/m.clot", true, l)?
+    let main = start("/m.firn", true, l)?
     defer Db.close(move main)
     let _ = main.declare(searched())?
     for _i in 0..t.pick(8) { let _ = try { main.transact(some_ops(mut t))? } catch { Error.Rejected { .. } => 0, e => fail e } }
-    copy_of("/m.clot", "/c.clot")?
-    let copy = start("/c.clot", false, k)?
+    copy_of("/m.firn", "/c.firn")?
+    let copy = start("/c.firn", false, k)?
     defer Db.close(move copy)
     // On the database, or on a session on it that goes on and is moved up too.
     let deep = t.bool()
-    let middle = session_with(["/m.clot"], "/a.clot", .Make, l)?
+    let middle = session_with(["/m.firn"], "/a.firn", .Make, l)?
     defer Db.close(move middle)
     if deep { for _i in 0..t.pick(6) { let ops = some_ops(mut t); for db in [0u64, 1] { let _ = try { if db == 0 { middle.transact(ops)? } else { copy.transact(ops)? } } catch { Error.Rejected { .. } => 0, e => fail e } } } }
-    let on: Vec<str> = if deep { ["/m.clot", "/a.clot"] } else { ["/m.clot"] }
+    let on: Vec<str> = if deep { ["/m.firn", "/a.firn"] } else { ["/m.firn"] }
     let begun = false
     for round in 0..4u64 {
-        let s = session_with(on, "/s.clot", if begun { .Open } else { .Make }, k)?
+        let s = session_with(on, "/s.firn", if begun { .Open } else { .Make }, k)?
         begun = true
         defer Db.close(move s)
         for _i in 0..1 + t.pick(4) {
@@ -109,8 +109,8 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
             if !harm.is_empty() { return "a sound session: $harm" }
         }
     }
-    { let db = session_with(on, "/s.clot", .Again, k)?; Db.close(move db) }
-    let again = session_with(on, "/s.clot", .Open, k)?
+    { let db = session_with(on, "/s.firn", .Again, k)?; Db.close(move db) }
+    let again = session_with(on, "/s.firn", .Open, k)?
     defer Db.close(move again)
     let harm = again.verify()?
     if !harm.is_empty() { return "damage after reindex: $harm" }
@@ -163,25 +163,25 @@ priv fn merges_as_sets(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.
     let (l, k) = (some_limits(mut t), some_limits(mut t))
     // Into the database, or into a session on it.
     let deep = t.bool()
-    let main = start("/m.clot", true, l)?
+    let main = start("/m.firn", true, l)?
     defer Db.close(move main)
     let _ = main.declare([Attr { name: "one", kind: .Int }, Attr { name: "many", kind: .Int, many: true }, Attr { name: "here", kind: .Bool }])?
     let _ = main.transact([1u64, 2, 3, 4, 5, 6].to_vec().map { e => add(e, "here", .Bool { b: true }) })?
     some_changes(mut t, mut main)?
-    { let a = session_with(["/m.clot"], "/a.clot", .Make, l)?; Db.close(move a) }
+    { let a = session_with(["/m.firn"], "/a.firn", .Make, l)?; Db.close(move a) }
     merges_into(mut t, mut n, mut main, deep, l, k)?
 }
 
 priv fn merges_into(mut t: std.Tape, mut n: Vec<u64>, mut main: Db, deep: bool, l: Limits, k: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     if !deep {
-        let odd = merge_rounds(mut t, mut n, mut main, ["/m.clot"], k)?
-        return if odd.is_empty() { after_reindex(["/m.clot"], "/s.clot", ["/m.clot"], "/s.clot", k)? } else { odd }
+        let odd = merge_rounds(mut t, mut n, mut main, ["/m.firn"], k)?
+        return if odd.is_empty() { after_reindex(["/m.firn"], "/s.firn", ["/m.firn"], "/s.firn", k)? } else { odd }
     }
     let odd = into_session(mut t, mut n, mut main, l, k)?
     if !odd.is_empty() { return odd }
     // The session at the end reads a version of the one in the middle, which can be an old one. It has to stay as it is.
-    let odd2 = after_reindex(["/m.clot"], "/a.clot", ["/m.clot", "/a.clot"], "/s.clot", k)?
-    if odd2.is_empty() { after_reindex(["/m.clot", "/a.clot"], "/s.clot", ["/m.clot", "/a.clot"], "/s.clot", k)? } else { odd2 }
+    let odd2 = after_reindex(["/m.firn"], "/a.firn", ["/m.firn", "/a.firn"], "/s.firn", k)?
+    if odd2.is_empty() { after_reindex(["/m.firn", "/a.firn"], "/s.firn", ["/m.firn", "/a.firn"], "/s.firn", k)? } else { odd2 }
 }
 
 /// Reindexes one session, and looks whether another is as before.
@@ -196,15 +196,15 @@ priv fn after_reindex(on: Vec<str>, path: str, on2: Vec<str>, other: str, l: Lim
 }
 
 priv fn into_session(mut t: std.Tape, mut n: Vec<u64>, mut main: Db, l: Limits, k: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = session_with(["/m.clot"], "/a.clot", .Open, l)?
+    let db = session_with(["/m.firn"], "/a.firn", .Open, l)?
     defer Db.close(move db)
     some_changes(mut t, mut db)?
     some_changes(mut t, mut main)?
-    merge_rounds(mut t, mut n, mut db, ["/m.clot", "/a.clot"], k)?
+    merge_rounds(mut t, mut n, mut db, ["/m.firn", "/a.firn"], k)?
 }
 
 priv fn merge_rounds(mut t: std.Tape, mut n: Vec<u64>, mut db: Db, on: Vec<str>, k: Limits) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let s = session_with(on, "/s.clot", .Make, k)?
+    let s = session_with(on, "/s.firn", .Make, k)?
     defer Db.close(move s)
     let was = facts_in(s.now())?
     let from = s.t() + 1
@@ -305,10 +305,10 @@ priv fn ana_and_ben(mut db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Erro
 const KNOWS: str = "[:find ?n ?m :where [?a :knows ?b] [?a :name ?n] [?b :name ?m] :order-by ?n ?m]"
 
 test "new entities keep apart, their links follow, and later merges know them" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = db.transact([add(3, "name", text("Cleo"))])?
     let _ = s.transact([add(3, "name", text("Dan")), add(3, "knows", .Ref { e: 4 }), add(4, "name", text("Eva")), add(2, "knows", .Ref { e: 3 })])?
@@ -328,10 +328,10 @@ test "new entities keep apart, their links follow, and later merges know them" {
 } }
 
 test "a clash has all three values, and nothing is written before each has a side" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = db.transact([add(1, "city", text("Paris")), del(2, "name", text("Ben")), del(2, "city", text("Rome"))])?
     let _ = s.transact([add(1, "city", text("Milan")), add(2, "tag", text("x"))])?
@@ -352,7 +352,7 @@ test "a clash has all three values, and nothing is written before each has a sid
     let .Some(m) = tx.merged else { std.test.fail_msg("no steps"); return }
     assert m.steps.len() == 2 && m.steps[1].datoms.any({ d => d.v == text("Turin") })
     // The session removes someone whom the main database changed.
-    let s2 = Db.start_session(["/a.clot"], "/s2.clot")?
+    let s2 = Db.start_session(["/a.firn"], "/s2.firn")?
     defer Db.close(move s2)
     let _ = s2.transact([del(2, "name", text("Ben")), del(2, "city", text("Rome")), del(2, "tag", text("x"))])?
     let alone = db.preview(mut s2)?
@@ -366,10 +366,10 @@ test "a clash has all three values, and nothing is written before each has a sid
 } }
 
 test "rules of the main database hold for a merge, and an old plan is refused" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = db.transact([add(3, "name", text("Dan"))])?
     let _ = s.transact([add(3, "name", text("Dan"))])?
@@ -389,22 +389,22 @@ test "rules of the main database hold for a merge, and an old plan is refused" {
 } }
 
 test "a session is told from a database, and belongs to one" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    { let db = Db.create("/a.clot")?; defer Db.close(move db); ana_and_ben(mut db)? }
-    copy_of("/a.clot", "/old.clot")?
-    { let db = Db.open("/a.clot")?; defer Db.close(move db); let _ = db.transact([add(1, "tag", text("x"))])? }
-    { let s = Db.start_session(["/a.clot"], "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(1, "tag", text("y"))])? }
-    assert (try { Db.close(move Db.open("/s.clot")?); "" } catch { e => "$e" }).contains("this is a session")
-    assert (try { Db.close(move Db.open_session(["/a.clot"], "/a.clot")?); "" } catch { e => "$e" }).contains("not a session")
-    assert (try { Db.close(move Db.open_session(["/old.clot"], "/s.clot")?); "" } catch { e => "$e" }).contains("didn't begin on this database")
-    assert (try { Db.close(move Db.start_session(["/a.clot"], "/s.clot")?); "" } catch { e => "$e" }).contains("Exists")
-    assert (try { Db.close(move Db.start_session(["/s.clot"], "/t.clot")?); "" } catch { e => "$e" }).contains("this is a session")
-    let db = Db.open("/a.clot")?
+    { let db = Db.create("/a.firn")?; defer Db.close(move db); ana_and_ben(mut db)? }
+    copy_of("/a.firn", "/old.firn")?
+    { let db = Db.open("/a.firn")?; defer Db.close(move db); let _ = db.transact([add(1, "tag", text("x"))])? }
+    { let s = Db.start_session(["/a.firn"], "/s.firn")?; defer Db.close(move s); let _ = s.transact([add(1, "tag", text("y"))])? }
+    assert (try { Db.close(move Db.open("/s.firn")?); "" } catch { e => "$e" }).contains("this is a session")
+    assert (try { Db.close(move Db.open_session(["/a.firn"], "/a.firn")?); "" } catch { e => "$e" }).contains("not a session")
+    assert (try { Db.close(move Db.open_session(["/old.firn"], "/s.firn")?); "" } catch { e => "$e" }).contains("didn't begin on this database")
+    assert (try { Db.close(move Db.start_session(["/a.firn"], "/s.firn")?); "" } catch { e => "$e" }).contains("Exists")
+    assert (try { Db.close(move Db.start_session(["/s.firn"], "/t.firn")?); "" } catch { e => "$e" }).contains("this is a session")
+    let db = Db.open("/a.firn")?
     defer Db.close(move db)
     // While that one is open, others can begin and work.
-    let s = Db.open_session(["/a.clot"], "/s.clot")?
+    let s = Db.open_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
-    assert (try { Db.close(move Db.open_session(["/a.clot"], "/s.clot")?); "" } catch { e => "$e" }) == "Error.Locked"
-    let old = Db.open("/old.clot")?
+    assert (try { Db.close(move Db.open_session(["/a.firn"], "/s.firn")?); "" } catch { e => "$e" }) == "Error.Locked"
+    let old = Db.open("/old.firn")?
     defer Db.close(move old)
     assert (try { let _ = old.preview(mut s)?; "" } catch { e => "$e" }).contains("Rejected")
     assert (try { let _ = old.preview(mut db)?; "" } catch { e => "$e" }).contains("Rejected")
@@ -413,11 +413,11 @@ test "a session is told from a database, and belongs to one" { provide { std.sim
 
 test "who reads what was written over is told, and finds it again" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = Limits { facts: 20, cache: 0, block: 200 }
-    let db = start("/a.clot", true, l)?
+    let db = start("/a.firn", true, l)?
     defer Db.close(move db)
     ana_and_ben(mut db)?
     for i in 0..60u64 { let _ = db.transact([add(10 + i, "name", text("n$i")), add(10 + i, "city", text("Oslo"))])? }
-    let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
+    let s = session_with(["/a.firn"], "/s.firn", .Make, l)?
     defer Db.close(move s)
     let want = insides(s.now())?
     let moved: u64 = 0
@@ -431,12 +431,12 @@ test "who reads what was written over is told, and finds it again" { provide { s
 
 test "counts of whole blocks leave out what came later" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = Limits { facts: 20, cache: 0, block: 200 }
-    let db = start("/a.clot", true, l)?
+    let db = start("/a.firn", true, l)?
     defer Db.close(move db)
     ana_and_ben(mut db)?
     let more = in_city(10, 200, "Oslo")
     let _ = db.transact(more)?
-    let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
+    let s = session_with(["/a.firn"], "/s.firn", .Make, l)?
     defer Db.close(move s)
     let _ = s.transact([add(3, "city", text("Bonn"))])?
     let _ = s.transact([add(4, "city", text("Bonn"))])?
@@ -456,14 +456,14 @@ test "counts of whole blocks leave out what came later" { provide { std.sim.SimD
 priv fn in_city(first: u64, n: u64, city: str) -> Vec<Op> { let out: Vec<Op> = []; for e in first..first + n { out.push(add(e, "city", text(city))) }; out }
 
 test "a session can begin on a file of format 1, and on an empty one" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    old_file("/a.clot")?
-    let db = Db.open("/a.clot")?
+    old_file("/a.firn")?
+    let db = Db.open("/a.firn")?
     defer Db.close(move db)
-    let none = Db.start_session(["/a.clot"], "/n.clot")?
+    let none = Db.start_session(["/a.firn"], "/n.firn")?
     defer Db.close(move none)
     assert none.t() == 0 && none.verify()?.is_empty() && db.preview(mut none)?.ops.is_empty()
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = s.transact([add(1, "city", text("Rome"))])?
     let _ = db.transact([add(2, "tag", text("x"))])?
@@ -476,14 +476,14 @@ test "a session can begin on a file of format 1, and on an empty one" { provide 
 /// `up`: the session was moved up before, and what the file had until then is only for others.
 priv fn assert_damage_is_seen(up: bool) needs { std.test.Asserts, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
     let l = Limits { facts: 6, cache: 0, block: 200 }
-    let main = start("/a.clot", true, l)?
+    let main = start("/a.firn", true, l)?
     defer Db.close(move main)
     ana_and_ben(mut main)?
     let log: Vec<Piece> = []
     let want = ""
     let begins = DATA
     {
-        let s = session_with(["/a.clot"], "/s.clot", .Make, l)?
+        let s = session_with(["/a.firn"], "/s.firn", .Make, l)?
         defer Db.close(move s)
         for i in 0..6u64 { let _ = s.transact([add(1, "city", text("c$i")), add(3 + i, "name", text("n$i"))])? }
         if up {
@@ -497,18 +497,18 @@ priv fn assert_damage_is_seen(up: bool) needs { std.test.Asserts, std.sys.Clock,
         assert !s.runs.is_empty() && s.verify()?.is_empty()
         want = insides(s.now())?
     }
-    let good = std.sys.Fs.read("/s.clot")?
+    let good = std.sys.Fs.read("/s.firn")?
     let met: Vec<u64> = [0, 0]
     for i in 0..good.len() {
         if i % 3 > 0 || (i < DATA && i % SLOT >= MARK_OF_SESSION) || (i >= DATA && i < begins) { continue }
         let b = good.clone()
         b[i] = b[i] ^ [1u8, 128, 255][(i / 3) % 3]
-        std.sys.Fs.write("/s.clot", b)?
-        let said = try { let s = session_with(["/a.clot"], "/s.clot", .Again, l)?; Db.close(move s); "" } catch { e => "$e" }
+        std.sys.Fs.write("/s.firn", b)?
+        let said = try { let s = session_with(["/a.firn"], "/s.firn", .Again, l)?; Db.close(move s); "" } catch { e => "$e" }
         if log.any({ p => p.from <= i && i < p.to }) { met[0] += 1; if !said.starts_with("Error.Corrupt") { std.test.fail_msg("byte $i of the log: $said") }; continue }
         met[1] += 1
         if !said.is_empty() { std.test.fail_msg("byte $i: $said"); return }
-        let s = session_with(["/a.clot"], "/s.clot", .Open, l)?
+        let s = session_with(["/a.firn"], "/s.firn", .Open, l)?
         defer Db.close(move s)
         if !s.verify()?.is_empty() || insides(s.now())? != want { std.test.fail_msg("byte $i, afterwards: ${s.verify()?}") }
     }
@@ -519,10 +519,10 @@ test "each damaged byte of a session is reported, and repaired if it isn't in th
 test "each damaged byte of a session that was moved up is reported, and repaired if it isn't in the log" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { assert_damage_is_seen(true)? } }
 
 test "two new entities of one number stay apart, also when they changed since" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = db.transact([add(3, "name", text("Dan"))])?
     let _ = db.transact([add(3, "name", text("Dana"))])?
@@ -535,10 +535,10 @@ test "two new entities of one number stay apart, also when they changed since" {
 } }
 
 test "a session makes attributes, and they come along by name" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     // Both hand out the same number.
     let _ = db.declare([Attr { name: "age", kind: .Int }])?
@@ -558,10 +558,10 @@ test "a session makes attributes, and they come along by name" { provide { std.s
 } }
 
 test "both changed an attribute" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let max = short_city(4)
     let _ = db.declare([short_city(9), Attr { name: "size", kind: .Int }])?
@@ -592,13 +592,13 @@ test "both changed an attribute" { provide { std.sim.SimDisk, std.sys.SimFs, std
 priv fn short_city(max: u64) -> Attr { Attr { name: "city", kind: .Text, rules: [.Length { min: 1, max }] } }
 
 test "numbers follow through a session that was moved up" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/m.clot")?
+    let db = Db.create("/m.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let a = Db.start_session(["/m.clot"], "/a.clot")?
+    let a = Db.start_session(["/m.firn"], "/a.firn")?
     defer Db.close(move a)
     let _ = a.transact([add(3, "name", text("Dan"))])?
-    let b = Db.start_session(["/m.clot", "/a.clot"], "/b.clot")?
+    let b = Db.start_session(["/m.firn", "/a.firn"], "/b.firn")?
     defer Db.close(move b)
     let _ = b.transact([add(1, "knows", .Ref { e: 3 }), add(4, "name", text("Eva")), add(4, "knows", .Ref { e: 3 })])?
     let _ = b.transact([add(3, "city", text("Bonn"))])?
@@ -634,10 +634,10 @@ test "numbers follow through a session that was moved up" { provide { std.sim.Si
 /// A session with work in it, and a database that went on.
 priv fn move_setup(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all("/db")?
-    let db = start("/m.clot", true, l)?
+    let db = start("/m.firn", true, l)?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = session_with(["/m.clot"], "/db/s.clot", .Make, l)?
+    let s = session_with(["/m.firn"], "/db/s.firn", .Make, l)?
     defer Db.close(move s)
     for i in 0..4u64 { let _ = s.transact([add(1, "city", text("c$i"))])? }
     let _ = s.declare([Attr { name: "city", kind: .Text, fulltext: true }])?
@@ -645,7 +645,7 @@ priv fn move_setup(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error,
 }
 
 priv fn move_run(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
-    let s = session_with(["/m.clot"], "/db/s.clot", .Open, l)?
+    let s = session_with(["/m.firn"], "/db/s.firn", .Open, l)?
     defer Db.close(move s)
     let p = s.preview_catch_up()?
     let _ = s.catch_up(p)?
@@ -657,7 +657,7 @@ priv fn move_run(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error, s
 /// All of the old session, or all of the new one, and never less than was acknowledged.
 priv fn move_verify(l: Limits) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
     let acked: u64 = if std.sys.Fs.exists(ACK)? { std.sys.Fs.read(ACK)?[0].to_u64() } else { 0 }
-    let s = session_with(["/m.clot"], "/db/s.clot", .Open, l)?
+    let s = session_with(["/m.firn"], "/db/s.firn", .Open, l)?
     defer Db.close(move s)
     let moved = s.now().get(2, "city")? == .Some(text("Bonn"))
     let (old, tag) = (s.t() == 7, s.now().get(2, "tag")? is .Some(_))
@@ -679,10 +679,10 @@ test "a power cut while a session is moved up leaves the old one or the new one"
 }
 
 test "a session doesn't catch up by an old plan, and what is refused leaves nothing" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = s.transact([add(3, "name", text("Dan"))])?
     let _ = db.transact([add(1, "city", text("Bonn"))])?
@@ -704,10 +704,10 @@ test "a session doesn't catch up by an old plan, and what is refused leaves noth
 } }
 
 test "what one side made searchable stays so when the other changes the attribute" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/a.clot")?
+    let db = Db.create("/a.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
-    let s = Db.start_session(["/a.clot"], "/s.clot")?
+    let s = Db.start_session(["/a.firn"], "/s.firn")?
     defer Db.close(move s)
     let _ = db.declare([Attr { name: "city", kind: .Text, fulltext: true }])?
     let _ = s.declare([short_city(9)])?
@@ -721,7 +721,7 @@ test "what one side made searchable stays so when the other changes the attribut
 /// What a merge of the session in `path` says, or `merged`.
 priv fn merge_says(mut db: Db, path: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     try {
-        let s = Db.open_session(["/m.clot"], path)?
+        let s = Db.open_session(["/m.firn"], path)?
         defer Db.close(move s)
         let p = db.preview(mut s)?
         if p.from > p.to { "nothing" } else { let _ = db.merge(mut s, p)?; "merged" }
@@ -729,30 +729,30 @@ priv fn merge_says(mut db: Db, path: str) -> str needs { std.sys.Clock, std.sys.
 }
 
 test "another copy of a session that was merged is refused, and never merged twice" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-    let db = Db.create("/m.clot")?
+    let db = Db.create("/m.firn")?
     defer Db.close(move db)
     ana_and_ben(mut db)?
     let cities = "[:find (count ?e) . :where [?e :city \"Bonn\"]]"
     // Three copies: one that is older, one that went on by itself, and all of it.
-    { let s = Db.start_session(["/m.clot"], "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(3, "city", text("Bonn"))])? }
-    copy_of("/s.clot", "/older.clot")?
-    copy_of("/s.clot", "/other.clot")?
-    for x in [("/s.clot", 4u64), ("/other.clot", 5)] { let s = Db.open_session(["/m.clot"], x.0)?; defer Db.close(move s); let _ = s.transact([add(x.1, "city", text("Bonn"))])? }
-    copy_of("/s.clot", "/same.clot")?
-    assert merge_says(mut db, "/s.clot") == "merged"
+    { let s = Db.start_session(["/m.firn"], "/s.firn")?; defer Db.close(move s); let _ = s.transact([add(3, "city", text("Bonn"))])? }
+    copy_of("/s.firn", "/older.firn")?
+    copy_of("/s.firn", "/other.firn")?
+    for x in [("/s.firn", 4u64), ("/other.firn", 5)] { let s = Db.open_session(["/m.firn"], x.0)?; defer Db.close(move s); let _ = s.transact([add(x.1, "city", text("Bonn"))])? }
+    copy_of("/s.firn", "/same.firn")?
+    assert merge_says(mut db, "/s.firn") == "merged"
     let root = db.root()
-    assert merge_says(mut db, "/same.clot") == "nothing"
-    for path in ["/older.clot", "/other.clot"] { let got = merge_says(mut db, path); if !got.contains("another copy") { std.test.fail_msg("$path $got") } }
+    assert merge_says(mut db, "/same.firn") == "nothing"
+    for path in ["/older.firn", "/other.firn"] { let got = merge_says(mut db, path); if !got.contains("another copy") { std.test.fail_msg("$path $got") } }
     assert db.root() == root && "${db.now().q(cities, [])?}" == "2"
     // The one that was merged can go on. After it caught up, one from before that is still known.
-    { let s = Db.open_session(["/m.clot"], "/s.clot")?; defer Db.close(move s); let _ = s.transact([add(6, "city", text("Bonn"))])? }
-    copy_of("/s.clot", "/before.clot")?
-    { let s = Db.open_session(["/m.clot"], "/s.clot")?; defer Db.close(move s); let p = s.preview_catch_up()?; let _ = s.catch_up(p)?; let _ = s.transact([add(1, "city", text("Kiel"))])? }
-    assert merge_says(mut db, "/s.clot") == "merged"
-    let got = merge_says(mut db, "/before.clot")
+    { let s = Db.open_session(["/m.firn"], "/s.firn")?; defer Db.close(move s); let _ = s.transact([add(6, "city", text("Bonn"))])? }
+    copy_of("/s.firn", "/before.firn")?
+    { let s = Db.open_session(["/m.firn"], "/s.firn")?; defer Db.close(move s); let p = s.preview_catch_up()?; let _ = s.catch_up(p)?; let _ = s.transact([add(1, "city", text("Kiel"))])? }
+    assert merge_says(mut db, "/s.firn") == "merged"
+    let got = merge_says(mut db, "/before.firn")
     if !got.contains("another copy") { std.test.fail_msg("before $got") }
     assert "${db.now().q(cities, [])?}" == "3" && db.verify()?.is_empty()
     // A session of its own that began at the same moment is not one of them.
-    { let s = Db.start_session(["/m.clot"], "/new.clot")?; defer Db.close(move s); let _ = s.transact([add(2, "city", text("Bonn"))])? }
-    assert merge_says(mut db, "/new.clot") == "merged"
+    { let s = Db.start_session(["/m.firn"], "/new.firn")?; defer Db.close(move s); let _ = s.transact([add(2, "city", text("Bonn"))])? }
+    assert merge_says(mut db, "/new.firn") == "merged"
 } }

@@ -1,6 +1,6 @@
 /// About how many facts there are, from a few blocks of the index. Only for the order in which a query looks things up: it
 /// can be wrong, and then the query is slower and its answer is the same.
-namespace clot
+namespace firn
 
 /// How many keys in memory are counted one by one.
 const COUNTED: u64 = 1000

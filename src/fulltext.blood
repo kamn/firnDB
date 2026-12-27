@@ -2,7 +2,7 @@
 ///
 /// The index only tells which entities can have a text with all the words, and it is read in the order of those. What is in
 /// view, and what is in it, comes from the facts themselves.
-namespace clot
+namespace firn
 
 /// The words of `s` in order: runs of letters and digits, in lower case. Folding also makes the two small sigmas one.
 priv fn words_of(s: str) -> Vec<str> {

@@ -1,5 +1,5 @@
-/// Changes, attributes and values as text in EDN, for who doesn't write Blood. `clot` for a terminal is made of this.
-namespace clot
+/// Changes, attributes and values as text in EDN, for who doesn't write Blood. `firn` for a terminal is made of this.
+namespace firn
 
 /// What a text of changes says. `named` has the new entities, each with the name that the text gave it.
 @derive(Eq, Show)

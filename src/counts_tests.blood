@@ -1,5 +1,5 @@
 /// Counts that need no rows, next to the same counts from rows and to a list of what there is.
-namespace clot
+namespace firn
 
 /// A fact of the model: value `v` of attribute `a` has a place in `pool(a)`. It was there from after `from` up to `to`.
 @derive(Copy)
@@ -170,12 +170,12 @@ priv struct Fields { runs: u64, merging: u64, apart: u64, moments: u64 }
 
 priv fn counts_trial(mut t: std.Tape, mut n: Vec<u64>, mut seen: Fields) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let old = t.pick(8) == 0
-    if old { old_file("/n.clot")? }
+    if old { old_file("/n.firn")? }
     let l = Limits { facts: [4u64, 20, 60, 1000][t.pick(4)], cache: [0u64, 1200, 20000][t.pick(3)], block: [60u64, 200, 1000, 4096][t.pick(4)], merge: [1u64, 800, 1_000_000][t.pick(3)] }
     let facts: Vec<Held1> = []
     let long = t.pick(6) == 0
     for round in 0..3u64 {
-        let db = start("/n.clot", round == 0 && !old, l)?
+        let db = start("/n.firn", round == 0 && !old, l)?
         defer Db.close(move db)
         if round == 0 {
             let attrs = counted_schema()
@@ -250,7 +250,7 @@ priv fn cost_of(s: State, query: str, inputs: Vec<Cell>, max: u64) -> str needs 
 
 test "what is only counted costs its groups, unless it can be asked again and again" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/n.clot", true, Limits { facts: 30, block: 200 })?
+        let db = start("/n.firn", true, Limits { facts: 30, block: 200 })?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "g", kind: .Int }, Attr { name: "all", kind: .Int, many: true }])?
         for k in 0..4u64 { let _ = db.transact([add(k * 25 + i + 1, "g", int(i.to_i64() % 3)) for i in 0..25u64])? }
@@ -287,7 +287,7 @@ test "what is only counted costs its groups, unless it can be asked again and ag
 
 test "a value with thousands of facts, in blocks of the usual size" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/n.clot", true, Limits { facts: 1000 })?
+        let db = start("/n.firn", true, Limits { facts: 1000 })?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "g", kind: .Int }])?
         let want: Vec<i64> = [0, 0, 0]
@@ -310,7 +310,7 @@ test "a value with thousands of facts, in blocks of the usual size" {
 
 test "a fact that came and went many times" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/n.clot", true, Limits { facts: 50, block: 200 })?
+        let db = start("/n.firn", true, Limits { facts: 50, block: 200 })?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "g", kind: .Bool }])?
         // It is there after each even transaction. Its keys differ only in their times, and those only in the last byte.
@@ -327,7 +327,7 @@ test "a fact that came and went many times" {
 test "words are not counted, and what a search finds is counted by itself" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         for facts in [2u64, 10_000] {
-            let db = start("/w$facts.clot", true, Limits { facts })?
+            let db = start("/w$facts.firn", true, Limits { facts })?
             defer Db.close(move db)
             let _ = db.declare([Attr { name: "note", kind: .Text, fulltext: true }])?
             for e in 1..8u64 { let _ = db.transact([.Add { e, attr: "note", v: .Text { s: if e % 2 == 0 { "red green blue" } else { "red" } } }])? }
@@ -340,7 +340,7 @@ test "words are not counted, and what a search finds is counted by itself" {
 
 test "only the rows that a limit leaves are kept, and they are the ones of the whole answer" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/l.clot", true, Limits {})?
+        let db = start("/l.firn", true, Limits {})?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "a", kind: .Int }, Attr { name: "b", kind: .Text }])?
         let ops: Vec<Op> = []

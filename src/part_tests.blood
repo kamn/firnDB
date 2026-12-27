@@ -1,4 +1,4 @@
-namespace clot
+namespace firn
 
 /// The schema of the random parts: with rules over several entities.
 priv fn over_all() -> Vec<Attr> {
@@ -176,7 +176,7 @@ test "a part answers as the whole database does, or says that it doesn't know" {
         try {
             std.sys.Clock.Test.reset()
             let (l, m) = (some_limits(mut t), some_limits(mut t))
-            let db = start("/m.clot", true, l)?
+            let db = start("/m.firn", true, l)?
             defer Db.close(move db)
             let _ = db.declare(over_all())?
             for e in 1..6u64 { if t.pick(4) > 0 { let ops = user(e, ["ana", "bo", "cy", "dee", "eli"][e - 1]); if t.bool() { ops.append_move([add(e, "task/tag", text("ana x")), add(e, "task/owner", .Ref { e }), add(e, "likes", .Ref { e })]) }; let _ = db.transact(ops)? } }
@@ -188,14 +188,14 @@ test "a part answers as the whole database does, or says that it doesn't know" {
             { let c = scan(db.history().s, true, "")?; while next_life(mut c)? is .Some((h, end)) { if !(end is .Some(x) && x.0 <= from) && !could.contains(h.e) { could.push(h.e) } } }
             let keep = t.pick(5)
             let mine = could.filter { _e => t.pick(4) < keep }
-            db.copy_out(mine, "/p.clot", past)?
-            for e in 1..8u64 { if !could.contains(e) { assert told_by(try { db.copy_out([e], "/no.clot", past)?; "" }).contains("entity $e has no facts") && !std.sys.Fs.exists("/no.clot")? && !std.sys.Fs.exists("/no.clot.part")? } }
+            db.copy_out(mine, "/p.firn", past)?
+            for e in 1..8u64 { if !could.contains(e) { assert told_by(try { db.copy_out([e], "/no.firn", past)?; "" }).contains("entity $e has no facts") && !std.sys.Fs.exists("/no.firn")? && !std.sys.Fs.exists("/no.firn.part")? } }
             let top = db.fresh() - 1
-            copy_of("/m.clot", "/f.clot")?
-            let full = start("/f.clot", false, l)?
+            copy_of("/m.firn", "/f.firn")?
+            let full = start("/f.firn", false, l)?
             defer Db.close(move full)
             for round in 0..2 {
-                let p = part_with("/p.clot", Limits { unpack: UNPACK, inside: 9000, ..m })?
+                let p = part_with("/p.firn", Limits { unpack: UNPACK, inside: 9000, ..m })?
                 defer Db.close(move p)
                 if round == 0 { compare_all(mut t, p, full, mine, from, top, mut score)? }
                 work_on(mut t, mut p, mut full, mut met)?
@@ -203,8 +203,8 @@ test "a part answers as the whole database does, or says that it doesn't know" {
                 if !score.wrong.is_empty() { std.test.fail_msg("mine $mine past $past round $round\n${score.wrong}") }
             }
             // It comes back as a session that is the whole one.
-            take_with(["/m.clot"], "/p.clot", "/s.clot", m)?
-            let s = session_with(["/m.clot"], "/s.clot", .Open, m)?
+            take_with(["/m.firn"], "/p.firn", "/s.firn", m)?
+            let s = session_with(["/m.firn"], "/s.firn", .Open, m)?
             defer Db.close(move s)
             let bad = differ(s, full)?
             assert bad.is_empty() && s.verify()?.is_empty()
@@ -227,7 +227,7 @@ test "a part answers as the whole database does, or says that it doesn't know" {
 
 /// Three people with an email, and tasks of two of them. Transaction 3 and 5 change something, and 6 is of somebody else.
 priv fn office() needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let db = Db.create("/m.clot")?
+    let db = Db.create("/m.firn")?
     defer Db.close(move db)
     let _ = db.declare(searched())?
     let _ = db.transact([add(1, "user/email", text("ana@x")), add(1, "user/name", text("Ana")), add(2, "user/email", text("bo@x")), add(2, "user/name", text("Bo")), add(3, "task/owner", .Ref { e: 1 }), add(3, "task/percent", int(10)), add(3, "task/tag", text("ana red"))])?
@@ -238,12 +238,12 @@ priv fn office() needs { std.sys.Clock, std.sys.Fs } fails { Error } {
 }
 
 /// Cuts `ents` out of `office`.
-priv fn cut_out(ents: Vec<u64>, path: str, past: History) needs { std.sys.Fs } fails { Error } { let db = Db.open("/m.clot")?; defer Db.close(move db); db.copy_out(ents, path, past)? }
+priv fn cut_out(ents: Vec<u64>, path: str, past: History) needs { std.sys.Fs } fails { Error } { let db = Db.open("/m.firn")?; defer Db.close(move db); db.copy_out(ents, path, past)? }
 
 test "each kind of question says what isn't in a part" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    cut_out([1, 3], "/p.clot", .None)?
-    let p = Db.open_part("/p.clot")?
+    cut_out([1, 3], "/p.firn", .None)?
+    let p = Db.open_part("/p.firn")?
     defer Db.close(move p)
     let s = p.now()
     let some = "[:find ?e :in $ [?e ...] :where"
@@ -279,10 +279,10 @@ priv fn the(none: bool, n: i64) -> str { let v: Option<Value> = if none { .None 
 
 test "a part has as much of the past as was asked for" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    let before = std.sys.Fs.read("/m.clot")?
+    let before = std.sys.Fs.read("/m.firn")?
     let q = "[:find ?v ?t ?add :where [3 :task/percent ?v ?t ?add]]"
-    let all = { let db = Db.open("/m.clot")?; defer Db.close(move db); "${db.history().q(q, [])?}" }
-    for (path, past, from) in [("/none.clot", History.None, 6u64), ("/slice.clot", History.From { t: 4 }, 4), ("/all.clot", History.All, 0), ("/later.clot", History.From { t: 99 }, 6)] {
+    let all = { let db = Db.open("/m.firn")?; defer Db.close(move db); "${db.history().q(q, [])?}" }
+    for (path, past, from) in [("/none.firn", History.None, 6u64), ("/slice.firn", History.From { t: 4 }, 4), ("/all.firn", History.All, 0), ("/later.firn", History.From { t: 99 }, 6)] {
         cut_out([1, 3], path, past)?
         let p = Db.open_part(path)?
         defer Db.close(move p)
@@ -299,14 +299,14 @@ test "a part has as much of the past as was asked for" { provide { std.sim.SimDi
         let _ = p.transact([add(9, "user/name", text("Gus"))])?
         assert p.as_of(t).get(9, "user/name")? == .Some(text("Gil")) && "${p.history().q("[:find ?v :where [9 :user/name ?v]]", [])?}" == "[[\"Gil\"] [\"Gus\"]]" && p.tx(t)? is .Some(_) && p.as_of(t - 1).get(3, "task/percent")? == .Some(int(30))
     }
-    assert std.sys.Fs.read("/m.clot")? == before
+    assert std.sys.Fs.read("/m.firn")? == before
 } }
 
 /// Takes a part back and merges it, and says how that went. Its clashes go to the session.
 priv fn back(mut db: Db, path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
-    if std.sys.Fs.exists("/back.clot")? { std.sys.Fs.remove("/back.clot")? }
-    try { Db.take_back(["/m.clot"], path, "/back.clot")? } catch { Error.Io { what } => fail Error.Io { what }, e => return reasons(e) }
-    let s = Db.open_session(["/m.clot"], "/back.clot")?
+    if std.sys.Fs.exists("/back.firn")? { std.sys.Fs.remove("/back.firn")? }
+    try { Db.take_back(["/m.firn"], path, "/back.firn")? } catch { Error.Io { what } => fail Error.Io { what }, e => return reasons(e) }
+    let s = Db.open_session(["/m.firn"], "/back.firn")?
     defer Db.close(move s)
     assert s.verify()?.is_empty()
     let p = try { db.preview(mut s)? } catch { Error.Io { what } => fail Error.Io { what }, e => return reasons(e) }
@@ -320,44 +320,44 @@ priv fn back(mut db: Db, path: str) -> str needs { std.sys.Clock, std.sys.Fs } f
 
 test "a part comes back to a database that went on" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    cut_out([1, 3], "/p.clot", .None)?
-    let db = Db.open("/m.clot")?
+    cut_out([1, 3], "/p.firn", .None)?
+    let db = Db.open("/m.firn")?
     defer Db.close(move db)
     // Both change the percent of 3, and make an entity 6.
     let _ = db.transact([add(3, "task/percent", int(60)), add(3, "task/state", text("open")), add(6, "user/name", text("Main"))])?
     {
-        let p = Db.open_part("/p.clot")?
+        let p = Db.open_part("/p.firn")?
         defer Db.close(move p)
         assert p.fresh() == 6
         let _ = p.transact([add(3, "task/percent", int(90)), add(6, "user/name", text("Part")), add(6, "task/owner", .Ref { e: 1 }), add(3, "task/tag", text("new"))])?
         let _ = p.transact([add(1, "user/name", text("Anna"))])?
         assert p.verify()?.is_empty() && is_not_here(told_by(try { "${p.now().find("task/tag", text("new"))?}" }))
     }
-    copy_of("/p.clot", "/older.clot")?
-    assert back(mut db, "/p.clot")? == "1 clashes, 1 born"
+    copy_of("/p.firn", "/older.firn")?
+    assert back(mut db, "/p.firn")? == "1 clashes, 1 born"
     let s = db.now()
     assert s.get(3, "task/percent")? == .Some(int(90)) && s.get(3, "task/state")? == .Some(text("open")) && s.get(6, "user/name")? == .Some(text("Main")) && s.get(7, "user/name")? == .Some(text("Part")) && s.get(1, "user/name")? == .Some(text("Anna"))
     // The same one again, one that went on, and one that went on from an older copy.
     let root = db.root()
-    assert back(mut db, "/p.clot")? == "nothing" && back(mut db, "/older.clot")? == "nothing" && db.root() == root
-    { let p = Db.open_part("/older.clot")?; defer Db.close(move p); let _ = p.transact([add(3, "task/percent", int(1))])? }
-    { let p = Db.open_part("/p.clot")?; defer Db.close(move p); let _ = p.transact([add(6, "task/percent", int(5))])? }
-    assert back(mut db, "/p.clot")? == "0 clashes, 1 born" && db.now().get(7, "task/percent")? == .Some(int(5))
+    assert back(mut db, "/p.firn")? == "nothing" && back(mut db, "/older.firn")? == "nothing" && db.root() == root
+    { let p = Db.open_part("/older.firn")?; defer Db.close(move p); let _ = p.transact([add(3, "task/percent", int(1))])? }
+    { let p = Db.open_part("/p.firn")?; defer Db.close(move p); let _ = p.transact([add(6, "task/percent", int(5))])? }
+    assert back(mut db, "/p.firn")? == "0 clashes, 1 born" && db.now().get(7, "task/percent")? == .Some(int(5))
     // All that this one has in common with the other is in the database, so only what is new comes.
-    assert back(mut db, "/older.clot")? == "0 clashes, 1 born" && db.now().get(3, "task/percent")? == .Some(int(1)) && db.now().entities()? == [1, 2, 3, 4, 5, 6, 7]
+    assert back(mut db, "/older.firn")? == "0 clashes, 1 born" && db.now().get(3, "task/percent")? == .Some(int(1)) && db.now().entities()? == [1, 2, 3, 4, 5, 6, 7]
 } }
 
 test "an older copy of a part that was merged is refused" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    cut_out([3], "/p.clot", .All)?
-    let db = Db.open("/m.clot")?
+    cut_out([3], "/p.firn", .All)?
+    let db = Db.open("/m.firn")?
     defer Db.close(move db)
-    { let p = Db.open_part("/p.clot")?; defer Db.close(move p); let _ = p.transact([add(3, "task/percent", int(70))])? }
-    copy_of("/p.clot", "/older.clot")?
-    { let p = Db.open_part("/p.clot")?; defer Db.close(move p); let _ = p.transact([add(3, "task/percent", int(80))])? }
-    assert back(mut db, "/p.clot")? == "0 clashes, 0 born"
+    { let p = Db.open_part("/p.firn")?; defer Db.close(move p); let _ = p.transact([add(3, "task/percent", int(70))])? }
+    copy_of("/p.firn", "/older.firn")?
+    { let p = Db.open_part("/p.firn")?; defer Db.close(move p); let _ = p.transact([add(3, "task/percent", int(80))])? }
+    assert back(mut db, "/p.firn")? == "0 clashes, 0 born"
     let root = db.root()
-    let got = back(mut db, "/older.clot")?
+    let got = back(mut db, "/older.firn")?
     if !got.contains("another copy") || db.root() != root { std.test.fail_msg(got) }
 } }
 
@@ -365,8 +365,8 @@ test "what a part couldn't know is found when it comes back" { provide { std.sim
     office()?
     let work: Vec<(str, Vec<Op>)> = [("owner", [add(3, "task/owner", .Ref { e: 2 })]), ("email", [add(1, "user/email", text("bo@x"))]), ("born", [add(8, "user/email", text("bo@x")), add(8, "user/name", text("Bob"))])]
     for (name, ops) in work {
-        cut_out([1, 3], "/$name.clot", .None)?
-        let p = Db.open_part("/$name.clot")?
+        cut_out([1, 3], "/$name.firn", .None)?
+        let p = Db.open_part("/$name.firn")?
         defer Db.close(move p)
         let _ = p.transact(ops)?
         if name == "owner" {
@@ -375,46 +375,46 @@ test "what a part couldn't know is found when it comes back" { provide { std.sim
         } else { assert told_by(try { let _ = p.transact([add(9, "user/email", text("bo@x")), add(9, "user/name", text("Bobby"))])?; "" }).contains("is taken") }
         assert is_not_here(told_by(try { let _ = p.transact([add(2, "flag", .Bool { b: true })])?; "" }))
     }
-    let db = Db.open("/m.clot")?
+    let db = Db.open("/m.firn")?
     defer Db.close(move db)
     let root = db.root()
-    for (name, why) in [("email", "\"bo@x\" is taken"), ("born", "\"bo@x\" is taken")] { let got = back(mut db, "/$name.clot")?; if !got.contains(why) || db.root() != root { std.test.fail_msg("$name gave $got") } }
+    for (name, why) in [("email", "\"bo@x\" is taken"), ("born", "\"bo@x\" is taken")] { let got = back(mut db, "/$name.firn")?; if !got.contains(why) || db.root() != root { std.test.fail_msg("$name gave $got") } }
     // Entity 2 goes while the part points to it.
     let _ = db.transact([del(4, "task/owner", .Ref { e: 2 }), del(2, "user/email", text("bo@x")), del(2, "user/name", text("Ben"))])?
-    let got = back(mut db, "/owner.clot")?
+    let got = back(mut db, "/owner.firn")?
     if !got.contains("points to 2, which has no facts") { std.test.fail_msg(got) }
-    assert back(mut db, "/email.clot")? == "0 clashes, 0 born"
+    assert back(mut db, "/email.firn")? == "0 clashes, 0 born"
 } }
 
 test "what can't be done with a part is said" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    cut_out([1, 3], "/p.clot", .None)?
-    { let s = Db.start_session(["/m.clot"], "/s.clot")?; Db.close(move s) }
-    { let s = Db.start_session(["/m.clot"], "#s")?; Db.close(move s) }
-    let was = std.sys.Fs.read("/p.clot")?
-    assert was[4] == 7 && std.sys.Fs.read("/p.clot")?[4096 + 4] == 7
-    let db = Db.open("/m.clot")?
+    cut_out([1, 3], "/p.firn", .None)?
+    { let s = Db.start_session(["/m.firn"], "/s.firn")?; Db.close(move s) }
+    { let s = Db.start_session(["/m.firn"], "#s")?; Db.close(move s) }
+    let was = std.sys.Fs.read("/p.firn")?
+    assert was[4] == 7 && std.sys.Fs.read("/p.firn")?[4096 + 4] == 7
+    let db = Db.open("/m.firn")?
     defer Db.close(move db)
     let said: Vec<(str, str)> = [
-        ("this is a part", told_by(try { let x = Db.open("/p.clot")?; Db.close(move x); "" })), ("this is a part", told_by(try { let x = Db.start_session(["/p.clot"], "/x.clot")?; Db.close(move x); "" })), ("this is a part", told_by(try { let x = Db.start_session(["/p.clot"], "#x")?; Db.close(move x); "" })),
-        ("this is a part", told_by(try { let x = Db.open_session(["/p.clot"], "#part")?; Db.close(move x); "" })), ("this is a part", told_by(try { let x = Db.open_session(["/m.clot"], "/p.clot")?; Db.close(move x); "" })), ("this is a part", told_by(try { Db.reindex("/p.clot")?; "" })), ("this is a part", told_by(try { Db.reindex_session(["/m.clot"], "/p.clot")?; "" })),
-        ("not a part", told_by(try { let x = Db.open_part("/s.clot")?; Db.close(move x); "" })), ("not a part", told_by(try { Db.take_back(["/m.clot"], "/m.clot", "/x.clot")?; "" })), ("not a part", told_by(try { Db.take_back(["/m.clot"], "/s.clot", "/x.clot")?; "" })),
-        ("comes back to a file of its own", told_by(try { Db.take_back(["/m.clot"], "/p.clot", "#x")?; "" })), ("Error.Exists", told_by(try { Db.take_back(["/m.clot"], "/p.clot", "/s.clot")?; "" })), ("Error.Exists", told_by(try { db.copy_out([1], "/s.clot")?; "" })), ("file of its own", told_by(try { db.copy_out([1], "#x")?; "" })),
-        ("entity 9 has no facts", told_by(try { db.copy_out([1, 9], "/x.clot")?; "" })), ("entity 0 has no facts", told_by(try { db.copy_out([0], "/x.clot")?; "" })), ("no such file", told_by(try { Db.take_back(["/m.clot"], "/nowhere.clot", "/x.clot")?; "" }).lower()),
+        ("this is a part", told_by(try { let x = Db.open("/p.firn")?; Db.close(move x); "" })), ("this is a part", told_by(try { let x = Db.start_session(["/p.firn"], "/x.firn")?; Db.close(move x); "" })), ("this is a part", told_by(try { let x = Db.start_session(["/p.firn"], "#x")?; Db.close(move x); "" })),
+        ("this is a part", told_by(try { let x = Db.open_session(["/p.firn"], "#part")?; Db.close(move x); "" })), ("this is a part", told_by(try { let x = Db.open_session(["/m.firn"], "/p.firn")?; Db.close(move x); "" })), ("this is a part", told_by(try { Db.reindex("/p.firn")?; "" })), ("this is a part", told_by(try { Db.reindex_session(["/m.firn"], "/p.firn")?; "" })),
+        ("not a part", told_by(try { let x = Db.open_part("/s.firn")?; Db.close(move x); "" })), ("not a part", told_by(try { Db.take_back(["/m.firn"], "/m.firn", "/x.firn")?; "" })), ("not a part", told_by(try { Db.take_back(["/m.firn"], "/s.firn", "/x.firn")?; "" })),
+        ("comes back to a file of its own", told_by(try { Db.take_back(["/m.firn"], "/p.firn", "#x")?; "" })), ("Error.Exists", told_by(try { Db.take_back(["/m.firn"], "/p.firn", "/s.firn")?; "" })), ("Error.Exists", told_by(try { db.copy_out([1], "/s.firn")?; "" })), ("file of its own", told_by(try { db.copy_out([1], "#x")?; "" })),
+        ("entity 9 has no facts", told_by(try { db.copy_out([1, 9], "/x.firn")?; "" })), ("entity 0 has no facts", told_by(try { db.copy_out([0], "/x.firn")?; "" })), ("no such file", told_by(try { Db.take_back(["/m.firn"], "/nowhere.firn", "/x.firn")?; "" }).lower()),
     ]
     {
-        let p = Db.open_part("/p.clot")?
+        let p = Db.open_part("/p.firn")?
         defer Db.close(move p)
-        said.push(("this is a part", told_by(try { p.copy_out([1], "/x.clot")?; "" })))
+        said.push(("this is a part", told_by(try { p.copy_out([1], "/x.firn")?; "" })))
         said.push(("this is a part", told_by(try { let _ = db.preview(mut p)?; "" })))
         said.push(("this is a part", told_by(try { let _ = p.preview_land()?; "" })))
         said.push(("this is a part", told_by(try { let _ = p.preview_catch_up()?; "" })))
-        said.push(("Error.Locked", told_by(try { let x = Db.open_part("/p.clot")?; Db.close(move x); "" })))
+        said.push(("Error.Locked", told_by(try { let x = Db.open_part("/p.firn")?; Db.close(move x); "" })))
         said.push(("came with the part", told_by(try { let _ = p.declare([Attr { name: "flag", kind: .Bool, unique: true }])?; "" })))
         // There is nothing newer to read, and no session inside that has its own way.
         p.refresh()?
         assert p.now().get(3, "task/percent")? == .Some(int(30)) && p.sessions().is_empty()
-        for got in [told_by(try { p.drop_session("#part")?; "" }), told_by(try { p.split_off("#part", "/x.clot")?; "" }), told_by(try { p.bring_in("/s.clot", "#b")?; "" })] { if got.is_empty() || std.sys.Fs.exists("/x.clot")? || !std.sys.Fs.exists("/s.clot")? { std.test.fail_msg("a part did it: $got") } }
+        for got in [told_by(try { p.drop_session("#part")?; "" }), told_by(try { p.split_off("#part", "/x.firn")?; "" }), told_by(try { p.bring_in("/s.firn", "#b")?; "" })] { if got.is_empty() || std.sys.Fs.exists("/x.firn")? || !std.sys.Fs.exists("/s.firn")? { std.test.fail_msg("a part did it: $got") } }
         // The same again is nothing new, and a new one is fine.
         let _ = p.declare(searched())?
         let _ = p.declare([Attr { name: "mine", kind: .Text, unique: true, fulltext: true }])?
@@ -422,16 +422,16 @@ test "what can't be done with a part is said" { provide { std.sim.SimDisk, std.s
         assert p.now().find("mine", text("only here"))? == [1] && p.now().find("mine", text("x"))?.is_empty() && "${p.now().q("[:find ?e . :where [(fulltext $ :mine \"here\") [[?e]]]]", [])?}" == "1"
     }
     for (want, got) in said { if !got.contains(want) { std.test.fail_msg("wanted $want and got $got") } }
-    assert !std.sys.Fs.exists("/x.clot")? && !std.sys.Fs.exists("/x.clot.part")?
+    assert !std.sys.Fs.exists("/x.firn")? && !std.sys.Fs.exists("/x.firn.part")?
     // Another database, with as many transactions.
-    { let o = Db.create("/o.clot")?; defer Db.close(move o); let _ = o.declare(searched())?; for i in 0..9u64 { let _ = o.transact([add(1, "task/tag", text("$i"))])? } }
-    let wrong = told_by(try { Db.take_back(["/o.clot"], "/p.clot", "/x.clot")?; "" })
+    { let o = Db.create("/o.firn")?; defer Db.close(move o); let _ = o.declare(searched())?; for i in 0..9u64 { let _ = o.transact([add(1, "task/tag", text("$i"))])? } }
+    let wrong = told_by(try { Db.take_back(["/o.firn"], "/p.firn", "/x.firn")?; "" })
     if !wrong.contains("didn't begin on this database") { std.test.fail_msg(wrong) }
-    assert !std.sys.Fs.exists("/x.clot")? && !std.sys.Fs.exists("/x.clot.part")?
-    Db.take_back(["/m.clot"], "/p.clot", "/x.clot")?
+    assert !std.sys.Fs.exists("/x.firn")? && !std.sys.Fs.exists("/x.firn.part")?
+    Db.take_back(["/m.firn"], "/p.firn", "/x.firn")?
     // An empty part is a place to begin something.
-    db.copy_out([], "/empty.clot")?
-    let e = Db.open_part("/empty.clot")?
+    db.copy_out([], "/empty.firn")?
+    let e = Db.open_part("/empty.firn")?
     defer Db.close(move e)
     let _ = e.transact([add(e.fresh(), "user/name", text("Zoe"))])?
     assert e.now().here().entities()? == [6] && e.verify()?.is_empty()
@@ -439,23 +439,23 @@ test "what can't be done with a part is said" { provide { std.sim.SimDisk, std.s
 
 test "a transaction that unpacks to too much isn't taken" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    cut_out([1, 3], "/p.clot", .None)?
+    cut_out([1, 3], "/p.firn", .None)?
     let long = ""
     for _i in 0..5000 { long.push("0123456789") }
     // The part itself refuses it, so that nothing is lost.
-    { let p = part_with("/p.clot", Limits { unpack: 40_000 })?; defer Db.close(move p); assert told_by(try { let _ = p.transact([add(3, "task/tag", text(long))])?; "" }).contains("too large for a part"); let _ = p.transact([add(3, "task/tag", text("short"))])?; assert p.verify()?.is_empty() }
-    take_with(["/m.clot"], "/p.clot", "/fine.clot", Limits { unpack: 40_000 })?
-    { let p = Db.open_part("/p.clot")?; defer Db.close(move p); let _ = p.transact([add(3, "task/tag", text(long))])? }
-    let got = told_by(try { take_with(["/m.clot"], "/p.clot", "/s.clot", Limits { unpack: 40_000 })?; "" })
-    if !got.starts_with("Error.Corrupt") || std.sys.Fs.exists("/s.clot")? || std.sys.Fs.exists("/s.clot.part")? { std.test.fail_msg(got) }
-    Db.take_back(["/m.clot"], "/p.clot", "/s.clot")?
+    { let p = part_with("/p.firn", Limits { unpack: 40_000 })?; defer Db.close(move p); assert told_by(try { let _ = p.transact([add(3, "task/tag", text(long))])?; "" }).contains("too large for a part"); let _ = p.transact([add(3, "task/tag", text("short"))])?; assert p.verify()?.is_empty() }
+    take_with(["/m.firn"], "/p.firn", "/fine.firn", Limits { unpack: 40_000 })?
+    { let p = Db.open_part("/p.firn")?; defer Db.close(move p); let _ = p.transact([add(3, "task/tag", text(long))])? }
+    let got = told_by(try { take_with(["/m.firn"], "/p.firn", "/s.firn", Limits { unpack: 40_000 })?; "" })
+    if !got.starts_with("Error.Corrupt") || std.sys.Fs.exists("/s.firn")? || std.sys.Fs.exists("/s.firn.part")? { std.test.fail_msg(got) }
+    Db.take_back(["/m.firn"], "/p.firn", "/s.firn")?
 } }
 
 /// `office` with small blocks, and a part of it with work of its own.
 priv fn sent_out(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     office()?
-    { let db = start_as("/m.clot", .Again, l, Vec.new_linear(), .None, [], 0)?; defer Db.close(move db); db.copy_out([1, 3], "/p.clot", .All)? }
-    let p = part_with("/p.clot", l)?
+    { let db = start_as("/m.firn", .Again, l, Vec.new_linear(), .None, [], 0)?; defer Db.close(move db); db.copy_out([1, 3], "/p.firn", .All)? }
+    let p = part_with("/p.firn", l)?
     defer Db.close(move p)
     for v in [75i64, 80] { let _ = p.transact([add(3, "task/percent", int(v))])? }
     let _ = p.transact([add(6, "user/name", text("Zoe"))])?
@@ -463,7 +463,7 @@ priv fn sent_out(l: Limits) needs { std.sys.Clock, std.sys.Fs } fails { Error } 
 
 /// What a part says of itself, and the session that it becomes. Anything that isn't as it was has to begin with "Error." or "damage".
 priv fn told_in(l: Limits) -> str needs { std.sys.Fs } fails { Error } {
-    let p = part_with("/p.clot", l)?
+    let p = part_with("/p.firn", l)?
     defer Db.close(move p)
     let s = "${p.now().facts(1)?} ${p.now().facts(3)?} ${p.now().facts(6)?} ${p.history().here().q("[:find ?v ?t ?add :where [3 :task/percent ?v ?t ?add]]", [])?} ${p.now().here().entities()?}"
     let v = p.verify()?
@@ -471,9 +471,9 @@ priv fn told_in(l: Limits) -> str needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn told_back(l: Limits) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if std.sys.Fs.exists("/s.clot")? { std.sys.Fs.remove("/s.clot")? }
-    take_with(["/m.clot"], "/p.clot", "/s.clot", l)?
-    let s = session_with(["/m.clot"], "/s.clot", .Open, l)?
+    if std.sys.Fs.exists("/s.firn")? { std.sys.Fs.remove("/s.firn")? }
+    take_with(["/m.firn"], "/p.firn", "/s.firn", l)?
+    let s = session_with(["/m.firn"], "/s.firn", .Open, l)?
     defer Db.close(move s)
     "${s.now().facts(3)?} ${s.now().get(6, "user/name")?} ${s.verify()?}"
 }
@@ -481,13 +481,13 @@ priv fn told_back(l: Limits) -> str needs { std.sys.Fs } fails { Error, std.sys.
 test "damage in a part is told, and what it began with is no matter for the way back" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = Limits { inside: 8800, block: 200, unpack: UNPACK }
     sent_out(l)?
-    let good = std.sys.Fs.read("/p.clot")?
+    let good = std.sys.Fs.read("/p.firn")?
     let (here, there) = (told_in(l)?, told_back(l)?)
     assert there.ends_with("[]") && there.contains("80")
     let parts: Vec<Piece> = []
     let used: Vec<Piece> = []
     let book = no_foot()
-    { let p = part_with("/p.clot", l)?; defer Db.close(move p); parts = p.parts.clone(); book = p.under[0].mark.book ?? no_foot(); let f = p.under[0].mark.foot; used = join(parts_of(p.under[0].runs), [Piece { from: f.at, to: f.at + f.len }]) }
+    { let p = part_with("/p.firn", l)?; defer Db.close(move p); parts = p.parts.clone(); book = p.under[0].mark.book ?? no_foot(); let f = p.under[0].mark.foot; used = join(parts_of(p.under[0].runs), [Piece { from: f.at, to: f.at + f.len }]) }
     parts.push(Piece { from: 0, to: DATA })
     parts.push(Piece { from: book.at, to: book.at + 2 * apart_by(book.len) })
     let met: Vec<u64> = [0, 0, 0, 0]
@@ -495,7 +495,7 @@ test "damage in a part is told, and what it began with is no matter for the way 
         if i % 5 > 0 { continue }
         let b = good.clone()
         b[i] = b[i] ^ [1u8, 128, 255][(i / 5) % 3]
-        std.sys.Fs.write("/p.clot", b)?
+        std.sys.Fs.write("/p.firn", b)?
         let a = told_by(try { told_in(l)? })
         if a == here || a == "$here and one is left" { met[0] += 1; if used.any({ p => p.from <= i && i < p.to }) { std.test.fail_msg("byte $i isn't told") } } else if a.starts_with("Error.Corrupt") || a == "damage" { met[1] += 1 } else { std.test.fail_msg("byte $i: $a") }
         let c = try { told_back(l)? } catch { std.sys.IoError { .. } => "io", e => { let x: Error = e; reasons(x) } }
@@ -504,7 +504,7 @@ test "damage in a part is told, and what it began with is no matter for the way 
     if met.any({ n => n < 50 }) { std.test.fail_msg("$met") }
     // And cut short anywhere.
     for n in 0..60u64 {
-        std.sys.Fs.write("/p.clot", good.slice(0, good.len() * n / 60))?
+        std.sys.Fs.write("/p.firn", good.slice(0, good.len() * n / 60))?
         let a = told_by(try { told_in(l)? })
         let c = try { told_back(l)? } catch { std.sys.IoError { .. } => "io", e => { let x: Error = e; reasons(x) } }
         if (a != here && !a.starts_with("Error.Corrupt") && a != "damage") || (c != there && !c.starts_with("Error.Corrupt")) { std.test.fail_msg("cut at $n of 60: $a\n$c") }
@@ -514,10 +514,10 @@ test "damage in a part is told, and what it began with is no matter for the way 
 test "a part that says what can't be is refused" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let l = Limits { inside: 8800, unpack: UNPACK }
     sent_out(l)?
-    let good = std.sys.Fs.read("/p.clot")?
+    let good = std.sys.Fs.read("/p.firn")?
     let (front, inner): (Option<Mark>, Option<Mark>) = (.None, .None)
     let at: u64 = 0
-    { let p = part_with("/p.clot", l)?; defer Db.close(move p); front = .Some(p.under[0].mark.clone()); inner = .Some(p.mark.clone()); at = p.parts[0].from }
+    { let p = part_with("/p.firn", l)?; defer Db.close(move p); front = .Some(p.under[0].mark.clone()); inner = .Some(p.mark.clone()); at = p.parts[0].from }
     let (.Some(f), .Some(m)) = (front, inner) else { return }
     let book = f.book ?? no_foot()
     let far = std.u64.MAX
@@ -543,7 +543,7 @@ test "a part that says what can't be is refused" { provide { std.sim.SimDisk, st
         for i in 0..head.len() { b[to + i] = head.byte(i) }
         // What only the front says is no matter for the way back.
         if more != "front" { b.append_move(std.bytes.of_str(more).view_of().to_vec()) }
-        std.sys.Fs.write("/p.clot", b)?
+        std.sys.Fs.write("/p.firn", b)?
         let c = try { told_back(l)? } catch { std.sys.IoError { path, .. } => path, e => { let x: Error = e; reasons(x) } }
         if (more == "front") != !c.starts_with("Error.") && !c.contains("not a part") { std.test.fail_msg("$n: $c") }
         let a = told_by(try { told_in(l)? })
@@ -557,7 +557,7 @@ test "a part can't make its session write over its log" { provide { std.sim.SimD
     sent_out(l)?
     let want = told_back(l)?
     {
-        let p = part_with("/p.clot", l)?
+        let p = part_with("/p.firn", l)?
         defer Db.close(move p)
         let at = p.mark.end + 8
         let j = std.bytes.of_str(foot_of(p.mark, p.at, p.top, p.schemas, p.runs, [Piece { from: DATA, to: p.mark.end }], p.reach, .None))
@@ -570,22 +570,22 @@ test "a part can't make its session write over its log" { provide { std.sim.SimD
 
 /// `kind`: cut a part, or take one back. Both in another folder than what tells that it was done, whose own flush would help.
 priv fn part_step(kind: u64, l: Limits) needs { std.sys.Fs } fails { Error } {
-    if kind == 1 { take_with(["/m.clot"], "/p.clot", "/d/s.clot", l)?; return }
-    let db = start("/m.clot", false, l)?
+    if kind == 1 { take_with(["/m.firn"], "/p.firn", "/d/s.firn", l)?; return }
+    let db = start("/m.firn", false, l)?
     defer Db.close(move db)
-    db.copy_out([1, 3], "/d/q.clot", .All)?
+    db.copy_out([1, 3], "/d/q.firn", .All)?
 }
 
 priv fn part_verify(kind: u64, l: Limits) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let acked = std.sys.Fs.exists(ACK)?
     for again in [false, true] {
-        if again && !std.sys.Fs.exists(if kind == 1 { "/d/s.clot" } else { "/d/q.clot" })? { part_step(kind, l)? }
-        { let db = start("/m.clot", false, l)?; defer Db.close(move db); if !db.verify()?.is_empty() || db.t() != 6 { return false } }
-        { let p = part_with("/p.clot", l)?; defer Db.close(move p); if !p.verify()?.is_empty() || p.now().get(3, "task/percent")? != .Some(int(80)) { return false } }
-        let path = if kind == 1 { "/d/s.clot" } else { "/d/q.clot" }
+        if again && !std.sys.Fs.exists(if kind == 1 { "/d/s.firn" } else { "/d/q.firn" })? { part_step(kind, l)? }
+        { let db = start("/m.firn", false, l)?; defer Db.close(move db); if !db.verify()?.is_empty() || db.t() != 6 { return false } }
+        { let p = part_with("/p.firn", l)?; defer Db.close(move p); if !p.verify()?.is_empty() || p.now().get(3, "task/percent")? != .Some(int(80)) { return false } }
+        let path = if kind == 1 { "/d/s.firn" } else { "/d/q.firn" }
         if !std.sys.Fs.exists(path)? { if acked || again { return false }; continue }
         // It is whole as soon as it has its name.
-        let x = if kind == 1 { session_with(["/m.clot"], path, .Open, l)? } else { part_with(path, l)? }
+        let x = if kind == 1 { session_with(["/m.firn"], path, .Open, l)? } else { part_with(path, l)? }
         defer Db.close(move x)
         if !x.verify()?.is_empty() || x.now().get(3, "task/percent")? != .Some(int(if kind == 1 { 80 } else { 30 })) { return false }
     }
@@ -604,9 +604,9 @@ test "a power cut while a part is copied out or comes back leaves nothing half d
 
 test "a part can come from a session, and goes back to that" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     office()?
-    for name in ["/s.clot", "#a"] {
-        let path = "/p${name.len()}.clot"
-        let s = Db.start_session(["/m.clot"], name)?
+    for name in ["/s.firn", "#a"] {
+        let path = "/p${name.len()}.firn"
+        let s = Db.start_session(["/m.firn"], name)?
         defer Db.close(move s)
         let _ = s.transact([add(3, "task/percent", int(45)), add(6, "user/name", text("Zoe"))])?
         s.copy_out([3, 6], path, .From { t: 5 })?
@@ -617,8 +617,8 @@ test "a part can come from a session, and goes back to that" { provide { std.sim
             let _ = p.transact([add(3, "task/percent", int(55)), add(7, "task/percent", int(5))])?
             assert p.verify()?.is_empty()
         }
-        Db.take_back(["/m.clot", name.clone()], path, "/back")?
-        let x = Db.open_session(["/m.clot", name.clone()], "/back")?
+        Db.take_back(["/m.firn", name.clone()], path, "/back")?
+        let x = Db.open_session(["/m.firn", name.clone()], "/back")?
         defer Db.close(move x)
         assert x.now().get(3, "task/percent")? == .Some(int(55)) && x.now().get(1, "user/name")? == .Some(text("Ana")) && x.verify()?.is_empty()
         std.sys.Fs.remove("/back")?

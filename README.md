@@ -1,4 +1,4 @@
-# clot
+# firnDB
 
 An immutable fact database in one file, written in Blood. Like Datomic, it keeps every fact that was ever true and
 can show the database as it was at any transaction, and answers Datalog queries. Unlike Datomic, the rules of the data are in the file, and no
@@ -7,15 +7,15 @@ commit can skip them.
 **This is a first version, on a pre-alpha language. Don't keep the only copy of anything in it.**
 
 ```rust
-fn tour() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    let db = clot.Db.create("team.clot")?          // `open` never makes a file
-    defer clot.Db.close(move db)
+fn tour() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    let db = firn.Db.create("team.firn")?          // `open` never makes a file
+    defer firn.Db.close(move db)
     let _ = db.declare([
-        clot.Attr { name: "user/email", kind: .Text, unique: true, rules: [.Length { min: 3, max: 254 }, .Needs { attr: "user/name" }] },
-        clot.Attr { name: "user/name", kind: .Text },
-        clot.Attr { name: "user/boss", kind: .Ref },
-        clot.Attr { name: "task/owner", kind: .Ref, rules: [.Target { attr: "user/email" }] },
-        clot.Attr { name: "task/percent", kind: .Int, rules: [.Range { min: 0, max: 100 }] },
+        firn.Attr { name: "user/email", kind: .Text, unique: true, rules: [.Length { min: 3, max: 254 }, .Needs { attr: "user/name" }] },
+        firn.Attr { name: "user/name", kind: .Text },
+        firn.Attr { name: "user/boss", kind: .Ref },
+        firn.Attr { name: "task/owner", kind: .Ref, rules: [.Target { attr: "user/email" }] },
+        firn.Attr { name: "task/percent", kind: .Int, rules: [.Range { min: 0, max: 100 }] },
     ])?
     let ana = db.fresh()
     let t = db.transact([
@@ -35,36 +35,36 @@ fn tour() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 ## In a terminal
 
 ```sh
-blood build clot_cli.main --release -o ~/.local/bin/clot      # any folder that is in your PATH
-clot create team.clot
-clot declare team.clot '[{:name :user/name, :kind :text, :unique true}
+blood build firn_cli.main --release -o ~/.local/bin/firn      # any folder that is in your PATH
+firn create team.firn
+firn declare team.firn '[{:name :user/name, :kind :text, :unique true}
                          {:name :task/owner, :kind :ref}
                          {:name :task/percent, :kind :int, :rules [[:range 0 100]]}]'
-clot add team.clot '[{:db/id "ana", :user/name "Ana"} {:db/id "job", :task/owner "ana", :task/percent 40}]'
-clot query team.clot '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
-clot show team.clot 2 --as-of 2026-12-25
-clot backup team.clot copy.clot                               # also while others write
-clot changes team.clot --after 1
+firn add team.firn '[{:db/id "ana", :user/name "Ana"} {:db/id "job", :task/owner "ana", :task/percent 40}]'
+firn query team.firn '[:find ?t ?n :where [?t :task/owner ?u] [?u :user/name ?n]]'
+firn show team.firn 2 --as-of 2026-12-25
+firn backup team.firn copy.firn                               # also while others write
+firn changes team.firn --after 1
 ```
 
-`clot --help` has all commands, for [sessions](#sessions) and [parts](#taking-a-part-along) too.
+`firn --help` has all commands, for [sessions](#sessions) and [parts](#taking-a-part-along) too.
 
 - **Changes** are in the notation of Datomic: `[:db/add e :attr value]`, `[:db/retract e :attr value]`, `[:db/retract e :attr]` for all its values, `[:db/retractEntity e]`, or a map. `e` is
   a number, `[:user/name "Ana"]` with a unique attribute, or a text, which is the name of a new entity in this one text. All of it is saved, or nothing. What `show` gives can be changed and added again.
-- **`declare` replaces all rules of an attribute that is there.** `clot schema` shows what there is, in the text that `declare` takes.
+- **`declare` replaces all rules of an attribute that is there.** `firn schema` shows what there is, in the text that `declare` takes.
 - **For programs**: `--json` for one line of JSON, also for errors. The exit code is 0, 1 if it was refused or failed, and 2 if the command makes no sense. Decimals, times, uuids and bytes are texts in JSON.
 - A text can also be the name of a file, or `-` for standard input. An input of a query is EDN: `"Ana"`, `5`, `{:db/id 7}` for an entity, and `@rules.edn` for `%`.
-- A session needs `--on team.clot` whenever it is used by itself. What it read and nothing was saved after yet is in `monday.clot.asked` beside it, so that a preview can tell what is outdated.
+- A session needs `--on team.firn` whenever it is used by itself. What it read and nothing was saved after yet is in `monday.firn.asked` beside it, so that a preview can tell what is outdated.
 - If another command has the file, a command waits for up to 5 seconds.
 
-In Blood the same texts are read by `db.read_changes(text)?`, `clot.read_attrs(text)?` and `clot.Cell.read(text)?`.
+In Blood the same texts are read by `db.read_changes(text)?`, `firn.read_attrs(text)?` and `firn.Cell.read(text)?`.
 
 ## Correct data
 
 A refinement type such as Blood's `type Percent = u64 where self <= 100` protects one program. A database file
 outlives the program, and others write to it. So here a refinement is **data in the file** (`Rule`).
 
-| | Datomic | clot |
+| | Datomic | firnDB |
 |---|---|---|
 | Rule for one value | `:db.attr/preds`, a function that must be installed in the transactor | In the file |
 | Rule for a whole entity | `:db/ensure`, only where [a transaction asks for it](https://ask.datomic.com/index.php/681/why-does-db-ensure-appear-as-an-attribute-in-my-entities) | Every commit |
@@ -81,24 +81,24 @@ breaks uniqueness.
 Money and times have kinds of their own:
 
 ```rust
-fn priced(mut db: clot.Db, e: u64) needs { std.sys.Clock, std.sys.Fs } fails { clot.Error, std.Malformed, std.Overflow } {
-    let zero = clot.Decimal.new(0, 0)?
+fn priced(mut db: firn.Db, e: u64) needs { std.sys.Clock, std.sys.Fs } fails { firn.Error, std.Malformed, std.Overflow } {
+    let zero = firn.Decimal.new(0, 0)?
     let _ = db.declare([
-        clot.Attr { name: "item/price", kind: .Decimal, rules: [.Between { min: .Some(.Decimal { d: zero }), max: .None }] },
-        clot.Attr { name: "item/from", kind: .Instant, rules: [.AtMost { attr: "item/until" }] },
-        clot.Attr { name: "item/until", kind: .Instant },
+        firn.Attr { name: "item/price", kind: .Decimal, rules: [.Between { min: .Some(.Decimal { d: zero }), max: .None }] },
+        firn.Attr { name: "item/from", kind: .Instant, rules: [.AtMost { attr: "item/until" }] },
+        firn.Attr { name: "item/until", kind: .Instant },
     ])?
-    let _ = db.transact([.Add { e, attr: "item/price", v: .Decimal { d: clot.Decimal.parse("12.50")? } }])?
+    let _ = db.transact([.Add { e, attr: "item/price", v: .Decimal { d: firn.Decimal.parse("12.50")? } }])?
 }
 ```
 
 - A **decimal** is exact: 64 bits of digits, at most 18 of them after the point. 1.50 and 1.5 are one value. What doesn't
   fit is an error, never rounded.
 - An **instant** is a number of milliseconds since 1970 in UTC.
-- `Between` is the `Range` for both, and `AtMost` works for both. A version of clot from before them refuses a file
+- `Between` is the `Range` for both, and `AtMost` works for both. A version of firnDB from before them refuses a file
   that has them. Files from before open as they are.
-- A **uuid** (`.Uuid`, from `clot.Uuid.parse("...")?`) can be unique, and is in the order of its text. **Bytes** (`.Bytes`,
-  from `clot.Bytes.new(b)`) are for small things such as hashes: each byte takes two characters in the log and in each index.
+- A **uuid** (`.Uuid`, from `firn.Uuid.parse("...")?`) can be unique, and is in the order of its text. **Bytes** (`.Bytes`,
+  from `firn.Bytes.new(b)`) are for small things such as hashes: each byte takes two characters in the log and in each index.
   `Length` counts bytes. The other rules with an order are for neither, and older versions refuse a file that has them.
 
 ### Rules over several facts
@@ -106,26 +106,26 @@ fn priced(mut db: clot.Db, e: u64) needs { std.sys.Clock, std.sys.Fs } fails { c
 A ledger where a transfer gives what it takes, and no account falls below zero:
 
 ```rust
-fn ledger() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Error, std.Malformed, std.Overflow } {
-    let db = clot.Db.create("ledger.clot")?
-    defer clot.Db.close(move db)
-    let zero: clot.Value = .Decimal { d: clot.Decimal.parse("0")? }
-    let ten: clot.Value = .Decimal { d: clot.Decimal.parse("10")? }
-    let less: clot.Value = .Decimal { d: clot.Decimal.parse("-10")? }
+fn ledger() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { firn.Error, std.Malformed, std.Overflow } {
+    let db = firn.Db.create("ledger.firn")?
+    defer firn.Db.close(move db)
+    let zero: firn.Value = .Decimal { d: firn.Decimal.parse("0")? }
+    let ten: firn.Value = .Decimal { d: firn.Decimal.parse("10")? }
+    let less: firn.Value = .Decimal { d: firn.Decimal.parse("-10")? }
     let _ = db.declare([
         // Exactly what the entries of the account add up to.
-        clot.Attr { name: "account/balance", kind: .Decimal, rules: [.Total { of: "entry/amount", by: "entry/account" }] },
+        firn.Attr { name: "account/balance", kind: .Decimal, rules: [.Total { of: "entry/amount", by: "entry/account" }] },
         // Who has a floor of 0 is never below it. The bank has none.
-        clot.Attr { name: "account/floor", kind: .Decimal, rules: [.AtMost { attr: "account/balance" }] },
+        firn.Attr { name: "account/floor", kind: .Decimal, rules: [.AtMost { attr: "account/balance" }] },
         // The entries of a transfer add up to 0, and there are two or more.
-        clot.Attr { name: "transfer/sum", kind: .Decimal, rules: [
+        firn.Attr { name: "transfer/sum", kind: .Decimal, rules: [
             .Total { of: "entry/amount", by: "entry/transfer" },
             .Between { min: .Some(zero.clone()), max: .Some(zero.clone()) },
             .Count { by: "entry/transfer", min: 2, max: .None },
         ] },
-        clot.Attr { name: "entry/amount", kind: .Decimal, rules: [.Needs { attr: "entry/account" }, .Needs { attr: "entry/transfer" }] },
-        clot.Attr { name: "entry/account", kind: .Ref, rules: [.Target { attr: "account/balance" }] },
-        clot.Attr { name: "entry/transfer", kind: .Ref, rules: [.Target { attr: "transfer/sum" }] },
+        firn.Attr { name: "entry/amount", kind: .Decimal, rules: [.Needs { attr: "entry/account" }, .Needs { attr: "entry/transfer" }] },
+        firn.Attr { name: "entry/account", kind: .Ref, rules: [.Target { attr: "account/balance" }] },
+        firn.Attr { name: "entry/transfer", kind: .Ref, rules: [.Target { attr: "transfer/sum" }] },
     ])?
     let (bank, ana, pay, out, into): (u64, u64, u64, u64, u64) = (1, 2, 3, 4, 5)
     let _ = db.transact([
@@ -133,7 +133,7 @@ fn ledger() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Erro
         .Add { e: ana, attr: "account/balance", v: zero.clone() },
         .Add { e: ana, attr: "account/floor", v: zero.clone() },
     ])?
-    let one_side: Vec<clot.Op> = [
+    let one_side: Vec<firn.Op> = [
         .Add { e: pay, attr: "transfer/sum", v: zero.clone() },
         .Add { e: out, attr: "entry/transfer", v: .Ref { e: pay } },
         .Add { e: out, attr: "entry/account", v: .Ref { e: bank } },
@@ -144,7 +144,7 @@ fn ledger() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Erro
         // Refused, with nothing written:
         //   entity 3, transfer/sum: breaks Count: at least 2 must point here with entry/transfer, and 1 does
         //   entity 3, transfer/sum: 0 breaks Total: entry/amount of all that point here with entry/transfer adds up to -10
-        clot.Error.Rejected { broken } => for b in broken { std.sys.Stdio.eprintln("entity ${b.e}, ${b.attr}: ${b.why}") },
+        firn.Error.Rejected { broken } => for b in broken { std.sys.Stdio.eprintln("entity ${b.e}, ${b.attr}: ${b.why}") },
         e => fail e,
     }
     one_side.append_move([
@@ -162,13 +162,13 @@ fn ledger() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Erro
 | `Total { of, by }` | The value is what `of` adds up to for all who point here with `by`, and 0 if there are none | What it changes, and one total for each entity that this moves. A million old entries cost nothing | All that point to each entity with the total, a lookup for each |
 | `Count { by, min, max }` | From `min` to `max` entities point here with `by` | For each entity whose pointers changed, `min` of them, or one more than `max` if it is given | The same, for all with the attribute |
 
-- **You write the total, and clot refuses a wrong one.** Compute it from `db.now()`. It is a fact, so it can be read at once, has a past, and other rules
+- **You write the total, and firnDB refuses a wrong one.** Compute it from `db.now()`. It is a fact, so it can be read at once, has a past, and other rules
   can use it: `Range`, `Between` and `AtMost` make limits of it, and two `Total` on one value say that two sums are the same.
 - **`by` must have the rule `Target` for the total,** and `declare` says so. Else somebody could point to an entity without a total, which nobody would check.
 - An entity that points nowhere, or has no `of`, adds nothing. Use `Needs` if that is a mistake, as for `entry/amount` above.
 - Sums are exact and have no largest number on the way. If the result doesn't fit a value, no value can be right, and the change is refused.
 - That a project has at least one owner is `Needs { attr: "project/owner" }` if the project points to its owners, and `Count` if they point to it.
-- A version of clot from before these rules refuses a file that has them.
+- A version of firnDB from before these rules refuses a file that has them.
 
 ## Queries
 
@@ -176,7 +176,7 @@ Datalog, in the notation of [Datomic](https://docs.datomic.com/query/query-data-
 [Datahike](https://github.com/replikativ/datahike). `q` returns a `Cell`: nil, a value, a list or a map.
 
 ```rust
-fn questions(db: clot.Db) needs { std.sys.Fs } fails { clot.Error } {
+fn questions(db: firn.Db) needs { std.sys.Fs } fails { firn.Error } {
     let s = db.now()
     // Who has a task that is more than half done?
     let _names = s.q("[:find [?n ...] :in $ ?min :where [?t :task/percent ?p] [(> ?p ?min)] [?t :task/owner ?u] [?u :user/name ?n]]", [.Int { n: 50 }])?   // ["Ana"]
@@ -186,7 +186,7 @@ fn questions(db: clot.Db) needs { std.sys.Fs } fails { clot.Error } {
     let up = "[[(up ?a ?b) [?a :user/boss ?b]] [(up ?a ?b) [?a :user/boss ?c] (up ?c ?b)]]"
     let _above = s.q("[:find [?b ...] :in $ % ?a :where (up ?a ?b)]", [.Text { s: up }, .Ref { e: 3 }])?
     // Your own rows as a second source, matched by position.
-    let cities: clot.Cell = .List { items: [.List { items: [.Text { s: "Ana" }, .Text { s: "Rome" }] }] }
+    let cities: firn.Cell = .List { items: [.List { items: [.Text { s: "Ana" }, .Text { s: "Rome" }] }] }
     let _where = s.q("[:find ?e ?city :in $ $$cities :where [?e :user/name ?n] [$$cities ?n ?city]]", [cities])?   // [[1 "Rome"]]
     // One entity as a map, and the tasks that point to it.
     let _ana = s.pull("[:user/name {:task/_owner [:task/percent]}]", 1)?   // {:user/name "Ana", :task/_owner [{:task/percent 90}]}
@@ -204,18 +204,18 @@ fn questions(db: clot.Db) needs { std.sys.Fs } fails { clot.Error } {
 | `:find` | `?x ?y`, `[?x ...]`, `[?x ?y]`, `?x .`, `(pull ?e [...])`, `count count-distinct sum min max avg median variance stddev distinct`, `(min n ?x)`, `(max n ?x)`, `(rand ?x)`, `(rand n ?x)`, `(sample n ?x)` |
 | Other parts | `:in` with `$`, `$name`, `%`, values, `[?x ...]`, `[?x ?y]`, `[[?x ?y]]` and pull patterns; `:with`, `:keys`, `:strs`, `:syms`, `:order-by`, `:offset`, `:limit`, `:max-rows`, `:seed` |
 | Pull | `*`, `:db/id`, `:a/_b` (backwards), nesting, `...` or a number for recursion, `:as`, `:default`, `:limit`, `:xform` |
-| Time | `now()`, `as_of(t)`, `since(t)`, `history()`. `clot.q` asks several at once, and rows without a database |
+| Time | `now()`, `as_of(t)`, `since(t)`, `history()`. `firn.q` asks several at once, and rows without a database |
 
 Inputs never become query text, so an input can't change the query. In a Blood string, write `$$name` for `$name`.
 
 `now()`, `as_of(t)`, `since(t)` and `history()` are views. They copy nothing and cost nothing to make, however old `t` is. The
 compiler refuses to change the database while one is still used: keep `db.t()`, and ask for `as_of` of it afterwards.
 
-A read needs the disk and can fail, so each one has `needs { std.sys.Fs } fails { clot.Error }`: a read that fails is an error
+A read needs the disk and can fail, so each one has `needs { std.sys.Fs } fails { firn.Error }`: a read that fails is an error
 and never an empty answer, and the next one can work. `db.tx(t)` is what one transaction changed, read from its place in the file.
 
 ```rust
-fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+fn change(mut db: firn.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
     let t = db.t()
     let _ = db.transact([.Add { e, attr: "task/percent", v: .Int { n: 95 } }])?
     db.as_of(t).get(e, "task/percent")? == db.now().get(e, "task/percent")?   // false, if it was not 95 before
@@ -225,14 +225,14 @@ fn change(mut db: clot.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
 ### Functions of your own
 
 ```rust
-fn fifth(xs: [clot.Cell]) -> std.Result<clot.Cell, str> {
+fn fifth(xs: [firn.Cell]) -> std.Result<firn.Cell, str> {
     if xs.len != 1 { return .Err { error: "takes one number" } }
     let .Int { n } = xs[0] else { return .Err { error: "takes a whole number, and got ${xs[0]}" } }
     .Ok { value: .Int { n: n / 5 } }
 }
 
-fn fifths(s: clot.State) -> clot.Cell needs { std.sys.Fs } fails { clot.Error } {
-    let mine: Vec<clot.Func> = [clot.Func { name: "fifth", run: fifth }]
+fn fifths(s: firn.State) -> firn.Cell needs { std.sys.Fs } fails { firn.Error } {
+    let mine: Vec<firn.Func> = [firn.Func { name: "fifth", run: fifth }]
     let _one = s.pull("[[:task/percent :xform fifth]]", 1, mine)?
     s.q("[:find ?t ?v :where [?t :task/percent ?p] [(fifth ?p) ?v]]", [], mine)?
 }
@@ -240,15 +240,15 @@ fn fifths(s: clot.State) -> clot.Cell needs { std.sys.Fs } fails { clot.Error } 
 
 It gives a value, or `.Nil`, which drops the row, or says why it can't, which is an error with the line of the call. As a test,
 `[(big? ?p)]`, it must give true or false. The same arguments must always give the same: how often it is called isn't fixed.
-Each call counts for `:max-rows`, but one call that never ends isn't stopped. The names of clot's own functions are taken.
+Each call counts for `:max-rows`, but one call that never ends isn't stopped. The names of firnDB's own functions are taken.
 Blood 0.0.23 has no functions with captures in a struct, so what it needs has to be an argument: `(tax ?price ?rate)`.
 `:xform` gets the whole value: a list for an attribute with many, a map for a nested pull, and isn't called without a value.
 
 ### Searching for words
 
 ```rust
-fn search(mut db: clot.Db) -> clot.Cell needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    let _ = db.declare([clot.Attr { name: "note/text", kind: .Text, fulltext: true }])?
+fn search(mut db: firn.Db) -> firn.Cell needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    let _ = db.declare([firn.Attr { name: "note/text", kind: .Text, fulltext: true }])?
     let _ = db.transact([
         .Add { e: 1, attr: "note/text", v: .Text { s: "Invoice for tea" } },
         .Add { e: 2, attr: "note/text", v: .Text { s: "The invoice of May, and the invoice of June" } },
@@ -270,13 +270,13 @@ fn search(mut db: clot.Db) -> clot.Cell needs { std.sys.Clock, std.sys.Fs } fail
   asked. So 1.0 for one word is a text that is only that word. It depends on nothing but the text and the question: not on other texts, so a rare word doesn't count more than a
   common one. Equal scores come in the order of the rows.
 - **The flag can come later.** `declare` then writes the words of all texts that are there, in the same little memory. It can't be taken
-  back, and a file of format 1 can't have it. An older version of clot refuses a file with such an attribute, and
+  back, and a file of format 1 can't have it. An older version of firnDB refuses a file with such an attribute, and
   calls it damaged, since it doesn't know better.
 - The words are in the index by attribute, behind the facts, so what is said below about runs, crashes, `verify` and `reindex` is true for them too.
 
 **What is stricter than in Datomic**
 
-| | Datomic | clot |
+| | Datomic | firnDB |
 |---|---|---|
 | A value of the wrong kind | An empty answer, or in a `not` every row | An error with its line, also through rules, inputs and results of functions. A misspelt attribute too |
 | A transaction number used as an entity | Fits | An error |
@@ -325,7 +325,7 @@ fn search(mut db: clot.Db) -> clot.Cell needs { std.sys.Clock, std.sys.Fs } fail
 - Aggregates see each different row once: use `:with ?e` to add up the ages of people of the same age.
 - `pull`, `get-else`, `missing?` and `[:user/email "..."]` need one value for each attribute, so on `history()` they
   are errors. On `since(t)`, `[:user/email "..."]` finds only an email that was recorded after `t`.
-- In `s.q` the first `$` name is the database, and each other one takes a list of rows from the inputs. In `clot.q`
+- In `s.q` the first `$` name is the database, and each other one takes a list of rows from the inputs. In `firn.q`
   a source is `.Now`, `.Past` or `.Rows`. A pattern can be shorter than the rows, but not longer than any of them.
 - If all rows have one kind in a place, a value of another kind there is an error. Otherwise it matches by value, so
   there the number 5 is not entity 5. A list without rows matches nothing, whatever is asked.
@@ -360,7 +360,7 @@ in the file, each checked when it came from there. What is true now is apart fro
   who reads it, since each block of a run and each frame has its hash: never a wrong answer. But nobody hears of it until then.
 - **`db.verify()` reads the whole file** and lists what is wrong and where: each damaged mark, transaction and block, and each
   difference between the log and the runs, or byte that belongs to nothing or to two things, which would be a mistake of
-  clot. It changes nothing. Run it before you throw an
+  firnDB. It changes nothing. Run it before you throw an
   older backup away: that the file opens is not enough. What is free is not checked, since nobody reads it.
 - **`Db.reindex(path)` repairs runs.** It makes all of them again from the log, for a file that doesn't open because its list of
   runs is damaged, or where `verify` found damage in a run. Facts and `root()` stay the same, and after a crash it can be done
@@ -368,20 +368,20 @@ in the file, each checked when it came from there. What is true now is apart fro
   runs stay until the new ones are whole, so the file can grow. Then their space is free.
 
 ```rust
-fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
+fn check_file(path: str) -> bool needs { std.sys.Fs } fails { firn.Error } {
     let sound = try {
-        let db = clot.Db.open(path)?
-        defer clot.Db.close(move db)
+        let db = firn.Db.open(path)?
+        defer firn.Db.close(move db)
         db.verify()?.is_empty()          // else a list of `Damage { at, why }`
-    } catch { clot.Error.Corrupt { .. } => false, e => fail e }
-    if !sound { clot.Db.reindex(path)? } // fails with `Corrupt` if only a backup can help
+    } catch { firn.Error.Corrupt { .. } => false, e => fail e }
+    if !sound { firn.Db.reindex(path)? } // fails with `Corrupt` if only a backup can help
     sound
 }
 ```
 
-- **`Db.backup("team.clot", "copy.clot")` copies the file while others write it**, in this program or another one. It takes no lock and nobody waits. The copy has
+- **`Db.backup("team.firn", "copy.firn")` copies the file while others write it**, in this program or another one. It takes no lock and nobody waits. The copy has
   all history up to one transaction, the same `root()`, and the sessions inside. It is read and checked as `verify` does before it gets its name, so
-  `copy.clot` is a whole one or isn't there. If an index of the original is damaged, the copy has a new one, and `mended` says so. If a transaction is, it fails, as
+  `copy.firn` is a whole one or isn't there. If an index of the original is damaged, the copy has a new one, and `mended` says so. If a transaction is, it fails, as
   it does if the file doesn't open: then `reindex` comes first. A session in its own file is copied by itself: give what it began on as the third argument. A part has no
   history to check against, so copy its file while nobody has it open. Don't copy a database with `cp` while somebody writes.
 - **Each frame has the BLAKE3 hash of the one before.** `db.root()` stands for the whole history. By default SQLite
@@ -395,7 +395,7 @@ fn check_file(path: str) -> bool needs { std.sys.Fs } fails { clot.Error } {
 
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk
 ([how they do it](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)). What can't be had in one file is
-their repair from other replicas: clot **finds** damage, and mends only what it can make again from the log. Keep backups.
+their repair from other replicas: firnDB **finds** damage, and mends only what it can make again from the log. Keep backups.
 
 ## What changed since
 
@@ -403,8 +403,8 @@ their repair from other replicas: clot **finds** damage, and mends only what it 
 database can stay in step without asking for everything again. `Db.changes_in(path, after)` does the same for a file that somebody else is writing, without a lock.
 
 ```rust
-fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
-    for c in clot.Db.changes_in(path, t, root)? {
+fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
+    for c in firn.Db.changes_in(path, t, root)? {
         for x in c.changes { std.sys.Stdio.eprintln("${if x.add { "+" } else { "-" }} ${x.e} ${x.attr}") }
         t = c.t         // keep both together with what you made of it
         root = c.root.clone()
@@ -418,7 +418,7 @@ fn follow(path: str, mut t: u64, mut root: str) needs { std.sys.Fs, std.sys.Stdi
   error, and you begin again from 0. Without it you hear of it only if there are fewer transactions.
 - It gives at most 1,000 transactions at a time, or as many as the last argument says. An empty list: that is all for now.
 - What was merged from a session comes as one transaction. A session gives those of the database below it first, and then its own. A part has no history to give.
-- In a terminal: `clot changes team.clot --after 500`. It ends with a line `next 512:9f…`, for `--after` the next time. `--wait 30` waits up to 30 seconds if there is nothing new.
+- In a terminal: `firn changes team.firn --after 500`. It ends with a line `next 512:9f…`, for `--after` the next time. `--wait 30` waits up to 30 seconds if there is nothing new.
 
 ## Tests
 
@@ -438,7 +438,7 @@ changed since, and answers every query, also about the past. Nothing is copied: 
 
 | | Inside the file | In a file of its own |
 |---|---|---|
-| Name | `"#monday"` | `"monday.clot"` |
+| Name | `"#monday"` | `"monday.firn"` |
 | Who can write | One handle for the whole file, so all take turns | Each session on its own, at the same time as the main database |
 | What to carry around | One file | That one, and those it began on |
 | For | Most work | Many that write at once |
@@ -446,20 +446,20 @@ changed since, and answers every query, also about the past. Nothing is copied: 
 Begin inside, and move a session out when it gets in the way of others. Nothing else changes: all else below holds for both.
 
 ```rust
-fn inside() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
+fn inside() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
     {
-        let s = clot.Db.start_session(["team.clot"], "#monday")?   // later `open_session`
-        defer clot.Db.close(move s)
+        let s = firn.Db.start_session(["team.firn"], "#monday")?   // later `open_session`
+        defer firn.Db.close(move s)
         let _ = s.transact([.Add { e: 1, attr: "user/name", v: .Text { s: "Anna" } }])?
         let plan = s.preview_land()?                 // it has the database with it
         for c in mut plan.clashes { c.pick = .Some(.Session) }
         let _ = s.land(plan)?
     }
-    let db = clot.Db.open("team.clot")?
-    defer clot.Db.close(move db)
+    let db = firn.Db.open("team.firn")?
+    defer firn.Db.close(move db)
     let _names = db.sessions()                       // each with the one that it began on
-    db.split_off("#monday", "monday.clot")?          // out of the file, with all its history
-    db.bring_in("monday.clot", "#monday")?           // and back
+    db.split_off("#monday", "monday.firn")?          // out of the file, with all its history
+    db.bring_in("monday.firn", "#monday")?           // and back
     db.drop_session("#monday")?                      // gone, with what wasn't merged
 }
 ```
@@ -467,13 +467,13 @@ fn inside() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 With a file of its own:
 
 ```rust
-fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    let s = clot.Db.start_session(["team.clot"], "monday.clot")?   // later `open_session`
-    defer clot.Db.close(move s)
+fn work() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    let s = firn.Db.start_session(["team.firn"], "monday.firn")?   // later `open_session`
+    defer firn.Db.close(move s)
     let _ = s.transact([.Add { e: 1, attr: "user/name", v: .Text { s: "Anna" } }])?
 
-    let db = clot.Db.open("team.clot")?
-    defer clot.Db.close(move db)
+    let db = firn.Db.open("team.firn")?
+    defer firn.Db.close(move db)
     let plan = db.preview(mut s)?                    // changes nothing
     for c in mut plan.clashes { c.pick = .Some(.Session) }   // each has `was`, `main`, `session`
     let t = db.merge(mut s, plan)?                   // one transaction, or nothing
@@ -502,18 +502,18 @@ fn work() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
 - **A session can `declare`.** A merge knows attributes by name. One that is new comes along, in the same transaction. If both sides changed one, that is
   in `plan.attr_clashes`, with a side to pick. If the kinds differ, only the main database's can stay: to keep the session's values,
   move them to another name there first. A stricter rule is checked on all facts of the main database.
-- **A session can begin on a session**: `start_session(["team.clot", "monday.clot"], "try.clot")`. Merge it into that one, and that one into the
+- **A session can begin on a session**: `start_session(["team.firn", "monday.firn"], "try.firn")`. Merge it into that one, and that one into the
   database. It needs all the files under it. If the one under it catches up, it goes on as it was, but has to catch up too before
   it can be merged. Each level adds some 3% to a lookup. Opening takes 35 ms
   for each level with 5,000 changes, since they are read from its log. Once a
   later commit has written them as a run, five levels open in some 10 ms.
-- **What is inside never needs what is outside.** One outside can begin on one inside: `start_session(["team.clot", "#monday"], "try.clot")`. Not the other way round. And
+- **What is inside never needs what is outside.** One outside can begin on one inside: `start_session(["team.firn", "#monday"], "try.firn")`. Not the other way round. And
   `#monday` can't go out, or be deleted, while another one inside is on it: the error names those. Merge them or move them out first.
 - **A copy of a session file is the same session.** Once one copy is merged, another with some of the same steps is refused, since its new
   entities would come twice. The one that was merged can go on and be merged again.
 - **A session inside can only reach its own part of the file.** It gets 64 KB at first, and twice as much when that is full. What a deleted one had is used again, but
   the file doesn't get shorter. If the power goes while one is moved, it is there, or here, or both: do it again and it ends well.
-- The file has another format number (6) while a session is inside, and older versions of clot refuse it. After the last one is out they read it again.
+- The file has another format number (6) while a session is inside, and older versions of firnDB refuse it. After the last one is out they read it again.
 - Others can write the main database while a session outside reads it. If they wrote over what a session was reading, the error is `Moved`:
   call `refresh`. No answer is ever wrong because of it.
 - Reads are as quick as in the main database. With 2 million facts, a merge of 5,000 changed values takes 0.07 s, as a plain transaction
@@ -527,31 +527,31 @@ A session needs what it began on. A part doesn't: it has some entities of the da
 where the database isn't. Later it comes back as a session, and is merged like any other.
 
 ```rust
-fn send() needs { std.sys.Fs } fails { clot.Error } {
-    let db = clot.Db.open("team.clot")?
-    defer clot.Db.close(move db)
-    db.copy_out([1, 3], "ana.clot")?                 // without the past. This changes nothing in `db`
-    // With all of it: `db.copy_out([1, 3], "ana.clot", .All)`. With what was true from Monday on: `.From { t: db.t_at(monday)? }`
+fn send() needs { std.sys.Fs } fails { firn.Error } {
+    let db = firn.Db.open("team.firn")?
+    defer firn.Db.close(move db)
+    db.copy_out([1, 3], "ana.firn")?                 // without the past. This changes nothing in `db`
+    // With all of it: `db.copy_out([1, 3], "ana.firn", .All)`. With what was true from Monday on: `.From { t: db.t_at(monday)? }`
 }
 
-fn away() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { clot.Error } {
-    let p = clot.Db.open_part("ana.clot")?           // no other file is needed
-    defer clot.Db.close(move p)
+fn away() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { firn.Error } {
+    let p = firn.Db.open_part("ana.firn")?           // no other file is needed
+    defer firn.Db.close(move p)
     let _ = p.transact([.Add { e: 3, attr: "task/percent", v: .Int { n: 90 } }])?
     try { let _ = p.now().get(2, "user/name")? } catch {
-        clot.Error.NotHere { e, attr, why } => std.sys.Stdio.eprintln("$e $attr: $why"),   // not "none": it doesn't know
+        firn.Error.NotHere { e, attr, why } => std.sys.Stdio.eprintln("$e $attr: $why"),   // not "none": it doesn't know
         e => fail e,
     }
     // Of all tasks it knows only some. `here` asks about those.
     let _mine = p.now().here().q("[:find ?t ?p :where [?t :task/percent ?p]]", [])?
 }
 
-fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
-    clot.Db.take_back(["team.clot"], "ana.clot", "back.clot")?
-    let s = clot.Db.open_session(["team.clot"], "back.clot")?
-    defer clot.Db.close(move s)
-    let db = clot.Db.open("team.clot")?
-    defer clot.Db.close(move db)
+fn home() needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    firn.Db.take_back(["team.firn"], "ana.firn", "back.firn")?
+    let s = firn.Db.open_session(["team.firn"], "back.firn")?
+    defer firn.Db.close(move s)
+    let db = firn.Db.open("team.firn")?
+    defer firn.Db.close(move db)
     let plan = db.preview(mut s)?
     for c in mut plan.clashes { c.pick = .Some(.Session) }
     let _ = db.merge(mut s, plan)?
@@ -601,13 +601,13 @@ fn home() needs { std.sys.Clock, std.sys.Fs } fails { clot.Error } {
   common word is added. A word in 600,000 titles takes 1 s to count, since each text is read. The best ten of those take 1 s and 8 MB.
 - A search reads all texts that an entity has or had under the attribute, not only those with the words.
 - Should a later version know more letters than this one, `reindex` makes the words again.
-- **You needn't put the lines of a query in a good order.** Before a query runs, clot estimates from a few blocks of the index how many facts each line has, and begins with
+- **You needn't put the lines of a query in a good order.** Before a query runs, firnDB estimates from a few blocks of the index how many facts each line has, and begins with
   the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
   0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query
   with an error, such as a division, keeps its place, and so do the lines that run before it: whether there is an error never depends on how many facts there are.
 - **A range reads only that part of the index**: `[?e :task/due ?d] [(< ?d ?until)]`, also with `<=`, `>`, `>=`, `=` and `starts-with?`. And `:order-by` with a `:limit`, `(max ?x)` or
   `(min ?x)` begins at the end of the index where the answer is, and stops when it has enough. With 300,000 entities the 10 last ones take 0.1 ms (95 ms if all are read), and 1% of a
   number's range 1 ms (64 ms). It works for whole numbers, instants and texts, in any order of the lines. Decimals aren't in the order of their size in the index, so all of them are read, as they
-  are for the first or last ones if a line can end the query with an error. If the rows that fit are rare, clot gives up after a while and goes the usual way.
+  are for the first or last ones if a line can end the query with an error. If the rows that fit are rare, firnDB gives up after a while and goes the usual way.
 - Nothing can be erased, which matters for personal data.
 - It can't tell if the whole file was replaced by an older copy. Compare `root()` with one kept elsewhere.
