@@ -80,7 +80,7 @@ db.drop_session("#monday")?                               // delete it</code></p
 
 <section class="band pale"><div class="in"><h2>What history says afterwards</h2>
 <p>Main shows one change, at the time of the merge. Behind it are the session’s own steps, as they were, with their times. A value that the session tried and dropped is in those steps, but main never says that it was true.</p>
-<p>The session can go on after a merge. The next merge brings in only what is new.</p>
+<p>The session can go on after a merge. The next merge brings in only what is new. An older copy of a session that was merged is refused, so nothing comes in twice.</p>
 <pre><code>let s = clot.Db.start_session(["team.clot"], "monday.clot")?
 let _ = s.transact([.Add { e: 1, attr: "city", v: .Text { s: "Rome" } }])?
 
@@ -116,9 +116,9 @@ db.tx(t)?                                     // .merged has the session’s ste
 <tr><td data-l="Database">Turso</td><td data-l="A branch is">A separate database</td><td data-l="Both changed">You merge by hand</td><td data-l="History">No link between the two</td></tr>
 </tbody></table></div></section>
 
-<section class="band pale"><div class="in"><h2>Speed</h2><p>Measured on one Mac with 2 million facts (68 MB) and a session that changed 5,000 values. Reading in the session costs the same as in main. Merging costs about what writing the same changes to main would, and the preview about twice that, because it tries everything first. The session takes 34 KB, and opening it took 7 to 17 ms.</p>
-<p>Inside the file or outside, reading, writing and merging take the same time. Splitting a session off took 23 ms, and bringing it back about 60 ms. To open a session inside, the main file is opened for writing too, which took about 0.1 s right after a merge.</p>
-<p>Catching up costs about as much as a merge. A session on a session reads almost as fast: with five on top of each other, looking up one value took 10% longer than with one. Each level adds about 35 ms to opening.</p>
+<section class="band pale"><div class="in"><h2>Speed</h2><p>Measured on one Mac with 2 million facts (68 MB) and a session that changed 5,000 values. Reading in the session costs the same as in main. Merging costs about what writing the same changes to main would, and the preview two to three times that, because it tries everything first. The session takes 34 KB, and opening it took 7 to 17 ms.</p>
+<p>Inside the file or outside, reading, writing and merging take the same time. Splitting a session off took 23 ms, and bringing it back about 50 ms. To open a session inside, the main file is opened for writing too, which took about 0.1 s right after a merge.</p>
+<p>Catching up costs about one and a half times as much as a merge. A session on a session reads almost as fast: with five on top of each other, looking up one value took 10% longer than with one. Each level adds about 35 ms to opening.</p>
 <div id="bars"></div></div></section>
 
 <section class="band"><div class="in"><div class="two"><div><h2>How it was tested</h2><ul>
@@ -156,7 +156,7 @@ function draw(){
 }
 document.addEventListener('change',()=>{pick='';draw()});
 out.addEventListener('click',e=>{const p=e.target.dataset.p;if(p){pick=p;draw();document.getElementById('b-'+p).focus()}});
-const B=[['Look up one value',[['Main',4.5,'4.5 µs'],['Session',4.5,'4.5 µs',1]]],['Find one entity by its id, with a query',[['Main',18,'18 µs'],['Session',18,'18 µs',1]]],['Count a million facts',[['Main',15,'15 ms'],['Session',16,'16 ms',1]]],['5,000 changes, spread over a million entities',[['Plain write to main',165,'165 ms'],['Merge',180,'180 ms',1],['Preview before it',330,'330 ms',1],['Catch up',213,'213 ms',1],['Preview before that',383,'383 ms',1]]]];
+const B=[['Look up one value',[['Main',4.5,'4.5 µs'],['Session',4.5,'4.5 µs',1]]],['Find one entity by its id, with a query',[['Main',18,'18 µs'],['Session',18,'18 µs',1]]],['Count a million facts',[['Main',10,'10 ms'],['Session',10,'10 ms',1]]],['5,000 changes, spread over a million entities',[['Plain write to main',57,'57 ms'],['Merge',66,'66 ms',1],['Preview before it',167,'167 ms',1],['Catch up',97,'97 ms',1],['Preview before that',244,'244 ms',1]]]];
 document.getElementById('bars').innerHTML=B.map(([g,rows])=>{const x=Math.max(...rows.map(r=>r[1]));return `<h3 style="margin-top:20px">${g}</h3>`+rows.map(([n,v,t,s])=>`<div class="bar"><span>${n}</span><i class="${s?'s':''}" style="width:${v/x*100}%"></i><span>${t}</span></div>`).join('')}).join('');
 draw();
 }</script></body></html>
