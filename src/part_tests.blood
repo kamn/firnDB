@@ -78,7 +78,7 @@ priv fn Score.is_same(mut c: Score, what: str, part: str, full: str, sure: bool 
 priv fn compare_all(mut t: std.Tape, part: Db, full: Db, mine: Vec<u64>, from: u64, top: u64, mut c: Score) needs { std.sys.Fs } fails { Error } {
     if part.t() != full.t() || part.root() != full.root() || part.fresh() != full.fresh() { fail refused("another t, root or fresh") }
     let cut = base_of(part.mark).t
-    let of = [text("ana@x"), text("bo@x"), text("cy@x"), text("ana"), text("open"), int(1), int(25), .Ref { e: 1 }, .Ref { e: 2 }, .Ref { e: 3 }, .Ref { e: 7 }, .Bool { b: true }, dec("1.5"), id(UUIDS[0]), hex(HEXES[2]), at(50)]
+    let of = [text(""), text("ana@x"), text("bo@x"), text("cy@x"), text("ana"), text("open"), int(1), int(25), .Ref { e: 1 }, .Ref { e: 2 }, .Ref { e: 3 }, .Ref { e: 7 }, .Bool { b: true }, dec("1.5"), id(UUIDS[0]), hex(HEXES[2]), at(50)]
     for n in 0..full.t() + 2 {
         for since in [false, true] {
             let (s, f) = if since { (part.since(n).s, full.since(n).s) } else { (part.as_of(n), full.as_of(n)) }
@@ -570,3 +570,26 @@ priv layer PartCuts(kind: u64, l: Limits): std.sim.CutSweepTarget needs { std.sy
 test "a power cut while a part is cut or comes back leaves nothing half done" {
     for kind in 0..2u64 { for l in [Limits { inside: 8800, unpack: UNPACK }, Limits { inside: 8800, unpack: UNPACK, ..tiny() }] { swept("part $kind", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, PartCuts(kind, l) } { std.sim.sim_fs_cut_sweep()? }) } }
 }
+
+test "a part can come from a session, and goes back to that" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    office()?
+    for name in ["/s.clot", "#a"] {
+        let path = "/p${name.len()}.clot"
+        let s = Db.start_session(["/m.clot"], name)?
+        defer Db.close(move s)
+        let _ = s.transact([add(3, "task/percent", int(45)), add(6, "user/name", text("Zoe"))])?
+        s.cut([3, 6], path, .From { t: 5 })?
+        {
+            let p = Db.open_part(path)?
+            defer Db.close(move p)
+            assert p.now().get(3, "task/percent")? == .Some(int(45)) && p.as_of(6).get(3, "task/percent")? == .Some(int(30)) && is_not_here(told_by(try { "${p.as_of(4).get(3, "task/percent")?}" })) && is_not_here(told_by(try { "${p.now().facts(1)?}" }))
+            let _ = p.transact([add(3, "task/percent", int(55)), add(7, "task/percent", int(5))])?
+            assert p.verify()?.is_empty()
+        }
+        Db.take_back(["/m.clot", name.clone()], path, "/back")?
+        let x = Db.open_session(["/m.clot", name.clone()], "/back")?
+        defer Db.close(move x)
+        assert x.now().get(3, "task/percent")? == .Some(int(55)) && x.now().get(1, "user/name")? == .Some(text("Ana")) && x.verify()?.is_empty()
+        std.sys.Fs.remove("/back")?
+    }
+} }
