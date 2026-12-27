@@ -84,6 +84,8 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
                 if t.pick(4) == 0 && caught_up(mut t, mut middle)? { n[4] += 1 }
                 if !middle.verify()?.is_empty() { return "damage in the middle: ${middle.verify()?}" }
             }
+            // The copy keeps nothing of what was asked, and the logs must be the same.
+            forget_asked(s)
             if t.pick(5) == 0 {
                 let x = [Attr { name: "user/name", kind: .Text, fulltext: true }, Attr { name: "mine/$round", kind: .Int }, Attr { name: "task/state", kind: .Text, many: true }, Attr { name: "user/name", kind: .Text, fulltext: true, rules: [.Length { min: 0, max: 3 }] }][t.pick(4)].clone()
                 let a = try { let _ = s.declare([x.clone()])?; "" } catch { e => reasons(e) }
@@ -93,6 +95,7 @@ priv fn like_a_copy(mut t: std.Tape, mut n: Vec<u64>) -> str needs { std.sys.Clo
             }
             let ops = some_ops(mut t)
             if last_list(file_of(s.under[0]))? != s.under[0].seen { n[3] += 1 }
+            forget_asked(s)
             let a = try { let _ = s.transact(ops)?; "" } catch { e => reasons(e) }
             let b = try { let _ = copy.transact(ops)?; "" } catch { e => reasons(e) }
             if a != b { return "said $a\n and not $b" }

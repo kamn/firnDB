@@ -161,6 +161,8 @@ priv fn work_on(mut t: std.Tape, mut part: Db, mut full: Db, mut met: Vec<u64>) 
         if !got.is_empty() { met[1] += 1; continue }
         if !want.is_empty() { met[2] += 1; continue }
         std.sys.Clock.Test.advance(std.time.nanos(t.pick(3) * 1_000_000))
+        // The whole keeps nothing of what was asked, and the logs must be the same.
+        forget_asked(part)
         let (x, y) = if attrs.is_empty() { (part.transact(ops)?, full.transact(ops)?) } else { (part.declare(attrs)?, full.declare(attrs)?) }
         if x != y { fail refused("t is $x and $y") }
         met[3] += 1

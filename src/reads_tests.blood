@@ -253,6 +253,9 @@ test "too many questions are kept as their attributes" { provide { std.sim.SimDi
     let _ = s.now().get(1, "name")?
     let _ = s.transact([add(2, "plan", text("on"))])?
     assert s.tx(s.t())? is .Some(x) && x.read is .Some(r) && r.all == [Read { e: .Some(1), attr: .Some("name") }]
+    // What a session checks for itself was not asked.
+    let _ = s.declare([Attr { name: "budget", kind: .Int, rules: [.Range { min: 0, max: 1000 }] }])?
+    assert s.tx(s.t())? is .Some(x) && x.read is .None
     // A database keeps none.
     let _ = db.now().get(1, "name")?
     let _ = db.transact([add(2, "tag", text("on"))])?

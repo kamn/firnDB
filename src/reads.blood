@@ -45,6 +45,8 @@ priv fn keep_asked(s: State, db: Db, by_entity: bool, prefix: str) {
     }
 }
 
+priv fn forget_asked(db: Db) { Mutex.with(db.noted) { n => n.keys = Set.new(); n.wide = false } }
+
 /// Only the attribute of `k`, or all if it has none.
 priv fn widened(k: str) -> str {
     let r = Reading { k, at: 1 }
