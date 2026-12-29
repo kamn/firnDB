@@ -460,7 +460,7 @@ priv fn goes_by_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body
     let calls = false
     for c in order.view_of()[at..order.len()] { if can_fail(p.rules, b.clauses[c]) { return false }; if b.clauses[c].step is .Call { .. } { calls = true } }
     // In which order such a rule is asked can count for the budget.
-    if calls && (p.rules.any { r => r.bodies.any { x => x.clauses.any { c => if c.step is .Call { rule, .. } { p.rules[rule].bodies.any { y => y.clauses.any { d => if d.step is .Call { rule: again, .. } { again == rule } else { false } } } } else { false } } } }) { return false }
+    if calls && again_in(p) { return false }
     if e.batch.live.is_empty() {
         for i in 0..order.len() {
             let after: Vec<bool> = Vec.filled(b.vars.len(), false)
@@ -783,4 +783,99 @@ priv fn land_columns(mut e: Engine, p: Program, b: Body, c: Cols, mut m: Meter) 
             i += 1
         }
     }
+}
+
+// ---- Many lookups in a rule ----
+
+/// Whether `cl` looks up facts by what each of `rows` has, and that is of the kind that the facts have.
+priv fn looks_up(dbs: Vec<view State>, cl: Clause, rows: Vec<Vec<Cell>>) -> bool {
+    let .Fact { src, e, attr: .Some(a), v, t, op, .. } = cl.step else { return false }
+    let s: view State = dbs[src]
+    if !cl.plain || !(op is .Any) || s.history || s.of is .Rows { .. } || is_told(s) || t is .Const { .. } { return false }
+    if e is .Var { .. } && v == e || (t is .Var { i } && (t == e || t == v || !(rows[0][i] is .Nil))) { return false }
+    let (who, what) = (value_in(rows[0], e).kind(), value_in(rows[0], v).kind())
+    if (who is .None && what is .None) || !(who is .None || who == .Some(.Ref)) || !(what is .None || what == .Some(s.attrs[a].kind)) { return false }
+    rows.all { r => value_in(r, e).kind() == who && value_in(r, v).kind() == what }
+}
+
+/// Takes `rows` through a step as `run_facts` does for each of them, but all in the order of the keys. True if there is a new answer.
+priv fn look_up_all(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, at: u64, rows: Vec<Vec<Cell>>, flows: bool, mut next: Vec<Vec<Cell>>, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
+    let plan: view Plan = p.plans[e.tables[table].plan]
+    let b: view Body = p.rules[plan.rule].bodies[body]
+    let order: view Vec<u64> = plan.orders[body]
+    let .Fact { src, e: who, attr: .Some(a), v: what, t: when, .. } = b.clauses[order[at]].step else { return false }
+    let s: view State = dbs[src]
+    let kind = s.attrs[a].kind
+    let (by_e, by_v) = (value_in(rows[0], who) is .Ref { .. }, !(value_in(rows[0], what) is .Nil))
+    let one = by_e && by_v && !(when is .Var { .. }) || (by_v && who is .Any || by_e && what is .Any) && !(when is .Var { .. })
+    let costs: u64 = if e.free { 0 } else { 1 }
+    let last = at + 1 == order.len()
+    let grew = false
+    // What is found has places of `values`, so none of these may be forgotten below.
+    e.batch.depth += 1
+    // Another body may have looked up the same for the same goals.
+    let id: Asked = Asked { wave: e.wave, src, a, who: head_of(b, rows[0], who), what: head_of(b, rows[0], what) }
+    let keeps = e.waves && table > 0 && at == 0 && !one && (!by_e || is_number_itself(kind)) && id.who != NOWHERE.to_u64() && id.what != NOWHERE.to_u64()
+    let found = if keeps && e.memo.id == .Some(id) { std.mem.replace(mut e.memo, no_memo()) } else { find_all(mut e, s, a, who, what, rows, one)? }
+    for i in 0..found.row.len() {
+        let r: view Vec<Cell> = rows[found.row[i]]
+        for j in found.from[i]..found.end[i] {
+            spend(mut m, costs)?
+            let row = r.to_owned()
+            if !by_e && who is .Var { i: k } { row[k] = .Ref { e: found.x[j] } }
+            if by_e && !by_v && what is .Var { i: k } { row[k] = cell_for(e.batch.values, kind, found.x[j]) }
+            if when is .Var { i: k } { row[k] = .Int { n: found.t[j].to_i64() } }
+            if last { if land_row(mut e, p, b, table, row, mut m)? { grew = true } } else { next.push(move row) }
+        }
+        if flows && !last && next.len() >= m.batch { run_rows(mut e, p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+    }
+    if keeps { found.id = .Some(id); e.memo = move found }
+    e.batch.depth -= 1
+    if e.batch.depth == 0 { forget_values(mut e, m.kept) }
+    grew
+}
+
+/// What a body looks up first: which wave of goals, and by which parts of the head.
+@derive(Copy, Eq)
+priv struct Asked { wave: u64, src: u64, a: u64, who: u64, what: u64 }
+
+/// What was found for each row: the place of the row, where its part of `x` and `t` begins and ends, and the entities or values there.
+priv struct Memo { id: Option<Asked>, row: Vec<u64>, from: Vec<u64>, end: Vec<u64>, x: Vec<u64>, t: Vec<u64> }
+
+priv fn no_memo() -> Memo { Memo { id: .None, row: [], from: [], end: [], x: [], t: [] } }
+
+/// The part of the head that gives `t` its value. One more than all if it has none, and NOWHERE for a constant.
+priv fn head_of(b: Body, row: Vec<Cell>, t: Term) -> u64 {
+    if value_in(row, t) is .Nil { return b.head.len() }
+    if t is .Var { i } { b.head.find_index({ h => h == i }) ?? NOWHERE.to_u64() } else { NOWHERE.to_u64() }
+}
+
+/// Finds the facts of `a` for each of `rows`, in the order of the keys. Rows with the same key share what it finds.
+priv fn find_all(mut e: Engine, s: State, a: u64, who: Term, what: Term, rows: Vec<Vec<Cell>>, one: bool) -> Memo needs { std.sys.Fs } fails { Error } {
+    let (by_e, by_v) = (value_in(rows[0], who) is .Ref { .. }, !(value_in(rows[0], what) is .Nil))
+    let f = finder(s, by_e, by_e && by_v)
+    let keys: Vec<(Vec<u8>, u64)> = []
+    for i in 0..rows.len() {
+        let k: Vec<u8> = []
+        if value_in(rows[i], who) is .Ref { e: x } { push_number(mut k, x) }
+        push_number(mut k, a)
+        if value_in(rows[i], what).value() is .Some(x) { push_value(mut k, x) }
+        keys.push((k, i))
+    }
+    keys.sort()
+    let out = no_memo()
+    let from: u64 = 0
+    for i in 0..keys.len() {
+        if i == 0 || keys[i].0 != keys[i - 1].0 {
+            from = out.x.len()
+            f.want = keys[i].0.clone()
+            f.begin()
+            let ent = if value_in(rows[keys[i].1], who) is .Ref { e: x } { x } else { 0 }
+            while f.next(ent, mut e.batch.values)? is .Some((x, t)) { out.x.push(x); out.t.push(t); if one { break } }
+        }
+        out.row.push(keys[i].1)
+        out.from.push(from)
+        out.end.push(out.x.len())
+    }
+    out
 }

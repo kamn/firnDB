@@ -1678,7 +1678,7 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
 /// And `ahead`: how often the first rows were found without the others, and how often that was given up. `read` is how many facts the first step found, and with
 /// `whole` it reads all of them. From `many` rows on they go as columns, never if that is the highest number, and `columns` is how often they did: see batch.blood.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0 }
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0, waves: u64 = 0, again: u64 = 0 }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1697,7 +1697,7 @@ priv struct Table { plan: u64, args: Vec<Cell>, wants: Vec<Ty>, alone: bool, rea
 /// A body that stopped at a call: the step it is at, the rows it had, and how many answers it has read.
 priv struct Waiter { on: u64, read: u64, table: u64, turn: u64, body: u64, at: u64, rows: Vec<Vec<Cell>> }
 
-priv enum Job { Start { table: u64, turn: u64, body: u64, row: Vec<Cell> }, Feed { waiter: u64 } }
+priv enum Job { Start { table: u64, turn: u64, body: u64, rows: Vec<Vec<Cell>>, wave: u64 }, Feed { waiter: u64 } }
 
 priv struct Engine {
     tables: Vec<Table>,
@@ -1724,6 +1724,16 @@ priv struct Engine {
     keep: Keep,
     /// Whether the facts that a pattern finds don't count for the budget: see `run_program`.
     free: bool,
+    /// Whether the rows can come in any order: nothing in the program can fail, and `share` gives nothing back.
+    calm: bool,
+    /// Whether goals that a table goes on to go together, so that what they look up is in the order of the keys. What `share` gives back depends on the order
+    /// of the work. So if it does that, `mixed`, all begins again without this.
+    waves: bool,
+    /// Which goals started together last, how often that was, and what one body looked up for them.
+    wave: u64,
+    waves_made: u64,
+    memo: Memo,
+    mixed: bool,
     /// How many rows the answer can need, and where the parts of :find are in a row of `once`.
     most: u64,
     cols: Vec<u64>,
@@ -1873,7 +1883,7 @@ priv fn Engine.table(mut e: Engine, p: Program, goal: Goal, mut m: Meter) -> u64
     let bound: Vec<bool> = goal.args.map { c => c != Cell.Nil }
     let .Some(plan) = p.shapes.lookup(Shape { rule: goal.rule, bound }) else { fail bad(0, "a call has no plan: this is a mistake in firnDB") }
     let at = e.tables.len()
-    if e.first[plan] is .Some(f) { e.share(p, goal.rule, f, mut m) } else { e.first[plan] = .Some(at) }
+    if e.first[plan] is .Some(f) { e.share(p, goal.rule, f, mut m); if e.waves && e.mixed { fail bad(0, "a table that goes on can't be shared here") } } else { e.first[plan] = .Some(at) }
     let mark = m.used
     spend(mut m, 1)?
     e.tables.push(Table { plan, args: goal.args.clone(), wants: goal.wants.clone(), alone: e.first[plan] == .Some(at), reached: Set.new(), turn: 0, mark, rows: Set.new(), waiting: [] })
@@ -1892,6 +1902,7 @@ priv fn Engine.share(mut e: Engine, p: Program, rule: u64, f: u64, mut m: Meter)
     // It waits for the end of a `not` in which this goal is, and they share no tables.
     if !open && !e.done.contains(goal) { return }
     e.tables[f].alone = false
+    if p.rules[rule].bodies.any({ b => calls(b, rule) }) { e.mixed = true }
     if e.tables[f].reached.is_empty() { return }
     e.tables[f].reached.clear()
     let n = std.num.min(m.used.saturating_sub(e.tables[f].mark), m.max - m.back)
@@ -1902,11 +1913,21 @@ priv fn Engine.share(mut e: Engine, p: Program, rule: u64, f: u64, mut m: Meter)
 
 /// Starts the bodies of the rule of `goal` for table `at`.
 priv fn Engine.start(mut e: Engine, p: Program, goal: Goal, at: u64) {
-    let bodies: view Vec<Body> = p.rules[goal.rule].bodies
-    for i in 0..bodies.len() {
-        let row: Vec<Cell> = Vec.filled(bodies[i].vars.len(), Cell.Nil)
-        for j in 0..goal.args.len() { row[bodies[i].head[j]] = goal.args[j].clone() }
-        e.jobs.push(.Start { table: at, turn: e.tables[at].turn, body: i, row })
+    start_all(mut e, p, goal.rule, [goal.args.clone()], at)
+}
+
+priv fn calls(b: Body, r: u64) -> bool { b.clauses.any { c => if c.step is .Call { rule, .. } { rule == r } else { false } } }
+
+priv fn start_all(mut e: Engine, p: Program, rule: u64, goals: Vec<Vec<Cell>>, at: u64) {
+    let bodies: view Vec<Body> = p.rules[rule].bodies
+    e.waves_made += 1
+    // The last one is the first to go. That is one that doesn't go on to more goals, so that one that does can use what it found.
+    let turn: Vec<u64> = Vec.from_fn(bodies.len(), { i => i })
+    if e.waves { turn.sort_by { x, y => std.Ord.cmp(if calls(bodies[x], rule) { 0u64 } else { 1 }, if calls(bodies[y], rule) { 0u64 } else { 1 }) } }
+    for i in turn {
+        let rows: Vec<Vec<Cell>> = Vec.filled(goals.len(), Vec.filled(bodies[i].vars.len(), Cell.Nil))
+        for g in 0..goals.len() { for j in 0..goals[g].len() { rows[g][bodies[i].head[j]] = goals[g][j].clone() } }
+        e.jobs.push(.Start { table: at, turn: e.tables[at].turn, body: i, rows, wave: e.waves_made })
     }
 }
 
@@ -1934,6 +1955,18 @@ priv fn Engine.pass_on(mut e: Engine, p: Program, b: Body, table: u64, goal: Goa
     true
 }
 
+/// The same for all goals of `rows` at once. None of them is done, since no `not` solves one: see `goes_in_waves`.
+priv fn passes_all(e: Engine, p: Program, b: Body, table: u64, rule: u64, args: Vec<Term>, rows: Vec<Vec<Cell>>) -> bool {
+    let t: view Table = e.tables[table]
+    if !t.alone || p.plans[t.plan].rule != rule { return false }
+    for j in 0..args.len() {
+        let open = t.args[j] is .Nil
+        if open && !(args[j] is .Var { i } && i == b.head[j]) { return false }
+        if args[j] is .Var { i } { if rows.any({ r => (r[i] is .Nil) != open }) { return false } } else if (args[j] is .Any) != open { return false }
+    }
+    true
+}
+
 /// Whether `goal` has an answer, for a `not`. It is solved to its end apart from what is going on now:
 /// `check_not` made sure that nothing in it waits for that.
 priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal, mut m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
@@ -1954,7 +1987,7 @@ priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal
 priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
     while e.jobs.try_pop() is .Some(job) {
         match job {
-            .Start { table, turn, body, row } => if turn == e.tables[table].turn { run_rows(mut e, p, dbs, table, body, 0, [row], mut m)? },
+            .Start { table, turn, body, rows, wave } => if turn == e.tables[table].turn { e.wave = wave; run_rows(mut e, p, dbs, table, body, 0, move rows, mut m)? },
             .Feed { waiter } => {
                 let w: view Waiter = e.waiters[waiter]
                 let (table, body, at) = (w.table, w.body, w.at)
@@ -1999,8 +2032,10 @@ priv fn run_rows(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, bo
         // of them can end the query with an error: which one it is must not depend on this. A call keeps its rows.
         let flows = true
         for c in order.view_of()[at + 1..order.len()] { if can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } { flows = false } }
-        if by_key(cl.step, rows) is .Some(i) { sort_rows(mut rows, i) }
+        let together = rows.len() >= m.many && e.calm && looks_up(dbs, cl, rows)
+        if !together && by_key(cl.step, rows) is .Some(i) { sort_rows(mut rows, i) }
         if !cl.never { match cl.step {
+            .Fact { .. } if together => if look_up_all(mut e, p, dbs, table, body, at, rows, flows, mut next, mut m)? { grew = true },
             .Fact { .. } => for r in rows { if e.run_facts(p, dbs, table, body, at, r, flows, mut next, mut m)? { grew = true } },
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next)?; spend(mut m, next.len() - n + 1)? },
             .Row { src, .. } => for r in rows {
@@ -2057,6 +2092,19 @@ priv fn run_rows(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, bo
                 }
             },
             .Call { rule, args, neg } => {
+                if e.waves && !neg && at + 1 == order.len() && passes_all(e, p, b, table, rule, args, rows) {
+                    if !rows.is_empty() && e.tables[table].reached.is_empty() { m.ways[2] += 1; let own = e.tables[table].args.clone(); e.tables[table].reached.insert(own) }
+                    let goals: Vec<Vec<Cell>> = []
+                    for r in rows {
+                        let goal: Vec<Cell> = [value_in(r, t) for t in args]
+                        if e.tables[table].reached.contains(goal) { continue }
+                        goals.push(goal.clone())
+                        e.tables[table].reached.insert(goal)
+                        spend(mut m, 1)?
+                    }
+                    if !goals.is_empty() { m.waves += 1; start_all(mut e, p, rule, goals, table) }
+                    return
+                }
                 let groups: Map<Goal, Vec<Vec<Cell>>> = Map.new()
                 // What the caller needs of a value that the rule computes, so that the rule can refuse it.
                 let wants: Vec<Ty> = []
@@ -2635,7 +2683,32 @@ priv fn Engine.run_ahead(mut e: Engine, p: Program, dbs: Vec<view State>, x: Ahe
 }
 
 priv fn new_engine(p: Program, main: Body, keep: Keep, free: bool, most: u64, cols: Vec<u64>) -> Engine {
-    Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols], piece: .None, batch: no_batch() }
+    Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols], piece: .None, batch: no_batch(), calm: !p.rules[0].fails && !(p.rules.len() > 1 && again_in(p)), waves: false, mixed: false, wave: 0, waves_made: 0, memo: no_memo() }
+}
+
+/// Whether some rule calls itself.
+priv fn again_in(p: Program) -> bool { for i in 0..p.rules.len() { if p.rules[i].bodies.any({ b => calls(b, i) }) { return true } }; false }
+
+/// Whether a rule that the query uses calls itself, nothing can fail, and no `not` solves a goal of such a rule apart from the others.
+/// Only the query itself may call such a rule from outside, once and before all other rules, or `share` would be likely.
+priv fn goes_in_waves(p: Program) -> bool {
+    if p.rules.len() < 2 || p.rules[0].fails { return false }
+    let (again, outside): (bool, u64) = (false, 0)
+    let first: Option<u64> = .None
+    for x in p.plans[0].orders[0] { let c: view Clause = p.rules[0].bodies[0].clauses[x]; if c.step is .Call { rule, neg: false, .. } { first = .Some(rule); break } }
+    let (seen, todo): (Set<u64>, Vec<u64>) = (Set.new(), [0])
+    while todo.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if p.rules[i].computed.any({ x => x }) { return false }
+        for b in p.rules[i].bodies { for c in b.clauses {
+            let .Call { rule, neg, .. } = c.step else { continue }
+            if rule == i { again = true }
+            else if p.rules[rule].bodies.any({ x => calls(x, rule) }) { outside += 1; if i > 0 || first != .Some(rule) || outside > 1 { return false } }
+            if neg && p.rules[rule].bodies.any({ x => x.clauses.any { y => y.step is .Call { .. } } }) { return false }
+            todo.push(rule)
+        } }
+    }
+    again
 }
 
 priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
@@ -2668,7 +2741,23 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         // What it found comes again.
         if !done { e = new_engine(p, main, keep, free, most, cols); m.used = before }
     }
-    if !done && !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { run_rows(mut e, p, dbs, 0, 0, 0, rows, mut m)? }
+    if !done && !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) {
+        e.waves = m.many != std.u64.MAX && goes_in_waves(p)
+        if e.waves {
+            e.calm = true
+            let (used, back, ways, lists) = (m.used, m.back, m.ways, m.indexes.len())
+            let done = try { run_rows(mut e, p, dbs, 0, 0, 0, rows.clone(), mut m)?; e.drain(p, dbs, mut m)?; true } catch { _ => false }
+            if !done {
+                m.again += 1
+                e = new_engine(p, main, keep, free, most, cols)
+                m.used = used
+                m.back = back
+                m.ways = ways
+                for k in m.indexes.keys().view_of()[lists..m.indexes.len()] { let _ = m.indexes.remove(k) }
+                run_rows(mut e, p, dbs, 0, 0, 0, rows, mut m)?
+            }
+        } else { run_rows(mut e, p, dbs, 0, 0, 0, rows, mut m)? }
+    }
     e.drain(p, dbs, mut m)?
 
     let found: [Vec<Cell>] = if once { e.once.view_of() } else { e.tables[0].rows.items_view() }

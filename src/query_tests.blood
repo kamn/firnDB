@@ -1430,21 +1430,23 @@ priv fn random_atom(mut t: std.Tape) -> Atom {
 }
 
 /// The answer as text, with `batch` rows at a time, and how it was found.
-priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64, mut columns: u64) -> (str, [u64; 4]) needs { std.sys.Fs, std.test.Asserts } {
+priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64, mut took: [u64; 3]) -> (str, [u64; 4]) needs { std.sys.Fs, std.test.Asserts } {
     let m = Meter { batch, many: std.u64.MAX, fns: flip_and_twos() }
     let got = try { "${answer(query, srcs, inputs, mut m)?}" } catch { e => "$e" }
     // In columns it is the same answer for the same number of rows, so `:max-rows` stops both or none.
     let c = Meter { batch, many: 1, fns: flip_and_twos() }
     let same = try { "${answer(query, srcs, inputs, mut c)?}" } catch { e => "$e" }
     if same != got || c.used != m.used { std.test.fail_msg("$query $inputs\n by rows    ${m.used} $got\n by columns ${c.used} $same") }
-    if c.columns > 0 { columns += 1 }
+    if c.columns > 0 { took[0] += 1 }
+    if c.waves > 0 { took[1] += 1 }
+    if c.again > 0 { took[2] += 1 }
     (got, m.ways)
 }
 
 test "random queries agree with brute force, in any order of clauses" {
     let (asked, refused, full): (u64, u64, u64) = (0, 0, 0)
     let ways: [u64; 3] = [0u64; 3]
-    let columns = 0u64
+    let many: [u64; 3] = [0u64; 3]
     let proof = verify.check(name: "query", seed: 11, trials: 600) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             try {
@@ -1568,7 +1570,7 @@ test "random queries agree with brute force, in any order of clauses" {
                 let query = "[:find ${std.text.join(finds.map({ f => if f.0.is_empty() { f.1.clone() } else if f.0 == "max 2" { "(max 2 ${f.1})" } else { "(${f.0} ${f.1})" } }), " ")}${if with.is_empty() { "" } else { " :with ${std.text.join(with, " ")}" }} :in $$ $$r %${if given is .Some(g) { " ${g.0}" } else { "" }} :where ${write_all(body)}]"
                 let (state, past) = (if mode == 0 { db.now() } else { db.as_of(3) }, if mode == 1 { db.history() } else { db.since(3) })
                 // Few rows at a time, so that some always wait for others.
-                let (got, took) = answered(query, [if mode == 1 || mode == 2 { .Past { p: past } } else { .Now { s: state } }], if given is .Some(g) { [cells.clone(), word(program), g.1.clone()] } else { [cells.clone(), word(program)] }, [1u64, 2, 3, 256][t.pick(4)], mut columns)
+                let (got, took) = answered(query, [if mode == 1 || mode == 2 { .Past { p: past } } else { .Now { s: state } }], if given is .Some(g) { [cells.clone(), word(program), g.1.clone()] } else { [cells.clone(), word(program)] }, [1u64, 2, 3, 256][t.pick(4)], mut many)
                 for i in 0..3u64 { ways[i] += took[i] }
                 asked += 1
                 if !(head.all { v => bound.contains(v) }) {
@@ -1588,8 +1590,8 @@ test "random queries agree with brute force, in any order of clauses" {
     // Most trials have to be real ones.
     assert full * 4 > asked && refused * 2 < asked
     assert ways[0] * 5 > asked && ways[1] * 20 > asked && ways[2] * 20 > asked
-    // Most of these call a rule, which goes row by row. See batch_tests.blood for those that don't.
-    assert columns > 0
+    // Most of these call a rule, so few go by columns, and most rules are called twice. See batch_tests.blood for more of those.
+    if many[0] == 0 || many[1] == 0 || many[2] == 0 { std.test.fail_msg("too few of a kind: ${many[0]} ${many[1]} ${many[2]}") }
 }
 
 test "rows are looked up in the order of the keys, and any cache gives the same answers" {
