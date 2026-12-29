@@ -271,46 +271,64 @@ priv fn moves_run(most: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys
     let _ = try { db.compact()? } catch { e => fail io(e) }
 }
 
-/// It has what a file has that never moved anything, and goes on.
-priv fn moves_right() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+/// The file before anything moves, and what it says after each transaction from there on if nothing ever moves. Made once, since each cut needs them.
+priv fn moves_made(n: u64) -> (Vec<u8>, Vec<Vec<str>>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    moves_setup(n)?
+    let stories: Vec<Vec<str>> = []
+    for i in 0..5u64 { try {
+        grown("/twin$i.firn", never(), n + i)?
+        let twin = start("/twin$i.firn", false, never())?
+        defer Db.close(move twin)
+        stories.push(story_of(twin)?)
+    } catch { e => fail io(e) } }
+    (std.sys.Fs.read("/db/c.firn")?, stories)
+}
+
+/// It has what a file has that never moved anything, and goes on. `stories` begins with the one after transaction `first`.
+priv fn moves_right(first: u64, stories: Vec<Vec<str>>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let acked = std.sys.Fs.read(ACK)?[0].to_u64()
     try {
         let db = start("/db/c.firn", false, eager(1500))?
         defer Db.close(move db)
         if db.t() < acked || db.t() > acked + 1 || !db.verify()?.is_empty() { return false }
-        if std.sys.Fs.exists("/twin.firn")? { std.sys.Fs.remove("/twin.firn")? }
-        grown("/twin.firn", never(), db.t() - 1)?
-        let twin = start("/twin.firn", false, never())?
-        defer Db.close(move twin)
-        if story_of(db)? != story_of(twin)? { return false }
+        if stories.get_cloned(db.t() - first) != .Some(story_of(db)?) { return false }
         for i in db.t() - 1..db.t() + 3 { grow(mut db, i)? }
         db.verify()?.is_empty()
-    } catch { std.sys.IoError { .. } => false, e => { let _: Error = e; false } }
+    } catch { e => { let _: Error = e; false } }
 }
 
-priv layer Tidies(n: u64, most: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, std.sim.Disk } {
-    fn setup() fails { std.sys.IoError } { moves_setup(n)?; std.sim.Disk.faults(ordered()) }
+priv layer Tidies(n: u64, most: u64, made: Vec<u8>, stories: Vec<Vec<str>>): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/c.firn", made)?
+        std.sys.Fs.write(ACK, [(n + 1).to_u8()])?
+        std.sim.Disk.faults(ordered())
+    }
     fn run() fails { std.sys.IoError } { moves_run(most)? }
-    fn verify() -> bool fails { std.sys.IoError } { moves_right()? }
+    fn verify() -> bool fails { std.sys.IoError } { moves_right(n + 1, stories)? }
 }
 
 test "a power cut at any write or flush while the file gets shorter, 1 of 4" {
-    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(20, 600) } { std.sim.sim_fs_cut_sweep()? }
+    let (made, stories) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_made(20)? }
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(20, 600, made, stories) } { std.sim.sim_fs_cut_sweep()? }
     swept("moves", s)
     assert s.edges() > 40
 }
 test "a power cut at any write or flush while the file gets shorter, 2 of 4" {
-    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(31, 1500) } { std.sim.sim_fs_cut_sweep()? }
+    let (made, stories) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_made(31)? }
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(31, 1500, made, stories) } { std.sim.sim_fs_cut_sweep()? }
     swept("moves", s)
     assert s.edges() > 40
 }
 test "a power cut at any write or flush while the file gets shorter, 3 of 4" {
-    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(42, 5000) } { std.sim.sim_fs_cut_sweep()? }
+    let (made, stories) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_made(42)? }
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(42, 5000, made, stories) } { std.sim.sim_fs_cut_sweep()? }
     swept("moves", s)
     assert s.edges() > 40
 }
 test "a power cut at any write or flush while the file gets shorter, 4 of 4" {
-    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(53, 1_000_000) } { std.sim.sim_fs_cut_sweep()? }
+    let (made, stories) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_made(53)? }
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(53, 1_000_000, made, stories) } { std.sim.sim_fs_cut_sweep()? }
     swept("moves", s)
     assert s.edges() > 40
 }
@@ -319,7 +337,7 @@ test "a write, flush or read that fails while the file gets shorter loses nothin
     let met: Vec<u64> = [0, 0, 0]
     let said: str = ""
     // Made on another disk: it counts from its start.
-    let made: Vec<u8> = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_setup(31)?; std.sys.Fs.read("/db/c.firn")? }
+    let (made, stories) = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_made(31)? }
     for kind in 0..3u64 { for at in 1..90u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/db")?
         std.sys.Fs.write("/db/c.firn", made.view_of().to_vec())?
@@ -335,7 +353,7 @@ test "a write, flush or read that fails while the file gets shorter loses nothin
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
         if !bad.is_empty() { met[kind] += 1; said = bad }
         std.sys.Fs.write(ACK, [acked.to_u8()])?
-        if !moves_right()? { std.test.fail_msg("kind $kind, at $at") }
+        if !moves_right(32, stories)? { std.test.fail_msg("kind $kind, at $at") }
     } } }
     if met[0] < 20 || met[1] < 20 || met[2] < 20 { std.test.fail_msg("$met $said") }
 }
