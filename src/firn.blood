@@ -832,7 +832,7 @@ priv fn frame_after(mut p: Part, fd: File, skip: Vec<Piece>, prev: Mark, end: u6
     let at = prev.end + 8
     if at + 32 > end { return .None }
     let b = part_at(mut p, fd, at, 32)?
-    if b.len == 32 && hash_at(b, 0) == prev.hash { return .Some(prev.end) }
+    if b.len == 32 && hash_at(b, 0) == prev.hash && !skip.any({ x => x.from <= at && at < x.to }) { return .Some(prev.end) }
     while at + 32 <= end {
         b = part_at(mut p, fd, at, std.num.min(end - at, 1_000_000))?
         if b.len < 32 { return .None }
