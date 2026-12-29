@@ -1323,9 +1323,9 @@ priv fn Planner.many(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: 
             }
             if known_in(row, v).value() is .Some(x) { return p.size(s, src, of_attr(a, .Some(x)), .None)? }
             if !has_value(bound, v) && bounds_of(rules, dbs, b, cl, left.view_of(), row) is .Some((lo, hi)) {
-                let key = (src, false, "$lo\u{10ffff}$hi")
+                let key = (src, false, "r$lo\u{10ffff}$hi")
                 if p.sizes.lookup(key) is .Some(n) { return n }
-                let n = within(s, a, lo, hi)?
+                let n = if size_before(s, key.2) is .Some(x) { x } else { let x = within(s, a, lo, hi)?; keep_size(s, key.2, x); x }
                 p.sizes.insert(key, n)
                 return n
             }
@@ -1339,7 +1339,12 @@ priv fn Planner.many(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: 
 priv fn Planner.size(mut p: Planner, s: State, src: u64, prefix: str, each: Option<u64>) -> u64 needs { std.sys.Fs } fails { Error } {
     let key = (src, each is .Some(_), prefix.clone())
     if p.sizes.lookup(key) is .Some(n) { return n }
-    let n = if each is .Some(a) { usual_size(s, a)? } else { about(s, prefix)?.0 }
+    let k = "${if each is .Some(_) { "u" } else { "a" }}$prefix"
+    let n = if size_before(s, k) is .Some(x) { x } else {
+        let x = if each is .Some(a) { usual_size(s, a)? } else { about(s, prefix)?.0 }
+        keep_size(s, k, x)
+        x
+    }
     p.sizes.insert(key, n)
     n
 }

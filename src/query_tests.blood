@@ -1617,7 +1617,8 @@ test "rows are looked up in the order of the keys, and any cache gives the same 
     for r in mut rows { r[1] = .Nil }
     assert by_key(step, rows) == .None
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
-        let db = start("/p.firn", true, tiny())?
+        // The cache is of blocks as they are in the file, so nothing may be unpacked beside it: that would answer without them.
+        let db = start("/p.firn", true, Limits { memory: 0, ..tiny() })?
         defer Db.close(move db)
         let _ = db.declare([Attr { name: "team", kind: .Int }, Attr { name: "boss", kind: .Ref }, Attr { name: "here", kind: .Bool }])?
         let ops: Vec<Op> = []

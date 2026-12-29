@@ -45,7 +45,6 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 /// quarter longer, since each one writes a run. With 2000 it is a tenth faster than with no run at all, and small ones take as long as before.
 ///
 /// `memory` is for facts that are unpacked, and `first` how many lookups an attribute has before that is thought of: see memory.blood.
-@derive(Copy)
 priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000, close: u64 = 2000, memory: u64 = 32_000_000, first: u64 = 64 }
 
 /// More runs than there are while a merge goes on.
@@ -953,7 +952,7 @@ priv fn start_as(path: str, how: How, limits: Limits, move under: Vec<Db>, base:
     let fd = try { std.sys.Fs.open(if inside { on[0].clone() } else { path.clone() }, match how { .Make => .ReadWriteCreate, .Look => .Read, _ => .ReadWrite })? } catch { e => { close_all(move under); fail Error.Io { what: "$e" } } }
     let db = Db {
         fd: move fd, cache: Mutex.new(new_cache(limits.cache)), memory: Mutex.new(new_memory(limits.memory, limits.first)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
-        at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
+        at: 0, top: 0, mark: genesis(false), slot: 0, limits: limits.clone(), poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
     }
     errdefer Db.close(move db)
     // Who has a session inside has the database around it too, and that has the lock.
@@ -1398,6 +1397,7 @@ priv fn go_to(mut db: Db, move s: Moved) {
     // It knows a block by its place, and there will be another one.
     let max = db.limits.cache
     db.cache.with({ mut c => c = new_cache(max) })
+    db.memory.with({ mut m => m.sizes = Map.new() })
 }
 
 /// Before the attributes become `attrs`: writes the words of those that have facts and can be searched from then on. The words go

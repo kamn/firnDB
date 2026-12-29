@@ -10,6 +10,10 @@ in is free for later ones, but only when both marks at the start lead to the new
 one still works. Reads go through a cache of 16 MB at most, which `db.set_cache(bytes)` changes. It has blocks as they are
 in the file, each checked when it came from there. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
 
+An attribute that queries look up again and again also stays **unpacked in memory**: all its facts as columns of numbers, linked by entity and by value. It comes
+in when the lookups have cost about as much as it takes to read all of it, and each commit changes it in place. All of them together take 32 MB at most, which
+`db.set_memory(bytes)` changes, and 0 turns it off. If there is no room, the one that saved the least goes, and what isn't there is read from the file. Answers are the same either way.
+
 - **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. The first flush only has to keep the
   order: no mark gets to the disk before its frame (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux, a full flush on Windows). The second is a full one, for
   both. A run is written the same way before the frame, but with two full flushes. If that fails, the commit isn't there, and the error is `Io`.

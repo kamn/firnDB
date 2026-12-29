@@ -1,0 +1,120 @@
+/// Facts unpacked in memory against the same questions to the file, with changes between them.
+namespace firn
+
+/// What a column has, in words that don't depend on how it came to have it.
+priv fn listed(c: Column, kind: Kind) -> Vec<str> {
+    let out: Vec<str> = []
+    for old in [false, true] {
+        let f: view Facts = if old { c.old } else { c.now }
+        for i in 0..f.e.len() { if f.t[i] != NEVER { out.push("$old ${f.e[i]} ${cell_for(c.values, kind, f.v[i])} ${f.t[i]} ${if old { f.end[i] } else { 0 }}") } }
+    }
+    out.sort()
+    out
+}
+
+/// Whether each column is what the file has, can find each of its facts, and all together fit. `seen` counts what was looked at.
+priv fn memory_differs(db: view Db, mut seen: [u64; 3]) -> str needs { std.sys.Fs } fails { Error } {
+    if db.memory_used() > db.limits.memory { return "${db.memory_used()} bytes with ${db.limits.memory} allowed" }
+    for a in 0..db.now().attrs.len() {
+        let kind = db.now().attrs[a].kind
+        let (mine, whole): (Vec<str>, bool) = db.memory.with({ mut m => if a < m.cols.len() && m.cols[a].here { if m.cols[a].pins > 0 { (["pinned"], false) } else { (listed(m.cols[a], kind), m.cols[a].whole) } } else { ([], false) } })
+        if mine.is_empty() { continue }
+        let .Some(c) = unpacked(db, a, whole, std.u64.MAX, 0)? else { return "attribute $a can't be read" }
+        let file = listed(c, kind)
+        if mine != file { return "attribute $a\n in memory $mine\n in the file $file" }
+        seen[if whole { 1 } else { 0 }] += 1
+        let lost: u64 = db.memory.with({ mut m =>
+            let (c, n): (view Column, u64) = (m.cols[a], 0)
+            for old in [false, true] { let f: view Facts = if old { c.old } else { c.now }; for i in 0..f.e.len() { if f.t[i] != NEVER {
+                let w = Window { after: 0, t: f.t[i].to_u64(), past: false }
+                let (by_e, by_v) = (first_in(f.by_e, f.e, f.e[i]), first_in(f.by_v, f.v, f.v[i]))
+                while by_e != NOWHERE && by_e.to_u64() != i { by_e = f.by_e.next[by_e.to_u64()] }
+                while by_v != NOWHERE && by_v.to_u64() != i { by_v = f.by_v.next[by_v.to_u64()] }
+                if by_e == NOWHERE || by_v == NOWHERE || fact_in(f, f.e[i], f.v[i], w) == NOWHERE { n += 1 }
+            } } }
+            n
+        })
+        if lost > 0 { return "$lost facts of attribute $a are in no chain" }
+    }
+    ""
+}
+
+/// Some facts that end, some that begin, and some that only come back.
+priv fn random_turn(mut t: std.Tape, db: view Db, n: u64) -> Vec<Op> needs { std.sys.Fs } fails { Error } {
+    let ops = some_facts(mut t, n)
+    let taken: Set<str> = Set.new()
+    for o in ops { if o is .Add { e, attr, .. } { let _ = taken.insert("$e $attr") } }
+    let s = db.now()
+    for e in 1..n + 1 { for f in s.facts(e)? {
+        let attr = s.attrs[f.a].name.clone()
+        if attr != "here" && t.pick(3) == 0 && !taken.contains("$e $attr") { ops.push(del(e, attr, f.v)) }
+    } }
+    ops
+}
+
+priv fn asks_memory(mut t: std.Tape, mut seen: [u64; 3]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = [Limits {}, tiny(), Limits { facts: 60, cache: 20_000, block: 300 }][t.pick(3)]
+    let far = start("/far.firn", true, Limits { memory: 0, ..l })?
+    defer Db.close(move far)
+    let near = start("/near.firn", true, Limits { memory: [2500u64, 6000, 32_000_000][t.pick(3)], first: t.pick(3), ..l })?
+    defer Db.close(move near)
+    declare_ten(mut far, false)?
+    declare_ten(mut near, false)?
+    let look = read_with("/near.firn", [], Limits { first: 0, ..l })?
+    defer Db.close(move look)
+    let size = 4 + t.pick(12)
+    let made: Vec<(str, Vec<Cell>, Prepared)> = []
+    for _i in 0..5u64 { let inputs: Vec<Cell> = []; let q = if t.pick(4) == 0 { random_walk(mut t, mut inputs) } else { random_join(mut t, mut inputs) }; made.push((q.clone(), inputs, near.now().prepare(q)?)) }
+    for _round in 0..3 + t.pick(8) {
+        let ops = random_turn(mut t, far, size)?
+        let _ = far.transact(ops)?
+        let _ = near.transact(ops)?
+        if t.pick(12) == 0 { let a: Vec<Attr> = [Attr { name: "s", kind: .Text, many: true, fulltext: true }]; let _ = far.declare(a)?; let _ = near.declare(a)? }
+        // One that is refused changes nothing.
+        if t.pick(4) == 0 {
+            let bad: Vec<Op> = [add(1, "l", .Ref { e: 999 }), add(2, "n", int(5))]
+            let _ = try { near.transact(bad)? } catch { Error.Rejected { .. } => 0, e => fail e }
+            let _ = try { far.transact(bad)? } catch { Error.Rejected { .. } => 0, e => fail e }
+        }
+        // The planner estimates from the runs, so what is counted for `:max-rows` can only be the same if they are.
+        if far.runs.len() != near.runs.len() || tail_size(far) != tail_size(near) { return "the files differ" }
+        if t.pick(3) == 0 { look.refresh()? }
+        for x in mut made {
+            let past = t.pick(near.t() + 1)
+            let way = t.pick(8)
+            let many = [1u64, 4, 64, std.u64.MAX][t.pick(4)]
+            let batch = [1u64, 3, 256][t.pick(3)]
+            let kept = [1u64, 50_000][t.pick(2)]
+            let (answers, used): (Vec<str>, Vec<u64>) = ([], [])
+            for db in 0..3u64 {
+                let d: view Db = if db == 0 { far } else if db == 1 { near } else { look }
+                if db == 2 && d.t() != near.t() { continue }
+                let src: Source = match way { 0 => .Past { p: d.history() }, 1 => .Past { p: d.since(past) }, 2 | 3 | 4 => .Now { s: d.as_of(past) }, _ => .Now { s: d.now() } }
+                let m = Meter { many, batch, kept, max: 100_000 }
+                let (q, inputs) = (x.0.clone(), x.1.clone())
+                answers.push(try { "${if db == 1 && t.bool() { run_again(mut x.2, src, inputs, mut m)? } else { answer(q, [src], inputs, mut m)? }}" } catch { e => "$e" })
+                // A reader can have in memory what is a run in the file by now.
+                if db < 2 { used.push(m.used) }
+            }
+            if used[0] != used[1] { return "${x.0} ${x.1}\n way $way past $past many $many batch $batch: $used rows" }
+            for a in answers { if a != answers[0] { return "${x.0} ${x.1}\n way $way past $past many $many batch $batch\n far  ${answers[0]}\n near $a" } }
+            seen[2] += 1
+        }
+        for db in 0..(if look.t() == near.t() { 2u64 } else { 1 }) { let d: view Db = if db == 0 { near } else { look }; let odd = memory_differs(d, mut seen)?; if !odd.is_empty() { return odd } }
+        if t.pick(9) == 0 { near.set_memory([0u64, 4000, 32_000_000][t.pick(3)]) }
+    }
+    ""
+}
+
+test "what is unpacked in memory answers as the file does, after each change and for each moment" {
+    let seen: [u64; 3] = [0u64; 3]
+    let proof = verify.check(name: "memory", seed: 71, trials: 150) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try { asks_memory(mut t, mut seen)? } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+    if seen[0] < 500 || seen[1] < 500 { std.test.fail_msg("too few of a kind: ${seen[0]} ${seen[1]} ${seen[2]}") }
+}

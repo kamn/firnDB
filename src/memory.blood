@@ -27,12 +27,16 @@ priv struct Column { here: bool, now: Facts, old: Facts, whole: bool, values: Ma
 @derive(Copy)
 priv struct Wish { n: u64, due: u64 }
 
-/// `cols` and `wishes` are by attribute. `first` is how many lookups come before the first estimate.
-priv struct Memory { max: u64, first: u64, cols: Vec<Column>, wishes: Vec<Wish>, made: u64 }
+/// `cols` and `wishes` are by attribute. `first` is how many lookups come before the first estimate. `sizes` is what the planner was told about how many facts there are, until
+/// the next change: a query that is prepared asks for the same each time.
+priv struct Memory { max: u64, first: u64, cols: Vec<Column>, wishes: Vec<Wish>, made: u64, sizes: Map<str, u64> }
+
+/// How many of `sizes` are kept, before all of them are forgotten. They take up to 100 KB, and count as that.
+const SIZES: u64 = 1000
 
 priv fn no_column() -> Column { Column { here: false, now: no_facts(), old: no_facts(), whole: false, values: Map.new(), long: 0, saved: 0, pins: 0, made: 0 } }
 
-priv fn new_memory(max: u64, first: u64) -> Memory { Memory { max, first, cols: [], wishes: [], made: 0 } }
+priv fn new_memory(max: u64, first: u64) -> Memory { Memory { max, first, cols: [], wishes: [], made: 0, sizes: Map.new() } }
 
 /// How many bytes facts may take in memory so that lookups needn't read them from the blocks of the index again: 32 million if you don't say. With 0 there are none.
 /// Answers are the same with any number. What is there now goes. Sessions and parts have nothing of this.
@@ -59,7 +63,7 @@ priv fn Chain.slot(c: Chain, keys: Vec<u64>, k: u64) -> u64 {
 }
 
 @inline
-priv fn Chain.first(c: Chain, keys: Vec<u64>, k: u64) -> u32 { c.slots[c.slot(keys, k)] }
+priv fn first_in(c: Chain, keys: Vec<u64>, k: u64) -> u32 { c.slots[c.slot(keys, k)] }
 
 /// Links the last of `keys`, which is new.
 priv fn Chain.add(mut c: Chain, keys: Vec<u64>) {
@@ -119,8 +123,8 @@ priv fn Facts.add(mut f: Facts, e: u64, v: u64, t: u64, end: Option<u64>) {
 }
 
 /// A fact in view with this entity and this value. It goes through both chains at once, so it ends with the shorter one.
-priv fn Facts.both(f: Facts, e: u64, v: u64, w: Window) -> u32 {
-    let (i, j) = (f.by_e.first(f.e, e), f.by_v.first(f.v, v))
+priv fn fact_in(f: Facts, e: u64, v: u64, w: Window) -> u32 {
+    let (i, j) = (first_in(f.by_e, f.e, e), first_in(f.by_v, f.v, v))
     while i != NOWHERE && j != NOWHERE {
         let (x, y) = (i.to_u64(), j.to_u64())
         if f.v[x] == v && f.seen(x, w) { return i }
@@ -133,7 +137,7 @@ priv fn Facts.both(f: Facts, e: u64, v: u64, w: Window) -> u32 {
 
 /// Takes out a fact that is true now, and gives the transaction in which it began.
 priv fn Facts.take(mut f: Facts, e: u64, v: u64) -> Option<u64> {
-    let i = f.both(e, v, Window { after: 0, t: NEVER.to_u64() - 1, past: false })
+    let i = fact_in(f, e, v, Window { after: 0, t: NEVER.to_u64() - 1, past: false })
     if i == NOWHERE { return .None }
     let t = f.t[i.to_u64()].to_u64()
     f.t[i.to_u64()] = NEVER
@@ -174,7 +178,7 @@ priv fn Column.known(c: Column, v: Cell) -> u64 {
 
 priv fn long_of(v: Cell) -> u64 { let n = match v { .Text { s } => s.len(), .Bytes { b } => b.hex.len(), _ => 0 }; if n > 23 { n + 16 } else { 0 } }
 
-priv fn size_of_all(m: Memory) -> u64 { let n: u64 = 0; for c in m.cols { n += c.size() }; n }
+priv fn size_of_all(m: Memory) -> u64 { let n: u64 = 100 * m.sizes.len(); for c in m.cols { n += c.size() }; n }
 
 /// Reads all facts of `a`, and with `whole` those that ended too. Nothing if they take more than `max` bytes, `about` is how many there may be.
 priv fn unpacked(db: view Db, a: u64, whole: bool, max: u64, about: u64) -> Option<Column> needs { std.sys.Fs } fails { Error } {
@@ -227,6 +231,7 @@ priv fn make_place(mut m: Memory, a: u64, need: u64, worth: u64) -> bool {
 }
 
 /// Whether an attribute is there, and if not, whether it should be: then with how many lookups it had.
+@derive(Copy)
 priv enum There { Here, Away, Wanted { n: u64 } }
 
 /// Whether `n` lookups of `a` for `s` can be made in memory. If they can, `a` stays there until `let_go`. Else they count, and if there have been enough, it is read now.
@@ -249,7 +254,7 @@ priv fn let_go(s: State, a: u64) { if s.of is .Facts { db } { db.memory.with({ m
 priv fn bring_in(s: State, db: view Db, a: u64, whole: bool, worth: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let kind = s.attrs[a].kind
     let i: u64 = if is_number_itself(kind) { 0 } else { 1 }
-    let n = about(view_at(db, db.mark.t), of_attr(a, .None))?.0
+    let n = try { about(view_at(db, db.mark.t), of_attr(a, .None))?.0 } catch { Error.Moved => REFUSED, e => fail e }
     let max = db.limits.memory
     let need = n.saturating_mul(TAKES[0] + (if i == 0 { 0 } else { TAKES[1] / 2 }))
     let later = if need > max { std.u64.MAX } else if worth.saturating_mul(CHEAPER[i]) < n { n / CHEAPER[i] + 1 } else { 2 * worth }
@@ -272,8 +277,26 @@ priv fn bring_in(s: State, db: view Db, a: u64, whole: bool, worth: u64) -> bool
     })
 }
 
+/// What was found before for the same question about sizes, `k`. How the runs lie counts for it too, not only the facts.
+priv fn size_before(s: State, k: str) -> Option<u64> {
+    let .Facts { db } = s.of else { return .None }
+    if db.limits.memory == 0 || is_told(s) { return .None }
+    let key = size_key(s, db, k)
+    db.memory.with({ mut m => m.sizes.lookup(key) })
+}
+
+priv fn keep_size(s: State, k: str, n: u64) {
+    let .Facts { db } = s.of else { return }
+    if db.limits.memory == 0 || is_told(s) || n >= REFUSED { return }
+    let key = size_key(s, db, k)
+    db.memory.with({ mut m => if m.sizes.len() >= SIZES { m.sizes = Map.new() }; if size_of_all(m) + 100 <= m.max { m.sizes.insert(key.clone(), n) } })
+}
+
+priv fn size_key(s: State, db: view Db, k: str) -> str { "${if s.history || s.t < db.mark.t { "p" } else { "n" }}$k" }
+
 /// Transaction `tx` is there to stay, so what it changed changes here.
 priv fn remember(mut m: Memory, tx: Tx) {
+    if m.sizes.len() > 0 { m.sizes = Map.new() }
     for d in tx.datoms {
         if d.a >= m.cols.len() || !m.cols[d.a].here { continue }
         if !follow_datom(mut m.cols[d.a], d, tx.t) { m.cols[d.a] = no_column() }
@@ -307,12 +330,12 @@ priv fn Column.more(c: Column, w: Window, n: u64, es: Vec<u64>, vs: Vec<u64>, ti
         let f: view Facts = if g.old { c.old } else { c.now }
         let done = false
         if both {
-            let i = f.both(es[r], vs[r], w)
+            let i = fact_in(f, es[r], vs[r], w)
             if i != NOWHERE { out.row.push(r); if timed { out.t.push(f.t[i.to_u64()].to_u64()) }; done = true }
         } else {
             let by_e = vs.is_empty()
             let (chain, keys): (view Chain, view Vec<u64>) = if by_e { (f.by_e, f.e) } else { (f.by_v, f.v) }
-            let at = if g.begun { g.at } else { chain.first(keys, if by_e { es[r] } else { vs[r] }) }
+            let at = if g.begun { g.at } else { first_in(chain, keys, if by_e { es[r] } else { vs[r] }) }
             while at != NOWHERE {
                 let i = at.to_u64()
                 at = chain.next[i]
@@ -384,6 +407,8 @@ priv fn Column.few(c: Column, w: Window, kind: Kind, e: Cell, v: Cell, mut hits:
     let (g, out) = (HowFar {}, nothing_found())
     let _ = c.more(w, 1, es, vs, true, false, std.u64.MAX, mut g, mut out)
     for i in 0..out.row.len() { hits.push((if es.is_empty() { out.e[i] } else { es[0] }, if vs.is_empty() { cell_for(c.values, kind, out.v[i]) } else { v.clone() }, out.t[i])) }
+    // In the order of the keys. What a rule that calls itself counts for `:max-rows` depends on which row comes first.
+    if hits.len() > 1 { hits.sort_by { x, y => if x.0 != y.0 { std.Ord.cmp(x.0, y.0) } else if x.1 is .Decimal { d: a } && y.1 is .Decimal { d: b } { std.Ord.cmp((a.digits, a.scale), (b.digits, b.scale)) } else { std.Ord.cmp(x.1, y.1) } } }
 }
 
 /// The values of `vs`, which are numbers of the query, as numbers of the column of `a`.
