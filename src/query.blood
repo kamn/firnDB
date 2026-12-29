@@ -1708,8 +1708,8 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
 /// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
 /// And `ahead`: how often the first rows were found without the others, and how often that was given up. `read` is how many facts the first step found, and with
-/// `whole` it reads all of them. From `many` rows on they go as columns, never if that is the highest number, and `columns` is how often they did: see batch.blood.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0, waves: u64 = 0, again: u64 = 0, kept_plans: u64 = 0 }
+/// `whole` it reads all of them. `loose`: see `run_in_order`. From `many` rows on they go as columns, never if that is the highest number, and `columns` is how often they did: see batch.blood.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0, waves: u64 = 0, again: u64 = 0, kept_plans: u64 = 0, loose: u64 = 0 }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -2082,7 +2082,7 @@ priv fn run_rows(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, bo
         // of them can end the query with an error: which one it is must not depend on this. A call keeps its rows.
         let flows = true
         for c in order.view_of()[at + 1..order.len()] { if can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } { flows = false } }
-        let together = rows.len() >= m.many && e.calm && !by_order(p) && looks_up(dbs, cl, rows)
+        let together = rows.len() >= m.many && e.calm && !by_order(p, m) && looks_up(dbs, cl, rows)
         if !together && by_key(cl.step, rows) is .Some(i) { sort_rows(mut rows, i) }
         if !cl.never { match cl.step {
             .Fact { .. } if together => if look_up_all(mut e, p, dbs, table, body, at, rows, flows, mut next, mut m)? { grew = true },
@@ -2978,9 +2978,30 @@ priv fn answer_form(f: Form, ins: Vec<Form>, srcs: Vec<Source>, inputs: Vec<Cell
         Planned { p: move p, of: if again { settings_of(dbs) } else { [] }, texts: move texts }
     }
     m.max = k.p.max_rows
-    let out = try { run_program(k.p, dbs, values, mut m)? } catch { e => { if again { kept = .Some(move k) }; fail e } }
+    let out = try { run_in_order(k.p, dbs, values, mut m)? } catch { e => { if again { kept = .Some(move k) }; fail e } }
     if again { kept = .Some(move k) }
     out
+}
+
+/// `run_program`, with the count for `:max-rows` as if the rows had come in the order that they always had. Of `n` aggregates that take each value once, a new row costs 1 for all together, so in two
+/// orders the counts are at most `n` times apart. Whatever stays that far below the limit is right in any order, and what doesn't is done again in the old one.
+/// ponytail: a query in the query with more of them than this one always goes in the old order.
+priv fn run_in_order(p: Program, dbs: Vec<view State>, values: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
+    let n = once_each(p)
+    if n > 1 && m.many != std.u64.MAX {
+        let (used, back) = (m.used, m.back)
+        m.loose = n
+        m.max = p.max_rows / n
+        let out: Option<Cell> = try { .Some(run_program(p, dbs, values, mut m)?) } catch { Error.Query { .. } => .None, e => fail e }
+        m.loose = 0
+        m.max = p.max_rows
+        if out is .Some(c) { return c }
+        m.again += 1
+        m.used = used
+        m.back = back
+        m.indexes = Map.new()
+    }
+    run_program(p, dbs, values, mut m)?
 }
 
 priv fn state_of(d: Source, list: State) -> view State from { d, list } { match d { .Now { s } => s, .Past { p } => p.s, .Rows { .. } => list } }

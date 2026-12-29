@@ -156,6 +156,7 @@ test "joins by columns answer as row by row, 2 of 3" { assert_same_joins(52) }
 test "joins by columns answer as row by row, 3 of 3" { assert_same_joins(53) }
 
 test "two aggregates that take each value once count as many rows by columns as by rows" {
+    let sums: [u64; 2] = [0u64; 2]
     let proof = verify.check(name: "both distinct", seed: 54, trials: 60) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             let odd = try {
@@ -169,9 +170,16 @@ test "two aggregates that take each value once count as many rows by columns as 
                     "[:find (count-distinct ?b) (count-distinct ?s) :in $ % :where [?a :here true] (two ?a ?b) [?b :s ?s]]", "[:find ?a (count-distinct ?b) (count-distinct ?s) :in $ % :where (far ?a ?b) [?b :s ?s]]", "[:find (count-distinct ?a) (count-distinct ?b) :in $ % :where [?a :boss ?x] (far ?a ?b)]"] {
                     let inputs: Vec<Cell> = if q.contains("%") { [word("[[(two ?a ?b) [?a :l ?c] [?c :m ?b]] [(far ?a ?b) [?a :l ?b]] [(far ?a ?b) [?a :l ?c] (far ?c ?b)]]")] } else { [] }
                     for batch in [1u64, 256] {
-                        let (a, m) = (Meter { batch, many: std.u64.MAX }, Meter { batch, many: 1 })
-                        let (want, got) = ("${answer(q, [.Now { s: db.now() }], inputs, mut a)?}", "${answer(q, [.Now { s: db.now() }], inputs, mut m)?}")
-                        if want != got || a.used != m.used { odd = "$q by rows ${a.used} $want by columns ${m.used} $got" }
+                        let a = Meter { batch, many: std.u64.MAX }
+                        let want = "${answer(q, [.Now { s: db.now() }], inputs, mut a)?}"
+                        // With one row less than it needs it is an error on each way, and with just enough on none. In between is where the first try gives up.
+                        for max in [a.used, a.used - 1, a.used + 1, 2 * a.used - 1, 5_000_000] {
+                            let m = Meter { batch, many: 1 }
+                            let text = "${q[0..q.len() - 1]} :max-rows $max]"
+                            let got = try { "${answer(text, [.Now { s: db.now() }], inputs, mut m)?}" } catch { Error.Query { .. } => "too many" , e => fail e }
+                            if got != (if max < a.used { "too many" } else { want }) { odd = "$text by rows ${a.used} $want by columns $got" }
+                            sums[if m.again > 0 { 1 } else { 0 }] += if m.columns > 0 { 1 } else { 0 }
+                        }
                     }
                 }
                 odd
@@ -181,6 +189,7 @@ test "two aggregates that take each value once count as many rows by columns as 
         }
     }
     proof.assert_ok()
+    if sums[0] < 200 || sums[1] < 200 { std.test.fail_msg("too few of a kind: ${sums[0]} ${sums[1]}") }
 }
 
 // ---- Reads that fail ----
