@@ -75,7 +75,7 @@ priv fn random_join(mut t: std.Tape, mut inputs: Vec<Cell>) -> str {
     "[:find ${std.text.join(finds, " ")}${if with.is_empty() { "" } else { " :with ${std.text.join(with, " ")}" }} :in $ins :where ${std.text.join(lines, " ")}$end]"
 }
 
-priv fn asks_joins(mut t: std.Tape, mut sums: [u64; 3]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn asks_joins(mut t: std.Tape, mut sums: [u64; 4]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let l = [Limits {}, tiny(), Limits { facts: 12, cache: 1200, block: 100 }, Limits { facts: 60, cache: 20_000, block: 300 }][t.pick(4)]
     let db = start("/j.firn", true, l)?
     defer Db.close(move db)
@@ -102,6 +102,7 @@ priv fn asks_joins(mut t: std.Tape, mut sums: [u64; 3]) -> str needs { std.sys.C
             let m = Meter { batch: c.batch, many: c.many, tabled: c.tabled, kept: c.kept, max: c.max }
             let got = try { "${answer(q, [src], inputs, mut m)?}" } catch { e => "$e" }
             if m.columns > 0 { sums[0] += 1 }
+            if m.merged > 0 { sums[3] += 1 }
             if got != want || (m.used != a.used && a.used <= a.max) { return "$q $inputs\n batch ${m.batch} many ${m.many} tabled ${m.tabled} kept ${m.kept}\n by columns ${m.used} $got\n by rows    ${a.used} $want" }
         }
         if want.contains("Error") || want == "[]" { sums[1] += 1 }
@@ -119,7 +120,7 @@ priv fn asks_joins(mut t: std.Tape, mut sums: [u64; 3]) -> str needs { std.sys.C
 }
 
 priv fn assert_same_joins(seed: u64) needs { std.test.Asserts } {
-    let sums: [u64; 3] = [0u64; 3]
+    let sums: [u64; 4] = [0u64; 4]
     let proof = verify.check(name: "joins", seed: seed, trials: 150) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             let odd = try { asks_joins(mut t, mut sums)? } catch { e => { let x: Error = e; "$x" } }
@@ -128,7 +129,7 @@ priv fn assert_same_joins(seed: u64) needs { std.test.Asserts } {
         }
     }
     proof.assert_ok()
-    if sums[0] < sums[2] || sums[1] * 2 > sums[2] { std.test.fail_msg("too few of a kind: ${sums[0]} ${sums[1]} ${sums[2]}") }
+    if sums[0] < sums[2] || sums[1] * 2 > sums[2] || sums[3] * 5 < sums[2] { std.test.fail_msg("too few of a kind: ${sums[0]} ${sums[1]} ${sums[2]} ${sums[3]}") }
 }
 
 test "joins by columns answer as row by row, 1 of 3" { assert_same_joins(51) }

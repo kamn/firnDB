@@ -12,8 +12,8 @@ const TABLED: u64 = 500_000
 /// How many values that are no numbers are kept, before all of them are forgotten between two batches.
 const KEPT: u64 = 50_000
 
-/// To read a fact with all others of its attribute takes about an eighth of a lookup.
-const CHEAPER: u64 = 8
+/// To read a fact with all others of its attribute takes about an eighth of a lookup, and a third if its value is no number.
+const CHEAPER: [u64; 2] = [8, 3]
 
 const NOWHERE: u32 = 0xffff_ffff
 
@@ -38,9 +38,9 @@ priv struct Different { k: u64, n: u64, rows: Vec<u64>, slots: Vec<u32>, shift: 
 
 /// What the batches of one query keep. `values` has what is no number, and in a column that is its place here. `kinds` is of what each variable has. `seen` is how many rows came to each step, `sizes` about how many
 /// facts an attribute has, and `live` which variables are asked for after each step. `groups` are places in those of the engine. `wait` has the rows that a call needs all together.
-priv struct Batch { values: Map<Cell, ()>, kinds: Vec<Option<Kind>>, tables: Vec<Joiner>, seen: Vec<u64>, sizes: Map<(u64, u64), u64>, live: Vec<Vec<bool>>, keys: Different, groups: Vec<u64>, wait: Option<(u64, Cols)>, depth: u64 }
+priv struct Batch { values: Map<Cell, ()>, kinds: Vec<Option<Kind>>, tables: Vec<Joiner>, seen: Vec<u64>, alike: Vec<bool>, sizes: Map<(u64, u64), u64>, live: Vec<Vec<bool>>, keys: Different, groups: Vec<u64>, wait: Option<(u64, Cols)>, depth: u64 }
 
-priv fn no_batch() -> Batch { Batch { values: Map.new(), kinds: [], tables: [], seen: [], sizes: Map.new(), live: [], keys: different(0), groups: [], wait: .None, depth: 0 } }
+priv fn no_batch() -> Batch { Batch { values: Map.new(), kinds: [], tables: [], seen: [], alike: [], sizes: Map.new(), live: [], keys: different(0), groups: [], wait: .None, depth: 0 } }
 
 // ---- Numbers for values ----
 
@@ -469,6 +469,7 @@ priv fn goes_by_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body
             e.batch.live.push(after)
         }
         e.batch.seen = Vec.filled(order.len(), 0u64)
+        e.batch.alike = Vec.filled(order.len(), false)
         e.batch.kinds = b.tys.map { t => if t is .Is { k } { .Some(k) } else { .None } }
     }
     // All rows have a value in the same places, and each variable has only one kind.
@@ -587,7 +588,8 @@ priv fn joiner_for(mut e: Engine, p: Program, dbs: Vec<view State>, at: u64, src
     let facts = facts_with(mut e, p, dbs[src], src, a)?
     let left = m.tabled
     for j in e.batch.tables { left -= j.e.len() }
-    if facts > left || e.batch.seen[at].saturating_mul(CHEAPER) < facts { return .None }
+    let cheaper = if is_number_itself(dbs[src].attrs[a].kind) { CHEAPER[0] } else { CHEAPER[1] }
+    if facts > left || e.batch.seen[at].saturating_mul(cheaper) < facts { return .None }
     let j = Joiner { src, a, by, timed, whole: true, e: [], v: [], t: [], next: [], slots: [], shift: 0 }
     let out = nothing_found()
     // Of what is no number only a few different ones can be kept.
@@ -709,7 +711,43 @@ priv fn hand_on(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order:
     out.e.clear()
     out.v.clear()
     out.t.clear()
+    if next.n >= m.many && can_merge(e, p, dbs, b, order, at, c, next) { leave_one(mut e, at, mut next, mut m) }
     walk_columns(mut e, p, dbs, b, order, at + 1, move next, false, mut m)?
+}
+
+/// Whether rows that are the same now, since step `at` was the last to ask for some variable, can go on as one. Not if a row
+/// more of the same would count for the answer, or if `run_rows` takes over, which can't count them for `:max-rows`.
+priv fn can_merge(e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, c: Cols, next: Cols) -> bool {
+    if p.once || e.batch.alike[at] { return false }
+    let known: Vec<bool> = next.vars.map { x => !x.is_empty() }
+    let dropped = clause_vars(b.clauses[order[at]].step, false).any { i => !known[i] }
+    for i in 0..known.len() { if !c.vars[i].is_empty() && !known[i] { dropped = true } }
+    if !dropped { return false }
+    for x in order.view_of()[at + 1..order.len()] {
+        if !suits(dbs, e.batch.kinds, b.clauses[x], known) { return false }
+        for i in clause_vars(b.clauses[x].step, false) { known[i] = true }
+    }
+    true
+}
+
+/// Leaves one of all rows that are the same. If there are hardly any, the next ones of this step are not tried.
+priv fn leave_one(mut e: Engine, at: u64, mut c: Cols, mut m: Meter) {
+    let cols: Vec<u64> = []
+    for i in 0..c.vars.len() { if !c.vars[i].is_empty() { cols.push(i) } }
+    let d = different(cols.len())
+    let (row, keep, times): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for r in 0..c.n {
+        row.clear()
+        for i in cols { row.push(c.vars[i][r]) }
+        let n = if c.times.is_empty() { 1u64 } else { c.times[r] }
+        let (place, fresh) = d.place(row)
+        if fresh { keep.push(r); times.push(n) } else { times[place] = times[place].saturating_add(n) }
+    }
+    if keep.len() * 8 > c.n * 7 { e.batch.alike[at] = true; return }
+    c.n = keep.len()
+    m.merged += 1
+    for i in cols { c.vars[i] = [c.vars[i][r] for r in keep] }
+    c.times = move times
 }
 
 /// Keeps the rows of `c`, as `land_row`.

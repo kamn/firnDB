@@ -1678,7 +1678,7 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
 /// And `ahead`: how often the first rows were found without the others, and how often that was given up. `read` is how many facts the first step found, and with
 /// `whole` it reads all of them. From `many` rows on they go as columns, never if that is the highest number, and `columns` is how often they did: see batch.blood.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0 }
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0 }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
