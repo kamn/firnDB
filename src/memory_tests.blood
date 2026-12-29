@@ -131,3 +131,100 @@ test "what is unpacked in memory answers as the file does, after each change and
     proof.assert_ok()
     if seen[0] < 500 || seen[1] < 500 { std.test.fail_msg("too few of a kind: ${seen[0]} ${seen[1]} ${seen[2]}") }
 }
+
+// ---- Reads that fail while an attribute comes in ----
+
+/// The file of `linked`, with facts that ended.
+priv fn linked_and_changed() needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    linked()?
+    let db = start("/f.firn", false, Limits { facts: 40, cache: 0, block: 200 })?
+    defer Db.close(move db)
+    let ops: Vec<Op> = []
+    for e in 1..31u64 { if e % 2 == 0 { ops.push(add(e, "boss", .Ref { e: 1 + e * 11 % 30 })); ops.push(add(e, "s", text("other $e"))); ops.push(del(e, "l", .Ref { e: 1 + e % 30 })) } }
+    let _ = db.transact(ops)?
+}
+
+/// Asks each of `FAILING` twice, now and as of before the last change, by rows or by columns. Each attribute comes in as soon as it is asked for, or never without `memory`. `kept` gets what is in memory then.
+priv fn asked_twice(memory: bool, many: u64, read_eio_at: u64, mut kept: Vec<(u64, bool, Vec<str>)>) -> Vec<str> needs { std.sys.Fs, std.sim.Disk } fails { Error } {
+    let db = start("/f.firn", false, Limits { facts: 40, cache: 0, block: 200, memory: if memory { 32_000_000 } else { 0 }, first: 0 })?
+    defer Db.close(move db)
+    let got: Vec<str> = []
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at })
+    for old in [false, true] { for q in FAILING { for _i in 0..2u64 {
+        let inputs: Vec<Cell> = if q.contains("%") { [word("[[(far ?a ?b) [?a :l ?b]] [(far ?a ?b) [?a :l ?c] (far ?c ?b)]]"), ent(1)] } else { [] }
+        let m = Meter { many }
+        let s = if old { db.as_of(db.t() - 1) } else { db.now() }
+        got.push(try { "${answer(q, [.Now { s }], inputs, mut m)?}" } catch { Error.Io { .. } => "io", Error.Corrupt { .. } => "corrupt", e => "$e" })
+    } } }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let attrs: view Vec<Attr> = db.schemas[db.schemas.len() - 1].attrs
+    for a in 0..attrs.len() { let kind = attrs[a].kind; db.memory.with({ mut m => if a < m.cols.len() && m.cols[a].here { kept.push((a, m.cols[a].whole && m.cols[a].pins == 0, listed(m.cols[a], kind))) } }) }
+    got
+}
+
+/// Whether what is in memory is all that the attributes have, with what ended or without.
+priv fn is_all(kept: Vec<(u64, bool, Vec<str>)>, all: Vec<(u64, bool, Vec<str>)>) -> bool { kept.all { k => all.any { x => x.0 == k.0 && (if k.1 { x.2 == k.2 } else { x.2.filter({ l => l.starts_with("false") }) == k.2 }) } } }
+
+test "a read that fails while an attribute comes into memory is told, and no part of the attribute stays" {
+    for many in [1u64, std.u64.MAX] {
+        let (want, all): (Vec<str>, Vec<(u64, bool, Vec<str>)>) = ([], [])
+        let failed: u64 = 0
+        for at in 0..100_000u64 {
+            let kept: Vec<(u64, bool, Vec<str>)> = []
+            let got = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { linked_and_changed()?; asked_twice(true, many, at, mut kept)? }
+            if at == 0 {
+                want = got
+                all = kept
+                let none: Vec<(u64, bool, Vec<str>)> = []
+                // By rows two of the four are only read as a whole, and nobody looks anything up there.
+                let far = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { linked_and_changed()?; asked_twice(false, many, 0, mut none)? }
+                if far != want || !none.is_empty() || all.len() != (if many == 1 { 4 } else { 2 }) || !(all.all { x => x.1 }) { std.test.fail_msg("many $many: $want\n from the file $far\n ${all.len()} attributes in memory") }
+                continue
+            }
+            let odd = 0u64
+            for i in 0..got.len() { if got[i] == "io" { odd += 1 } else if got[i] != want[i] { std.test.fail_msg("many $many read $at, answer $i: ${got[i]}\n and not ${want[i]}") } }
+            if odd > 1 { std.test.fail_msg("many $many read $at: one read failed and $odd answers") }
+            if !is_all(kept, all) { std.test.fail_msg("many $many read $at: $kept\n and not $all") }
+            if odd == 1 { failed += 1 } else if failed > 0 { break }
+        }
+        if failed < 20 { std.test.fail_msg("many $many: only $failed reads failed") }
+    }
+}
+
+test "with a damaged block an attribute stays in the file, and only who needs the block hears of it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        linked_and_changed()?
+        let good = std.sys.Fs.read("/f.firn")?
+        let all: Vec<(u64, bool, Vec<str>)> = []
+        let _ = asked_twice(true, 1, 0, mut all)?
+        let (said, fine, away, broken): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        let i = DATA
+        while i < good.len() {
+            let b = good.clone()
+            b[i] = b[i] ^ 255
+            i += 37
+            for many in [1u64, std.u64.MAX] {
+                let (none, kept): (Vec<(u64, bool, Vec<str>)>, Vec<(u64, bool, Vec<str>)>) = ([], [])
+                std.sys.Fs.write("/f.firn", b)?
+                let far = try { asked_twice(false, many, 0, mut none)? } catch { Error.Corrupt { .. } => continue, e => fail e }
+                std.sys.Fs.write("/f.firn", b)?
+                let near = asked_twice(true, many, 0, mut kept)?
+                if near != far { std.test.fail_msg("byte ${i - 37} many $many: $near\n and from the file $far") }
+                if !is_all(kept, all) { std.test.fail_msg("byte ${i - 37} many $many: $kept\n and not $all") }
+                if kept.len() < all.len() { away += 1 }
+                if far.contains("corrupt") { said += 1 } else { fine += 1 }
+            }
+            // The estimate before it often meets the damage first, so each attribute is also read without one.
+            std.sys.Fs.write("/f.firn", b)?
+            let db = try { start("/f.firn", false, Limits { facts: 40, cache: 0, block: 200 })? } catch { Error.Corrupt { .. } => continue, e => fail e }
+            defer Db.close(move db)
+            for x in all {
+                let kind = db.now().attrs[x.0].kind
+                let c = try { unpacked(db, x.0, true, std.u64.MAX)? } catch { Error.Corrupt { .. } => { broken += 1; continue }, e => fail e }
+                if c is .Some(k) && listed(k, kind) == x.2 { continue }
+                std.test.fail_msg("byte ${i - 37}: attribute ${x.0} is read with a hole")
+            }
+        }
+        if said < 20 || fine < 20 || away < 20 || broken < 20 { std.test.fail_msg("$said $fine $away $broken") }
+    }
+}
