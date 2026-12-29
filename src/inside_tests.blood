@@ -299,7 +299,7 @@ test "damage in a session inside is told, and is no matter for the rest" { provi
 test "a session inside has a name, and what isn't possible is said" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     std.sys.Fs.make_dir_all("/db")?
     let before = { let db = start("/db/x.firn", true, Limits {})?; defer Db.close(move db); ana_and_ben(mut db)?; std.sys.Fs.read("/db/x.firn")? }
-    assert before[4] == 4
+    assert before[4] == 12
     filled(Limits {})?
     let on: Vec<str> = ["/db/m.firn"]
     let told: Vec<str> = []
@@ -331,10 +331,10 @@ test "a session inside has a name, and what isn't possible is said" { provide { 
     // Without any inside, the file is again one that older versions read.
     let db = Db.open("/db/m.firn")?
     defer Db.close(move db)
-    assert std.sys.Fs.read("/db/m.firn")?[4] == 6
+    assert std.sys.Fs.read("/db/m.firn")?[4] == 14
     db.drop_session("#b")?
     db.drop_session("#a")?
-    assert std.sys.Fs.read("/db/m.firn")?[4] == 4 && db.sessions().is_empty() && db.verify()?.is_empty()
+    assert std.sys.Fs.read("/db/m.firn")?[4] == 12 && db.sessions().is_empty() && db.verify()?.is_empty()
     // The next one takes the room of those before.
     let size = std.sys.Fs.size(db.fd)?
     for i in 0..5u64 { begin_inside(mut db, "#t", "", new_file(origin(Mark { base: .Some(Base { t: db.mark.t, hash: db.mark.hash, top: db.top }), ..genesis(false) })))?; if i < 4 { db.drop_session("#t")? } }

@@ -132,7 +132,7 @@ priv fn write_without(db: Db, x: Doomed, who: Set<u64>, path: str, mode: u32, mu
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
         let to = if mode == 0 { std.sys.Fs.open(path, .ReadWriteCreate)? } else { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, mode)? }
         defer std.sys.Fs.close_quiet(move to)
-        let last = genesis(false)
+        let last = Mark { tight: db.mark.tight, ..genesis(false) }
         put_at(whole_file(to), 0, new_file(last).view_of())?
         let (b, from) = (std.bytes.Bytes.new(), DATA)
         for t in 1..db.mark.t + 1 {

@@ -392,7 +392,7 @@ test "what can't be done with a part is said" { provide { std.sim.SimDisk, std.s
     { let s = Db.start_session(["/m.firn"], "/s.firn")?; Db.close(move s) }
     { let s = Db.start_session(["/m.firn"], "#s")?; Db.close(move s) }
     let was = std.sys.Fs.read("/p.firn")?
-    assert was[4] == 7 && std.sys.Fs.read("/p.firn")?[4096 + 4] == 7
+    assert was[4] == 15 && std.sys.Fs.read("/p.firn")?[4096 + 4] == 15
     let db = Db.open("/m.firn")?
     defer Db.close(move db)
     let said: Vec<(str, str)> = [

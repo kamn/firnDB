@@ -29,6 +29,8 @@ const SESSION: u64 = 0x0000_0005_746f_6c63
 const HOST: u64 = 0x0000_0006_746f_6c63
 /// A part: see part.blood. The rest is as for `HOST`.
 const PART: u64 = 0x0000_0007_746f_6c63
+/// Added to each of these if the blocks of its indexes are compressed. Who doesn't know of that refuses the file.
+const TIGHT: u64 = 0x0000_0008_0000_0000
 const IS_RUN: u64 = 0x8000_0000_0000_0000
 
 /// How much is in memory. After so many facts or bytes of values, the next commit writes a run first. `cache` is for
@@ -700,7 +702,7 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> (Vec<Datom>, Vec<Hit>) needs { std
 
 /// Every frame up to `end` was acknowledged. `t` and `hash` are the ones of the last frame. `foot` is the one of the
 /// last run, and has the length 0 if there is none. `book` is the list of sessions inside, if there are any, and always in a `part`. `list` counts them: a run can leave `t` and `end` as they are.
-priv struct Mark { t: u64, end: u64, hash: [u8; 32], foot: Link, list: u64, old: bool, base: Option<Base> = .None, book: Option<Link> = .None, part: bool = false }
+priv struct Mark { t: u64, end: u64, hash: [u8; 32], foot: Link, list: u64, old: bool, base: Option<Base> = .None, book: Option<Link> = .None, part: bool = false, tight: bool = false }
 
 /// Where a session began: after transaction `t` of its main database, whose frame has that hash. No entity was above `top`.
 /// Its log begins at `from`. If it was moved up, all before that is as it was, and ends with its last mark then.
@@ -727,7 +729,7 @@ priv fn four(h: [u8; 32]) -> [u64; 4] { [u64_at(h, 0), u64_at(h, 8), u64_at(h, 1
 
 priv fn bytes_of(m: Mark) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    b.push_u64_le(if m.old { OLD_MAGIC } else if m.base is .Some(_) { SESSION } else if m.part { PART } else if m.book is .Some(_) { HOST } else { MAGIC })
+    b.push_u64_le(if m.old { OLD_MAGIC } else { (if m.base is .Some(_) { SESSION } else if m.part { PART } else if m.book is .Some(_) { HOST } else { MAGIC }) | (if m.tight { TIGHT } else { 0 }) })
     b.push_u64_le(m.t)
     b.push_u64_le(m.end)
     b.push_bytes(m.hash)
@@ -746,13 +748,15 @@ priv fn bytes_of(m: Mark) -> std.bytes.Bytes {
 
 priv fn read_mark(b: [u8], at: u64) -> Option<Mark> {
     if at + 144 > b.len { return .None }
-    let (old, session) = (u64_at(b, at) == OLD_MAGIC, u64_at(b, at) == SESSION)
-    let part = u64_at(b, at) == PART
-    let host = part || u64_at(b, at) == HOST
+    let old = u64_at(b, at) == OLD_MAGIC
+    let tight = !old && u64_at(b, at) & TIGHT != 0
+    let magic = if tight { u64_at(b, at) - TIGHT } else { u64_at(b, at) }
+    let (session, part) = (magic == SESSION, magic == PART)
+    let host = part || magic == HOST
     let sum = at + (if old { 56 } else if session { 168 } else if host { 160 } else { 112 })
-    if sum + 32 > b.len || (!old && !session && !host && u64_at(b, at) != MAGIC) || std.hash.blake3(b[at..sum]) != hash_at(b, sum) { return .None }
+    if sum + 32 > b.len || (!old && !session && !host && magic != MAGIC) || std.hash.blake3(b[at..sum]) != hash_at(b, sum) { return .None }
     let foot = if old { no_foot() } else { Link { at: u64_at(b, at + 56), len: u64_at(b, at + 64), hash: Sum { b: hash_at(b, at + 72) } } }
-    .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, list: if old { 0 } else { u64_at(b, at + 104) }, old, base: if session { .Some(Base { t: u64_at(b, at + 112), hash: hash_at(b, at + 120), top: u64_at(b, at + 152), from: u64_at(b, at + 160) }) } else { .None }, book: if host { .Some(Link { at: u64_at(b, at + 112), len: u64_at(b, at + 120), hash: Sum { b: hash_at(b, at + 128) } }) } else { .None }, part })
+    .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, list: if old { 0 } else { u64_at(b, at + 104) }, old, base: if session { .Some(Base { t: u64_at(b, at + 112), hash: hash_at(b, at + 120), top: u64_at(b, at + 152), from: u64_at(b, at + 160) }) } else { .None }, book: if host { .Some(Link { at: u64_at(b, at + 112), len: u64_at(b, at + 120), hash: Sum { b: hash_at(b, at + 128) } }) } else { .None }, part, tight })
 }
 
 /// Runs had another form in format 2, and frames in format 3. Both were trials, and nothing in firnDB reads them any more.
@@ -763,10 +767,10 @@ priv fn trial_of(marks: [u8]) -> Option<u64> {
 
 priv fn no_foot() -> Link { Link { at: 0, len: 0, hash: Sum { b: [0u8; 32] } } }
 
-priv fn genesis(old: bool) -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32], foot: no_foot(), list: 0, old } }
+priv fn genesis(old: bool) -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32], foot: no_foot(), list: 0, old, tight: !old } }
 
 /// The mark before the first frame of the file that `m` is of.
-priv fn origin(m: Mark) -> Mark { let x = base_of(m); Mark { t: x.t, hash: x.hash, end: x.from, base: m.base, book: m.book, part: m.part, ..genesis(m.old) } }
+priv fn origin(m: Mark) -> Mark { let x = base_of(m); Mark { t: x.t, hash: x.hash, end: x.from, base: m.base, book: m.book, part: m.part, tight: m.tight, ..genesis(m.old) } }
 
 /// What a new file holds: the same mark in both slots.
 priv fn new_file(first: Mark) -> std.bytes.Bytes {
@@ -986,7 +990,7 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
         get_at(file_of(db), 0, DATA, mut marks)?
         if make {
             let first = origin(Mark { base, ..genesis(false) })
-            if size > DATA || !(is_unborn(marks.view_of(), first) || (base is .None && is_unborn(marks.view_of(), genesis(true)))) { fail Error.Exists }
+            if size > DATA || !(is_unborn(marks.view_of(), first) || is_unborn(marks.view_of(), Mark { tight: false, ..first }) || (base is .None && is_unborn(marks.view_of(), genesis(true)))) { fail Error.Exists }
             marks = new_file(first)
             size = DATA
             put_at(file_of(db), 0, marks.view_of())?
@@ -1499,7 +1503,7 @@ priv fn ends_alone(k: str, by_entity: bool) -> bool { let r = Reading { k, at: 0
 /// hurry, and merges all at once. A `Moved` that isn't the last one of a `replay` needs no list and no mark, so it has
 /// none. `stuck`: it was a write or a flush that failed, and then nothing is written again.
 priv fn write_index(db: Db, room: Vec<Piece>, end: u64, last: bool, log: Option<Vec<Piece>>, move g: Merge, mut stuck: bool) -> Moved needs { std.sys.Fs } fails { Error } {
-    let w = write_in(file_of(db), room, db.limits.block)
+    let w = write_in(file_of(db), room, db.limits.block, db.mark.tight)
     try {
         let most: u64 = if log is .Some(_) { std.u64.MAX } else { db.limits.merge }
         // Its keys are read twice, and are longer than in the file. So it is over after some 50 steps, whatever its size, and

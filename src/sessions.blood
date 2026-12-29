@@ -633,7 +633,7 @@ priv fn inside_with(on: Vec<str>, name: str, how: How, limits: Limits) -> Db nee
     let below: str = if on.len() > 1 { on[on.len() - 1].clone() } else { "" }
     try {
         if how == .Make {
-            let first = Mark { base: .Some(Base { t: m.mark.t, hash: m.mark.hash, top: m.top }), ..genesis(false) }
+            let first = Mark { base: .Some(Base { t: m.mark.t, hash: m.mark.hash, top: m.top }), tight: m.mark.tight, ..genesis(false) }
             begin_inside(mut m, name, below, new_file(origin(first)))?
         }
         if on_of(m, name) != .Some(below.clone()) { fail refused("there is no session $name in the file that began on ${if below.is_empty() { "the database" } else { below }}") }

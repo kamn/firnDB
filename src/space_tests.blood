@@ -275,8 +275,8 @@ test "no commit writes much more than its share of a large merge" {
             for r in db.runs { large = std.num.max(large, length_of(r.parts)) }
             if db.merge.to > 0 && db.merge.run.size > 0 { on += 1 }
         }
-        // A run of three times as much was made of others, over many commits.
-        assert worst < 8 * l.merge && large > 3 * worst && runs < 11 && on > 50
+        // A run of twice as much was made of others, over many commits. Their share is of keys as they are read, and the run is compressed.
+        assert worst < 8 * l.merge && large > 2 * worst && runs < 11 && on > 50
         assert db.verify()?.is_empty()
     }
 }

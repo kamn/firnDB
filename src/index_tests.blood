@@ -92,7 +92,7 @@ priv fn assert_damage_is_met(part: u64) needs { std.test.Asserts } fails { Error
             if !odd_later.is_empty() { std.test.fail_msg("byte $i, later: $odd_later") }
         }
         // Most of what nothing said is in runs that were merged into others.
-        assert refused > 660 && said > 850 && silent > 330 && silent < 1340 && late > 70
+        assert refused > 660 && said > 850 && silent > 330 && silent < 1340 && late > 60
         for n in 0..good.len() {
             if n % 3 != part || (n > 144 && n < DATA && n % 512 > 2) { continue }
             std.sys.Fs.write("/d.firn", good.slice(0, n))?
@@ -258,7 +258,7 @@ test "a file of format 1 stays as it is" {
         defer Db.close(move db)
         let _ = db.declare(schema())?
         for t in 1..9u64 { let _ = db.transact([add(1, "user/name", text("n$t"))])? }
-        assert std.sys.Fs.read("/n.firn")?[4] == 4 && !db.runs.is_empty()
+        assert std.sys.Fs.read("/n.firn")?[4] == 12 && !db.runs.is_empty()
         // What a crash in `create` left of either is no database yet.
         std.sys.Fs.write("/o.firn", new_file(genesis(true)).view_of().to_vec().slice(0, 4100))?
         let again = Db.create("/o.firn")?

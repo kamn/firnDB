@@ -3,6 +3,9 @@
 ///   leaf      0 | for each key: shared, rest: varint | the rest
 ///   branch    1 | the same, and for each key: at u64 | len u64 | BLAKE3 of the block of the keys from this one on
 ///
+/// In a file whose mark says `tight` a block is compressed if that makes it smaller. It begins with the magic of zstd then, which
+/// is neither 0 nor 1. Its length and its hash are those of what is in the file.
+///
 /// `shared` is how many bytes a key has in common with the one before it. The keys of a branch are the
 /// shortest that part its blocks. Who has the link to the root can check every block before it reads a key in
 /// it: the keys of a damaged one could be read as anything.
@@ -104,12 +107,17 @@ priv fn forget(mut c: Cache, at: u64) {
 
 // ---- Reading ----
 
-/// Reads the block of `l`, and checks it.
+/// What a compressed block begins with.
+const ZSTD: u8 = 0x28
+
+/// Reads the block of `l`, checks it, and gives it as it was before it was compressed.
 priv fn read_block(fd: File, l: Link) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let raw = std.bytes.Bytes.new()
     get_at(fd, l.at, l.len, mut raw)?
     if raw.len() != l.len || sum_of(raw.view_of()) != l.hash { fail bad_block(l) }
-    raw
+    if raw.is_empty() || raw.byte(0) != ZSTD { return raw }
+    let .Ok(x) = (try std.compress.zstd.decompress(raw.view_of(), std.compress.zstd.DEFAULT_MAX_OUT)) else { fail bad_block(l) }
+    std.bytes.Bytes.from_vec(move x)
 }
 
 priv fn bad_block(l: Link) -> Error { Error.Corrupt { at: l.at, why: "a block of an index is damaged" } }
@@ -386,13 +394,13 @@ priv fn next_raw(mut m: Merged) -> Option<(str, u64)> needs { std.sys.Fs } fails
 /// Writes trees of keys, which must come in order, one after the other into the pieces of `room`. It is at `at` in piece
 /// `i`, and the last one has no end. `used` is where blocks are. Nothing points to a tree until somebody keeps the link
 /// that `finish` gives. `stuck`: a write failed.
-priv struct Writer { fd: File, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open>, stuck: bool, room: Vec<Piece>, i: u64, used: Vec<Piece> }
+priv struct Writer { fd: File, at: u64, out: std.bytes.Bytes, limit: u64, last: str, levels: Vec<Open>, stuck: bool, room: Vec<Piece>, i: u64, used: Vec<Piece>, tight: bool }
 
 /// The block of one level that isn't full yet. `from` is the key that it gets in the branch above.
 priv struct Open { raw: std.bytes.Bytes, n: u64, from: str, last: str }
 
-priv fn write_in(move fd: File, room: Vec<Piece>, limit: u64) -> Writer from { fd } {
-    Writer { fd, at: room[0].from, out: std.bytes.Bytes.new(), limit, last: "", levels: [], stuck: false, room: room.clone(), i: 0, used: [] }
+priv fn write_in(move fd: File, room: Vec<Piece>, limit: u64, tight: bool = false) -> Writer from { fd } {
+    Writer { fd, at: room[0].from, out: std.bytes.Bytes.new(), limit, last: "", levels: [], stuck: false, room: room.clone(), i: 0, used: [], tight }
 }
 
 /// Makes sure that the next `len` bytes fit where `w` is, and gives their place.
@@ -475,6 +483,11 @@ priv fn push_varint(mut b: std.bytes.Bytes, n: u64) {
 /// Ends the open block of `level`.
 priv fn end_block(mut w: Writer, level: u64) -> Link needs { std.sys.Fs } fails { Error } {
     let raw = std.mem.replace(mut w.levels[level].raw, std.bytes.Bytes.new())
+    // What is larger than this wouldn't be unpacked again.
+    if w.tight && raw.len() <= std.compress.zstd.DEFAULT_MAX_OUT {
+        let less = std.compress.zstd.compress(raw.view_of())
+        if less.len() < raw.len() { raw = std.bytes.Bytes.from_vec(move less) }
+    }
     let l = Link { at: place(mut w, raw.len())?, len: raw.len(), hash: sum_of(raw.view_of()) }
     w.out.push_bytes(raw.view_of())
     w.levels[level].n = 0
