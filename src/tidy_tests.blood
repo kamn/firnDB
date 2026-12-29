@@ -1,0 +1,344 @@
+/// A file that gets shorter while it is used has the same facts, also after a crash at any time.
+namespace firn
+
+/// Every commit moves something, if anything can. The blocks are small, so that small files have gaps.
+priv fn eager(most: u64) -> Limits { Limits { facts: 4, cache: 3000, block: 64, merge: 400, least: 0, tidy: .Gradual { waste: 0, at_most: most } } }
+
+priv fn never() -> Limits { Limits { tidy: .Off, ..eager(0) } }
+
+/// Transaction `i` + 2 of a file: some facts that stay, and some that end soon.
+priv fn grow(mut db: Db, i: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let ops: Vec<Op> = [add(1 + i, "user/name", text("n$i")), add(1 + i % 7, "task/percent", int((i % 90).to_i64()))]
+    if i % 3 == 0 { ops.push(add(1 + i % 5, "task/tag", text("${i}-".repeat(60)))) }
+    let _ = db.transact(ops)?
+}
+
+priv fn grown(path: str, l: Limits, n: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let db = start(path, true, l)?
+    defer Db.close(move db)
+    let _ = db.declare(schema())?
+    for i in 0..n { grow(mut db, i)? }
+}
+
+/// All that a file says about its facts, now and before.
+priv fn story_of(db: Db) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = ["${db.t()} ${std.enc.hex_str(db.root())}"]
+    for t in [db.t() / 3, db.t() / 2, db.t()] { for e in 1..12u64 { for a in ["user/name", "task/percent", "task/tag"] { out.push("$t $e $a ${db.as_of(t).all(e, a)?}") } } }
+    for t in 1..db.t() + 1 { out.push("${db.tx(t)?}") }
+    out
+}
+
+test "a file that gets shorter after each commit has the same facts as one that doesn't" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        for most in [1200u64, 3000, 1_000_000] {
+            let (x, y) = (start("/x.firn", true, eager(most))?, start("/y.firn", true, never())?)
+            let (moved, shorter): (u64, u64) = (0, 0)
+            {
+                defer Db.close(move x)
+                defer Db.close(move y)
+                let _ = x.declare(schema())?
+                let _ = y.declare(schema())?
+                for i in 0..150u64 {
+                    let was = x.mark.table
+                    grow(mut x, i)?
+                    grow(mut y, i)?
+                    if x.mark.table != was { moved += 1 }
+                    if disk_size(x.fd)? < disk_size(y.fd)? { shorter += 1 }
+                    assert !x.poisoned && x.root() == y.root()
+                    if i % 10 == 9 { if x.verify()?.get_cloned(0) is .Some(d) { std.test.fail_msg("$most, $i: $d") } }
+                }
+                assert story_of(x)? == story_of(y)?
+            }
+            // Only a step that saves more than its table takes is worth it.
+            if moved < 20 || shorter < 30 { std.test.fail_msg("$most: $moved, $shorter") }
+            // Again from the file, and with each of the marks alone.
+            let b = std.sys.Fs.read("/x.firn")?
+            let (z, other) = (start("/x.firn", false, eager(most))?, start("/y.firn", false, never())?)
+            {
+                defer Db.close(move z)
+                defer Db.close(move other)
+                assert story_of(z)? == story_of(other)? && z.verify()?.is_empty()
+                for slot in [0u64, SLOT] {
+                    let c = b.clone()
+                    c[slot + 60] = c[slot + 60] ^ 255
+                    std.sys.Fs.write("/w.firn", c)?
+                    let w = start("/w.firn", false, eager(most))?
+                    defer Db.close(move w)
+                    assert story_of(w)? == story_of(other)? && w.verify()?.is_empty()
+                    grow(mut w, 200)?
+                    assert w.verify()?.is_empty()
+                }
+            }
+            std.sys.Fs.remove("/x.firn")?
+            std.sys.Fs.remove("/y.firn")?
+        }
+    }
+}
+
+test "compact moves no more than it is told, goes on the next time, and changes nothing but the size" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        grown("/a.firn", never(), 150)?
+        let first: Vec<str> = []
+        {
+            let db = start("/a.firn", false, never())?
+            defer Db.close(move db)
+            first = story_of(db)?
+            let none = db.compact(NO_END, 99)?
+            assert none.moved == 0 && none.before == none.after && !none.more
+            let one = db.compact(1500)?
+            assert one.moved == 1500 && one.more && one.after < one.before && db.verify()?.is_empty() && story_of(db)? == first
+            let rest = db.compact()?
+            assert rest.before == one.after && rest.after < rest.before && !rest.more && db.verify()?.is_empty() && story_of(db)? == first
+            assert db.compact()?.moved == 0
+            // What is left of gaps is little.
+            assert length_of(without([Piece { from: DATA, to: rest.after }], join(on_disk(spread(db.map, without([Piece { from: DATA, to: db.mark.end }], free_in(db)))), table_places(db.mark)))) * 5 < rest.after
+        }
+        let db = start("/a.firn", false, never())?
+        defer Db.close(move db)
+        assert story_of(db)? == first
+        for i in 150..200u64 { grow(mut db, i)? }
+        assert db.verify()?.is_empty()
+        reindex_after(mut db)?
+    }
+}
+
+/// There is room again for what comes, and it can be compacted again.
+priv fn reindex_after(mut db: Db) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let first = story_of(db)?
+    let _ = db.compact()?
+    assert story_of(db)? == first && db.verify()?.is_empty()
+}
+
+test "a compacted file can be indexed again, copied, erased from, and have sessions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        grown("/a.firn", eager(2000), 100)?
+        let first: Vec<str> = []
+        { let db = start("/a.firn", false, eager(2000))?; defer Db.close(move db); assert db.mark.table is .Some(_); first = story_of(db)? }
+        assert backup_with("/a.firn", "/b.firn", [], eager(2000))?.mended.is_empty()
+        reindex_with("/a.firn", eager(2000))?
+        for path in ["/a.firn", "/b.firn"] {
+            let db = start(path, false, eager(2000))?
+            defer Db.close(move db)
+            assert story_of(db)? == first && db.verify()?.is_empty()
+        }
+        // Beside the file, and in it.
+        for name in ["/s.firn", "#s"] {
+            {
+                let s = session_with(["/b.firn"], name, .Make, eager(2000))?
+                defer Db.close(move s)
+                for i in 300..320u64 { grow(mut s, i)? }
+                if s.verify()?.get_cloned(0) is .Some(d) { std.test.fail_msg("$name: $d") }
+                assert s.now().get(1, "user/name")? == .Some(text("n0"))
+            }
+            let s = session_with(["/b.firn"], name, .Open, eager(2000))?
+            defer Db.close(move s)
+            assert s.now().get(320, "user/name")? == .Some(text("n319"))
+        }
+        {
+            let db = start("/b.firn", false, eager(2000))?
+            defer Db.close(move db)
+            assert (try { let _ = db.compact()?; "" } catch { e => "$e" }).contains("#s") && db.verify()?.is_empty()
+            let was = db.mark.table
+            for i in 100..130u64 { grow(mut db, i)? }
+            assert db.mark.table == was && db.verify()?.is_empty()
+            Db.drop_session(mut db, "#s")?
+            for i in 130..140u64 { grow(mut db, i)? }
+            assert db.mark.table != was && db.verify()?.is_empty()
+        }
+        // The one beside it finds its facts where they are now.
+        {
+            let s = session_with(["/b.firn"], "/s.firn", .Open, eager(2000))?
+            defer Db.close(move s)
+            assert s.now().get(3, "user/name")? == .Some(text("n2")) && (try { let _ = s.compact()?; "" } catch { e => "$e" }).contains("not a session")
+        }
+        let _ = erase_with("/a.firn", [3], "", eager(2000))?
+        let db = start("/a.firn", false, eager(2000))?
+        defer Db.close(move db)
+        assert db.now().get(3, "user/name")? is .None && db.now().get(4, "user/name")? == .Some(text("n3")) && db.verify()?.is_empty()
+    }
+}
+
+test "who reads while the file gets shorter gets the right answer, or hears that it moved" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        grown("/a.firn", eager(3000), 60)?
+        let db = start("/a.firn", false, eager(3000))?
+        defer Db.close(move db)
+        let r = read_with("/a.firn", [], Limits { cache: 0, ..eager(3000) })?
+        defer Db.close(move r)
+        let (right, moved): (u64, u64) = (0, 0)
+        for i in 60..160u64 {
+            let (t, want) = (r.t(), story_of(r)?)
+            grow(mut db, i)?
+            let got = try { story_of(r)? } catch { Error.Moved => [], e => fail e }
+            if got.is_empty() { moved += 1 } else { right += 1; assert got == want && r.t() == t }
+            r.refresh()?
+            assert r.t() == db.t() && r.root() == db.root()
+        }
+        assert right > 0 && moved > 5
+    }
+}
+
+test "a copy made while the file gets shorter has all that was there when it began" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        grown("/a.firn", eager(3000), 40)?
+        let db = start("/a.firn", false, eager(3000))?
+        defer Db.close(move db)
+        let moved: u64 = 0
+        for i in 40..100u64 {
+            let want = story_of(db)?
+            let seen = look_at(["/a.firn"], eager(3000), 0)?
+            defer Db.close(move seen)
+            for _k in 0..i % 4 { let was = db.mark.table; let n = db.t() - 1; grow(mut db, n)?; if db.mark.table != was { moved += 1 } }
+            assert copy_now(seen, [], "/half")? == (i % 4 > 0)
+            if !damage_in("/half", [], never())?.is_empty() { anew("/half", [], never())?; assert damage_in("/half", [], never())?.is_empty() }
+            let c = start("/half", false, never())?
+            defer Db.close(move c)
+            assert story_of(c)? == want
+        }
+        assert moved > 20
+    }
+}
+
+test "one damaged table is found and does no harm, and without both the file isn't opened" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        grown("/a.firn", eager(3000), 100)?
+        let good = std.sys.Fs.read("/a.firn")?
+        let .Some(m) = read_mark(good.view_of(), 0) else { fail Error.Moved }
+        let .Some(l) = m.table else { fail Error.Moved }
+        for i in 0..l.len {
+            let b = good.clone()
+            b[l.at[i % 2] + i] = b[l.at[i % 2] + i] ^ 255
+            std.sys.Fs.write("/b.firn", b)?
+            {
+                let db = start("/b.firn", false, never())?
+                defer Db.close(move db)
+                let found = db.verify()?
+                assert found.len() == 1 && found[0].at == l.at[i % 2] && found[0].why.contains("one of the two tables")
+            }
+            b[l.at[1 - i % 2] + i] = b[l.at[1 - i % 2] + i] ^ 255
+            std.sys.Fs.write("/b.firn", b)?
+            assert (try { let db = start("/b.firn", false, never())?; Db.close(move db); "" } catch { e => "$e" }).contains("both tables")
+        }
+    }
+}
+
+test "no bytes make the reader of tables crash" {
+    let proof = verify.check(name: "tables", seed: 5, trials: 5000) { mut t =>
+        let all: Vec<Stretch> = [Stretch { from: 0, to: DATA, is: 0 }, Stretch { from: 9000, to: 9000 + t.pick(500) + 1, is: 20_000 }, Stretch { from: 10_000, to: NO_END, is: 30_000 }]
+        let b = table_bytes(all, 77).view_of().to_vec()
+        if !(table_in(b.view_of()) is .Some(x) && x.stretches == all && x.was == 77) { return false }
+        for _i in 0..1 + t.pick(4) { let at = t.pick(b.len()); b[at] = t.pick(256).to_u8() }
+        if t.bool() { b = b.slice(0, t.pick(b.len())) }
+        if table_in(b.view_of()) is .Some(x) { x.stretches.len() >= 2 && x.stretches[0].to >= DATA } else { true }
+    }
+    proof.assert_ok()
+}
+
+// ---- The power fails, or the disk does ----
+
+priv fn moves_setup(n: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db")?
+    try { grown("/db/c.firn", never(), n)? } catch { e => fail io(e) }
+    std.sys.Fs.write(ACK, [(n + 1).to_u8()])?
+}
+
+priv fn moves_run(most: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let db = try { start("/db/c.firn", false, eager(most))? } catch { e => fail io(e) }
+    defer Db.close(move db)
+    std.sys.Fs.write(ACK, [db.t().to_u8()])?
+    for _i in 0..3u64 {
+        let i = db.t() - 1
+        try { grow(mut db, i)? } catch { e => fail io(e) }
+        std.sys.Fs.write(ACK, [db.t().to_u8()])?
+    }
+    let _ = try { db.compact()? } catch { e => fail io(e) }
+}
+
+/// It has what a file has that never moved anything, and goes on.
+priv fn moves_right() -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let acked = std.sys.Fs.read(ACK)?[0].to_u64()
+    try {
+        let db = start("/db/c.firn", false, eager(1500))?
+        defer Db.close(move db)
+        if db.t() < acked || db.t() > acked + 1 || !db.verify()?.is_empty() { return false }
+        if std.sys.Fs.exists("/twin.firn")? { std.sys.Fs.remove("/twin.firn")? }
+        grown("/twin.firn", never(), db.t() - 1)?
+        let twin = start("/twin.firn", false, never())?
+        defer Db.close(move twin)
+        if story_of(db)? != story_of(twin)? { return false }
+        for i in db.t() - 1..db.t() + 3 { grow(mut db, i)? }
+        db.verify()?.is_empty()
+    } catch { std.sys.IoError { .. } => false, e => { let _: Error = e; false } }
+}
+
+priv layer Tidies(n: u64, most: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } { moves_setup(n)?; std.sim.Disk.faults(ordered()) }
+    fn run() fails { std.sys.IoError } { moves_run(most)? }
+    fn verify() -> bool fails { std.sys.IoError } { moves_right()? }
+}
+
+test "a power cut at any write or flush while the file gets shorter, 1 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(20, 600) } { std.sim.sim_fs_cut_sweep()? }
+    swept("moves", s)
+    assert s.edges() > 40
+}
+test "a power cut at any write or flush while the file gets shorter, 2 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(31, 1500) } { std.sim.sim_fs_cut_sweep()? }
+    swept("moves", s)
+    assert s.edges() > 40
+}
+test "a power cut at any write or flush while the file gets shorter, 3 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(42, 5000) } { std.sim.sim_fs_cut_sweep()? }
+    swept("moves", s)
+    assert s.edges() > 40
+}
+test "a power cut at any write or flush while the file gets shorter, 4 of 4" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Tidies(53, 1_000_000) } { std.sim.sim_fs_cut_sweep()? }
+    swept("moves", s)
+    assert s.edges() > 40
+}
+
+test "a write, flush or read that fails while the file gets shorter loses nothing" {
+    let met: Vec<u64> = [0, 0, 0]
+    let said: str = ""
+    // Made on another disk: it counts from its start.
+    let made: Vec<u8> = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { moves_setup(31)?; std.sys.Fs.read("/db/c.firn")? }
+    for kind in 0..3u64 { for at in 1..90u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/c.firn", made.view_of().to_vec())?
+        std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
+        let acked: u64 = 32
+        let bad: str = try {
+            let db = start("/db/c.firn", false, eager(1500))?
+            defer Db.close(move db)
+            for _i in 0..3u64 { let i = db.t() - 1; grow(mut db, i)?; acked = db.t() }
+            let _ = db.compact()?
+            ""
+        } catch { e => "$e" }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if !bad.is_empty() { met[kind] += 1; said = bad }
+        std.sys.Fs.write(ACK, [acked.to_u8()])?
+        if !moves_right()? { std.test.fail_msg("kind $kind, at $at") }
+    } } }
+    if met[0] < 20 || met[1] < 20 || met[2] < 20 { std.test.fail_msg("$met $said") }
+}
+
+test "a file of an older version is made one of this version, with the same root" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("/o.firn", new_file(Mark { tight: false, ..genesis(false) }).view_of().to_vec())?
+        let first: Vec<str> = []
+        {
+            let db = start("/o.firn", false, eager(3000))?
+            defer Db.close(move db)
+            let _ = db.declare(schema())?
+            for i in 0..100u64 { grow(mut db, i)? }
+            first = story_of(db)?
+            assert !db.mark.tight && db.mark.table is .None && (try { let _ = db.compact()?; "" } catch { e => "$e" }).contains("upgrade")
+        }
+        let was = std.sys.Fs.read("/o.firn")?
+        assert was[4] == 4 && upgrade_with("/o.firn", never())? && !upgrade_with("/o.firn", never())?
+        let db = start("/o.firn", false, eager(3000))?
+        defer Db.close(move db)
+        assert story_of(db)? == first && db.mark.tight && db.verify()?.is_empty() && disk_size(db.fd)? < was.len()
+    }
+}

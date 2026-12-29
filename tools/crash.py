@@ -11,7 +11,7 @@ FIRN = os.path.abspath(sys.argv[1])
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 60
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
 ATTRS = "[{:name :batch, :kind :int} {:name :size, :kind :int} {:name :text, :kind :text}]"
-total = dict(kills=0, died=0, saved=0, kept=0, merged=0, copied=0, checks=0, read=0, erased=0)
+total = dict(kills=0, died=0, saved=0, kept=0, merged=0, copied=0, checks=0, read=0, erased=0, compacted=0)
 wrong, lock = [], threading.Lock()
 
 
@@ -112,6 +112,17 @@ def work(me, until):
                     total["saved"] += said
                     total["kept"] += n_batch in there and not said
                 must = there
+                if step % 4 == 3:
+                    # Everything moves while somebody reads, and that can be cut off at any time.
+                    reader = Reader(main, must, n_batch)
+                    reader.start()
+                    done, _ = killed(r.choice([r.uniform(0, 0.03), 60]), "compact", main)
+                    read = reader.done()
+                    assert batches(main) == must, "a compact changed what is there"
+                    firn("check", main)
+                    with lock:
+                        total["read"] += read
+                        total["compacted"] += done
                 if step % 10 == 9:
                     copy = os.path.join(d, "copy.firn")
                     if os.path.exists(copy):

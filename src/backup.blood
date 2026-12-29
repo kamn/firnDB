@@ -1,8 +1,8 @@
 /// A copy of the file as it was at one moment, and what changed since one. Both only read, and take no lock: the database can be open and
 /// be written meanwhile, by this program or another one.
 ///
-/// The log is never written over, and nor is what the last mark leads to before there is a newer list of runs. So what was read is whole, or
-/// that list has changed and this begins again.
+/// The log is never written over, though it can move, and nor is what the last mark leads to before there is a newer list of runs. So what was read is
+/// whole, or that list has changed and this begins again.
 namespace firn
 
 const TRIES: u64 = 5
@@ -52,7 +52,7 @@ priv fn backup_with(path: str, to: str, on: Vec<str>, limits: Limits) -> Backup 
 /// Where each session inside is, and its last mark.
 priv fn marks_inside(db: Db) -> Vec<(Vec<Piece>, Mark)> needs { std.sys.Fs } fails { Error } {
     let marks: Vec<(Vec<Piece>, Mark)> = []
-    for k in db.kept { marks.push((k.parts.clone(), best_mark(File { fd: db.fd, parts: .Some(k.parts) })?)) }
+    for k in db.kept { marks.push((k.parts.clone(), best_mark(pieces_in(db, k.parts))?)) }
     marks
 }
 
@@ -63,18 +63,46 @@ priv fn copy_now(db: Db, marks: Vec<(Vec<Piece>, Mark)>, half: str) -> bool need
         let to = std.sys.Fs.open(half, .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move to)
         std.sys.Fs.truncate(to, 0)?
-        copy_bytes(file_of(db), whole_file(to), db.mark.end)?
+        copy_places(db, to)?
         put_at(whole_file(to), 0, new_file(db.mark).view_of())?
         for m in marks {
-            let f = File { fd: to, parts: .Some(m.0) }
+            let f = File { fd: to, parts: .Some(m.0), map: .Some(db.map) }
             put_at(f, 0, new_file(m.1).view_of())?
             cut_off(f, m.1.end)?
         }
         flushed(to)?
     } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" }, _ => ? }
     let moved = is_past(best_mark(file_of(db))?, db.mark)
-    for m in marks { if is_past(best_mark(File { fd: db.fd, parts: .Some(m.0) })?, m.1) { moved = true } }
+    for m in marks { if is_past(best_mark(pieces_in(db, m.0))?, m.1) { moved = true } }
     moved
+}
+
+/// Copies the file to where all was on the disk when `db` was opened. If something moves meanwhile, it is read from its new place: what the log says at a
+/// place never changes, only where on the disk that is. So the log is whole in the copy, however long this takes.
+priv fn copy_places(db: Db, to: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let (map, list) = (db.map.clone(), db.seen)
+    // The last stretch can be empty, with nothing right before it.
+    let last = stretches_of(db)
+    cut_off(whole_file(to), last[last.len() - 1].is + db.mark.end - last[last.len() - 1].from)?
+    for s in spread(stretches_of(db), [Piece { from: 0, to: db.mark.end }]) {
+        let at = s.from
+        while at < s.to {
+            let n = std.num.min(s.to - at, 1_000_000)
+            let b = std.bytes.Bytes.new()
+            for _i in 0..100u64 {
+                b.clear()
+                get_at(File { fd: db.fd, parts: .None, map: .Some(map) }, at, n, mut b)?
+                let m = best_mark(whole_file(db.fd))?
+                if m.list == list { break }
+                // Somebody can write over the table right now. Then there is another one.
+                try { let t = read_table(db.fd, m)?; map = move t.stretches; list = m.list } catch { Error.Corrupt { .. } => continue, e => fail e }
+            }
+            if b.len() < n { fail Error.Corrupt { at, why: "the file ends before its last transaction does" } }
+            put_at(whole_file(to), s.is + at - s.from, b.view_of())?
+            at += n
+        }
+    }
+    if db.mark.table is .Some(l) { let b = table_bytes(db.map, db.was); for at in l.at { put_at(whole_file(to), at, b.view_of())? } }
 }
 
 priv fn is_past(a: Mark, b: Mark) -> bool { a.t != b.t || a.list != b.list }

@@ -50,7 +50,7 @@ priv fn erase_with(path: str, ents: [u64], attr: str, limits: Limits) -> Erased 
     if x.values.len() == 0 { fail refused("there is nothing to erase") }
     let half = "$file.part"
     errdefer drop_half(half)
-    write_without(db, x, who, half, mode, mut gone)?
+    write_without(db, x, who, half, mode, db.mark.tight, mut gone)?
     reindex_with(half, limits)?
     {
         let new = start(half, false, limits)?
@@ -125,14 +125,43 @@ priv fn spared(x: Doomed, who: Set<u64>, tx: Tx, inside: bool) -> Option<Tx> {
     .Some(Tx { t: tx.t, at: tx.at, attrs: tx.attrs.clone(), datoms, merged, read, erased: .Some(Erasure { at: x.at, top: if inside { .None } else { .Some(x.top) } }) })
 }
 
+/// Makes a file of an older version one of this version, which is smaller and can be compacted. Older versions can't read it then. A new file is written
+/// beside it, checked as `verify` does, and then takes its place in one step, so there must be room for both. All facts and the history stay, and so does
+/// `root`, except for a file of format 1. False if there was nothing to do.
+///
+/// Refused if there are sessions inside. Nobody else may have the file open to write it.
+pub fn Db.upgrade(path: str) -> bool needs { std.sys.Fs } fails { Error } { upgrade_with(path, Limits {})? }
+
+priv fn upgrade_with(path: str, limits: Limits) -> bool needs { std.sys.Fs } fails { Error } {
+    let (file, mode) = try { let x = std.sys.Fs.resolve(path)?; let s = std.sys.Fs.stat(x)?; (x, s.mode.to_u32() & 0o777) } catch { std.sys.IoError { path: p, kind } => fail Error.Io { what: "$p: ${kind.message()}" } }
+    let db = start(file, false, limits)?
+    defer Db.close(move db)
+    if db.mark.tight { return false }
+    if !db.kept.is_empty() { fail refused("there are sessions inside: ${std.text.join(db.kept.map { k => k.name.clone() }, ", ")}. Merge them and drop them, or split them off") }
+    let half = "$file.part"
+    errdefer drop_half(half)
+    let gone = Erased { facts: 0, transactions: 0 }
+    write_without(db, Doomed { a: .None, values: Set.new(), words: Set.new(), at: 0, top: db.top }, Set.new(), half, mode, true, mut gone)?
+    reindex_with(half, limits)?
+    {
+        let new = start(half, false, limits)?
+        defer Db.close(move new)
+        if new.verify()?.get_cloned(0) is .Some(d) { fail Error.Corrupt { at: d.at, why: "the new file isn't right, and the old one stays: ${d.why}" } }
+        if new.t() != db.t() || (!db.mark.old && new.root() != db.root()) { fail Error.Corrupt { at: 0, why: "the new file isn't the same, and the old one stays: this is a mistake in firnDB" } }
+        let _ = new.compact()?
+    }
+    put_there(half, file)?
+    true
+}
+
 /// Writes the log of `db` without what goes to `path`, and no indexes. What stays before the first change is the same to the last byte.
-priv fn write_without(db: Db, x: Doomed, who: Set<u64>, path: str, mode: u32, mut gone: Erased) needs { std.sys.Fs } fails { Error } {
+priv fn write_without(db: Db, x: Doomed, who: Set<u64>, path: str, mode: u32, tight: bool, mut gone: Erased) needs { std.sys.Fs } fails { Error } {
     try {
         // What a crash left there can have other rights.
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
         let to = if mode == 0 { std.sys.Fs.open(path, .ReadWriteCreate)? } else { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, mode)? }
         defer std.sys.Fs.close_quiet(move to)
-        let last = Mark { tight: db.mark.tight, ..genesis(false) }
+        let last = Mark { tight, ..genesis(false) }
         put_at(whole_file(to), 0, new_file(last).view_of())?
         let (b, from) = (std.bytes.Bytes.new(), DATA)
         for t in 1..db.mark.t + 1 {

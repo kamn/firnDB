@@ -1,7 +1,7 @@
 /// `firn`: an immutable fact database in one file, with the rules of the data kept in the file.
 Package {
     name: "firn"
-    version: "0.0.4"
+    version: "0.0.5"
     caps: [.Clock, .Fs]
     // A test reads with several threads, from a file in a temporary folder.
     test_caps: [.Clock, .Env, .Fs, .Scheduler]

@@ -150,7 +150,7 @@ pub fn Db.refresh(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if db.reader { return look_anew(mut db)? }
     if db.under.is_empty() { return }
     db.under[0].refresh()?
-    if db.under[0].inside { let to = pieces_of(db.under[0].under, db.on[db.on.len() - 1])?; db.under[0].parts = move to }
+    if db.under[0].inside { let to = pieces_of(db.under[0].under, db.on[db.on.len() - 1])?; let map = map_of(db.under[0].under); db.under[0].parts = move to; db.under[0].map = move map }
     if last_list(file_of(db.under[0]))? == db.under[0].seen { return }
     let b = base_of(db.mark)
     for i in 0..9u64 {
@@ -570,7 +570,7 @@ pub fn Db.split_off(mut db: Db, name: str, path: str) needs { std.sys.Fs } fails
     may_go(db, name)?
     if is_name(path) { fail refused("that is a name for a session inside, and not a path") }
     let parts = db.kept.find({ k => k.name == name }).map({ move k => k.parts.clone() }) ?? []
-    let from = File { fd: db.fd, parts: .Some(parts) }
+    let from = pieces_in(db, parts)
     let end = end_by_marks(from)?
     let half = "$path.part"
     try {
@@ -615,7 +615,7 @@ pub fn Db.bring_in(mut db: Db, path: str, name: str, below: str = "") needs { st
         defer Db.close(move s)
         if db.kept.find({ k => k.name == name }) is .Some(k) {
             let parts = k.parts.clone()
-            let there = File { fd: db.fd, parts: .Some(parts) }
+            let there = pieces_in(db, parts)
             if end_by_marks(there)? != s.mark.end || !is_same(file_of(s), there, s.mark.end)? { fail Error.Exists }
         } else { keep_inside(mut db, name, below, std.bytes.Bytes.new(), .Some(file_of(s)), s.mark.end)? }
     }
@@ -659,6 +659,9 @@ priv fn begin_inside(mut db: Db, name: str, below: str, first: std.bytes.Bytes) 
 
 priv fn on_of(db: Db, name: str) -> Option<str> { if !db.under.is_empty() { on_of(db.under[0], name) } else { db.kept.find({ k => k.name == name }).map({ move k => k.on.clone() }) } }
 
+/// Where everything is in the file at the bottom of `under`. It stays while there are sessions inside.
+priv fn map_of(under: Vec<Db>) -> Vec<Stretch> { if under.is_empty() { [] } else if under[0].under.is_empty() { under[0].map.clone() } else { map_of(under[0].under) } }
+
 /// The pieces of the session `name`, from the database at the bottom of `under`.
 priv fn pieces_of(under: Vec<Db>, name: str) -> Vec<Piece> fails { Error } {
     if under.is_empty() { fail refused("$name is the name of a session inside a file: open it with the path of the file before it") }
@@ -693,7 +696,7 @@ priv fn keep_inside(mut db: Db, name: str, below: str, first: std.bytes.Bytes, f
     let room = room_in(db, db.mark.end)
     let parts = take_room(mut room, std.num.max(n, db.limits.inside), db.limits.inside / 16)
     db.poisoned = true
-    let to = File { fd: db.fd, parts: .Some(parts) }
+    let to = pieces_in(db, parts)
     // What was there before is no part of the session.
     let zeros = std.bytes.Bytes.new()
     zeros.resize(std.num.min(length_of(parts), 1_000_000), 0)
@@ -715,7 +718,7 @@ priv fn take_out(mut db: Db, name: str) needs { std.sys.Fs } fails { Error } {
     write_book(mut db, move next, move room)?
     // Nobody finds the log of the session any more, also not who looks for that of the database without a list of what is free.
     db.poisoned = true
-    cut_off(File { fd: db.fd, parts: .Some(gone) }, 0)?
+    cut_off(pieces_in(db, gone), 0)?
     db.poisoned = false
 }
 
@@ -754,7 +757,7 @@ priv fn write_book(mut db: Db, move next: Vec<Kept>, move room: Vec<Piece>) need
             let gap = apart_by(l.len)
             for i in 0..room.len() { if room[i].to - room[i].from >= 2 * gap { l.at = room[i].from; room[i].from += 2 * gap; break } }
             json.resize(gap, 0)
-            try { for k in 0..2u64 { put_at(whole_file(db.fd), l.at + k * gap, json.view_of())? } } catch { e => { stuck = true; fail e } }
+            try { for k in 0..2u64 { put_at(around(file_of(db)), l.at + k * gap, json.view_of())? } } catch { e => { stuck = true; fail e } }
             db.mark.book = .Some(l)
         }
         db.kept = move next
@@ -789,7 +792,7 @@ priv fn sessions_at(f: File, l: Link) -> Vec<Kept> needs { std.sys.Fs } fails { 
         get_at(f, l.at + k * apart_by(l.len), l.len, mut b)?
         if sum_of(b.view_of()) != l.hash { continue }
         let kept = try { std.json.decode_bytes<Vec<Kept>>(b.view_of())? } catch { e => fail Error.Corrupt { at: l.at, why: "the list of sessions can't be read: $e" } }
-        let size = file_len(whole_file(f.fd))?
+        let size = file_len(around(f))?
         for k in kept { for p in k.parts { if p.from > p.to || p.to > size { fail Error.Corrupt { at: l.at, why: "session ${k.name} is not where the list says" } } } }
         return kept
     }

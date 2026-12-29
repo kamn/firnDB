@@ -1,6 +1,6 @@
 # Design: smaller files, and tidying as you go
 
-**Status: agreed, being built on the branch `smaller-files`.** Numbers marked *measured* come from a 20.2 MB test file with 470,000 facts, on one Mac. *Simulated* means worked out from that file's real layout.
+**Status: built for 0.0.5, except `.Punch`. How it works now is in [storage.md](storage.md#a-small-file). This says why.** Numbers marked *measured* come from a 20.2 MB test file with 470,000 facts, on one Mac. *Simulated* means worked out from that file's real layout.
 
 ## Goal
 
@@ -15,7 +15,7 @@ A firnDB file should be small, and stay small, without making anybody wait for a
 | Setting | What it does |
 |---|---|
 | `.Off` | Leaves gaps, and uses them again later, as today |
-| `.Punch` | Gives large gaps back to the disk. Nothing moves, and the file's listed length stays |
+| `.Punch` (not built) | Gives large gaps back to the disk. Nothing moves, and the file's listed length stays |
 | `.Gradual { waste: 10, at_most: 1_000_000 }` (default) | After a save, if at least 10% of the file is gaps, moves up to 1 MB and shortens the file |
 
 ```rust
@@ -49,38 +49,28 @@ firnDB already reads sessions inside a file in this way (`File.parts` in `src/sp
 
 ### 2. One step of tidying
 
-1. Copy up to `at_most` bytes from the end of the file into gaps nearer the front.
-2. Write the new table, and flush.
-3. Write the mark that leads to it, and flush.
-4. **One step later**, cut the old end off the file.
+1. Copy up to `at_most` bytes from the end of the file into gaps nearer the front, and write the new table there too.
+2. Flush, so that all of that gets to the disk before a mark does.
+3. Write both marks, one after the other, and flush.
+4. Now nothing leads to the end of the file any more: cut it off. If the power fails before that, the table says how long the file was, so that who opens it knows what is left there.
 
-Step 4 waits because firnDB keeps two marks, and after a crash the older one may be needed. Nothing that either mark leads to may be written over, cut off or punched. That is today's rule for reusing space, and it stays. My first trial of punching broke it, and erased the list of indexes.
-
-| | |
-|---|---|
-| Steps to tidy the test file, 1 MB each, 10% | 7 *(simulated)* |
-| Moved in total | 7.0 MB *(simulated)* |
-| File after that | 20.2 → 12.9 MB; 11.6 MB with no limits *(simulated)* |
-| A plain save | 3.4 ms *(measured, in a small script and not firnDB)* |
-| A save that also moves 1 MB | 10.9 ms, slowest 19 ms *(same script)* |
-| A save that also moves 0.25 MB | 11.3 ms *(same script)* |
-
-Moving less per save doesn't make it faster: the two extra flushes are what takes the time. So 1 MB is a good default.
+Measured in firnDB: a save that also does this takes 8 to 11 ms, and one took 28. A plain one takes 3 to 4.
 
 ### 3. Compressed blocks
 
 Each 4 KB block of an index is compressed with zstd before it is written, and kept unpacked in the cache. The hash is of what is on the disk. A block that doesn't get smaller is stored as it is.
 
-**Built, on the branch.** Test file, the same facts loaded by 0.0.4 and by the branch *(measured, on a busy Mac)*:
+Measured, with compressed blocks and `.Gradual` as the default:
 
-| | 0.0.4 | Branch |
-|---|---|---|
-| File | 20.2 MB | 10.9 MB |
-| Of that, gaps | 8.6 MB | 4.1 MB |
-| Without the gaps *(worked out)* | 11.6 MB | 6.8 MB |
-| Loading it, best of 3 | 1.50 s | 1.71 s |
-| One save | 4.0 ms | 4.0 ms |
-| Lookup, link query and total, from the cache | | no clear difference |
+| | 0.0.4 | 0.0.5 | SQLite |
+|---|---|---|---|
+| 470,000 facts | 20.2 MB | 6.8 MB | 7.8 MB with history |
+| 9 million facts | 369 MB | 136 MB, and 232 right after loading | 128 MB without history |
+| Loading the first, best of 3 | 1.43 s | 1.65 s | |
+| Loading the second, once | 35 s | 42 s | |
+| One city, 9 million facts, from the file | 14 ms | 24 ms | |
+| Lookup, 9 million facts, from the file | 26 µs | 42 µs | |
+| From memory | | the same | |
 
 ### 4. Punching holes
 
@@ -108,8 +98,7 @@ After an index was merged, gaps of 64 KB or more are given back to the disk: `F_
 This is the main new risk. Today the log can be read from front to back even if everything else is lost.
 
 1. The table is stored twice, apart from each other, as the list of sessions is today.
-2. If both are lost, the older mark still leads to the table before that one, with all it needs.
-3. If that is lost too, what was moved can only be found by searching for each transaction by the hash it must follow. That works as long as no transaction was cut in two, so cuts go between transactions wherever one fits.
+2. If both are lost, the file doesn't open, and it takes a backup. Both marks lead to the same table after a step, so the older one is no help. It is the same for the list of sessions.
 
 ## Old files
 

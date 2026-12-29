@@ -53,7 +53,9 @@ priv fn foot_place(l: Link) -> Vec<Piece> { if l.len == 0 { [] } else { [Piece {
 /// something that it calls free.
 priv fn free_in(db: Db) -> Vec<Piece> {
     let l = db.mark.foot
-    without(if l.at > db.reach { join(db.free, [Piece { from: db.reach, to: l.at }]) } else { db.free.clone() }, foot_place(l))
+    let all = without(if l.at > db.reach { join(db.free, [Piece { from: db.reach, to: l.at }]) } else { db.free.clone() }, foot_place(l))
+    // The list can be older than the table. That of a session inside is not about its own bytes.
+    if db.inside || db.map.is_empty() { all } else { without(all, holes(db.map)) }
 }
 
 /// Where the next run can be written: in what is free, if both marks lead to the same list, and from `end` on.
@@ -85,24 +87,63 @@ priv fn not_log(db: Db) -> Vec<Piece> { join(kept_places(db), free_in(db)) }
 
 // ---- A file, or some pieces of one ----
 
-/// What a database reads and writes: a whole file, or for a session inside one its pieces, as if they were a file.
+/// What a database reads and writes: a whole file, or for a session inside one its pieces, as if they were a file. `map` is where on the disk that is:
+/// see tidy.blood.
 @derive(Copy)
-priv struct File { fd: view std.os.Fd, parts: Option<view Vec<Piece>> }
+priv struct File { fd: view std.os.Fd, parts: Option<view Vec<Piece>>, map: Option<view Vec<Stretch>> = .None }
 
 priv fn whole_file(fd: std.os.Fd) -> File from { fd } { File { fd, parts: .None } }
 
-priv fn file_of(db: Db) -> File from { db } { File { fd: db.fd, parts: if db.inside { .Some(db.parts) } else { .None } } }
+priv fn file_of(db: Db) -> File from { db } { File { fd: db.fd, parts: if db.inside { .Some(db.parts) } else { .None }, map: .Some(db.map) } }
+
+/// Some pieces of the file that `db` is in.
+priv fn pieces_in(db: Db, parts: Vec<Piece>) -> File from { db, parts } { File { fd: db.fd, parts: .Some(parts), map: .Some(db.map) } }
+
+/// All of the file that `f` is in.
+priv fn around(f: File) -> File from { f } { File { fd: f.fd, parts: .None, map: f.map } }
+
+/// `get_at` for a place in the whole file. What isn't there any more is read as zeros.
+priv fn get_whole(f: File, at: u64, len: u64, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let plain = if f.map is .Some(m) { m.is_empty() } else { true }
+    if plain { try { let _ = std.sys.Fs.read_at(f.fd, at, len, mut b)? } catch { e => fail Error.Io { what: "$e" } }; return }
+    let .Some(map) = f.map else { return }
+    let (from, end, i) = (at, at.saturating_add(len), stretch_at(map, at))
+    while from < end && i < map.len() {
+        let s = map[i]
+        if s.from > from { let n = std.num.min(end, s.from) - from; b.resize(b.len() + n, 0); from += n; continue }
+        let (n, had) = (std.num.min(end, s.to) - from, b.len())
+        try { let _ = std.sys.Fs.read_at(f.fd, s.is + from - s.from, n, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+        if b.len() - had < n { return }
+        from += n
+        i += 1
+    }
+}
+
+priv fn put_whole(f: File, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
+    let plain = if f.map is .Some(m) { m.is_empty() } else { true }
+    if plain { try { let _ = std.sys.Fs.write_at(f.fd, at, b)? } catch { e => fail Error.Io { what: "$e" } }; return }
+    let .Some(map) = f.map else { return }
+    let (from, end, i) = (at, at + b.len, stretch_at(map, at))
+    while from < end {
+        if i == map.len() || map[i].from > from { fail Error.Corrupt { at: from, why: "this place in the file is gone: this is a mistake in firnDB" } }
+        let s = map[i]
+        let n = std.num.min(end, s.to) - from
+        try { let _ = std.sys.Fs.write_at(f.fd, s.is + from - s.from, b[from - at..from - at + n])? } catch { e => fail Error.Io { what: "$e" } }
+        from += n
+        i += 1
+    }
+}
 
 /// Adds up to `len` bytes from `at` on to `b`, or fewer where the file ends.
 priv fn get_at(f: File, at: u64, len: u64, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
-    let .Some(parts) = f.parts else { try { let _ = std.sys.Fs.read_at(f.fd, at, len, mut b)? } catch { e => fail Error.Io { what: "$e" } }; return }
+    let .Some(parts) = f.parts else { get_whole(f, at, len, mut b)?; return }
     let (from, end) = (at, at + len)
     let start: u64 = 0
     for p in parts.view_of() {
         let stop = start + p.to - p.from
         if from < stop && from < end {
             let n = std.num.min(end, stop) - from
-            try { let _ = std.sys.Fs.read_at(f.fd, p.from + from - start, n, mut b)? } catch { e => fail Error.Io { what: "$e" } }
+            get_whole(f, p.from + from - start, n, mut b)?
             from += n
         }
         start = stop
@@ -111,13 +152,13 @@ priv fn get_at(f: File, at: u64, len: u64, mut b: std.bytes.Bytes) needs { std.s
 
 /// Fails if `l` says that something is behind the end of the file. A file from elsewhere can say anything.
 priv fn in_file(f: File, l: Link) needs { std.sys.Fs } fails { Error } {
-    let size = file_len(whole_file(f.fd))?
+    let size = file_len(around(f))?
     if l.at > size || l.len > size { fail Error.Corrupt { at: 0, why: "what a mark leads to is not in the file" } }
 }
 
 /// `Full` if that is more than a session inside has, and then nothing was written.
 priv fn put_at(f: File, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
-    let .Some(parts) = f.parts else { try { let _ = std.sys.Fs.write_at(f.fd, at, b)? } catch { e => fail Error.Io { what: "$e" } }; return }
+    let .Some(parts) = f.parts else { put_whole(f, at, b)?; return }
     let has: u64 = 0
     for p in parts.view_of() { has += p.to - p.from }
     if at + b.len > has { fail Error.Full { need: at + b.len } }
@@ -127,7 +168,7 @@ priv fn put_at(f: File, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
         let stop = start + p.to - p.from
         if from < stop && from < end {
             let n = std.num.min(end, stop) - from
-            try { let _ = std.sys.Fs.write_at(f.fd, p.from + from - start, b[from - at..from - at + n])? } catch { e => fail Error.Io { what: "$e" } }
+            put_whole(f, p.from + from - start, b[from - at..from - at + n])?
             from += n
         }
         start = stop
@@ -141,7 +182,12 @@ const ZEROS: u64 = 31
 
 /// How long the file is. A session inside ends with its last byte that isn't 0 behind the marks, or up to `ZEROS` later.
 priv fn file_len(f: File) -> u64 needs { std.sys.Fs } fails { Error } {
-    let .Some(parts) = f.parts else { return try { std.sys.Fs.size(f.fd)? } catch { e => fail Error.Io { what: "$e" } } }
+    let .Some(parts) = f.parts else {
+        let size = disk_size(f.fd)?
+        // Who has a table goes on with its last stretch.
+        if f.map is .Some(m) && !m.is_empty() { let s = m[m.len() - 1]; return if size < s.is { 0 } else { s.from + size - s.is } }
+        return size
+    }
     let has: u64 = 0
     for p in parts.view_of() { has += p.to - p.from }
     let to = has
@@ -157,7 +203,15 @@ priv fn file_len(f: File) -> u64 needs { std.sys.Fs } fails { Error } {
 
 /// Ends the file at `end`, and flushes it.
 priv fn cut_off(f: File, end: u64) needs { std.sys.Fs } fails { Error } {
-    if f.parts is .None { try { std.sys.Fs.truncate(f.fd, end)? } catch { e => fail Error.Io { what: "$e" } } } else {
+    if f.parts is .None {
+        let to = end
+        if f.map is .Some(m) && !m.is_empty() {
+            let s = m[m.len() - 1]
+            if end < s.from { fail Error.Corrupt { at: end, why: "the file can't end here: this is a mistake in firnDB" } }
+            to = s.is + end - s.from
+        }
+        try { std.sys.Fs.truncate(f.fd, to)? } catch { e => fail Error.Io { what: "$e" } }
+    } else {
         let to = file_len(f)?
         let at = end
         while at < to {

@@ -1,0 +1,251 @@
+/// Makes the file shorter. A table says where on the disk each stretch of the file is, so something can move and all links to it stay as they are.
+///
+///   table    was | how many | for each stretch: from, less the end of the one before | length | where it is: varint
+///
+/// A mark leads to it, and it is there twice. Without one, all is where it says. The marks never move. The last stretch has no end (its length
+/// is 0), so that a commit adds to the file and the table stays. What is in no stretch is gone, and nothing gets that place again.
+///
+/// One step moves what is at the end of the file into gaps. All that either mark leads to stays until both lead to the new table, and only then is
+/// the end cut off. If the power fails before that, there is still something behind the last transaction: `was` is how long the file was, so
+/// that who opens it knows it for that.
+namespace firn
+
+/// The bytes from `from` on and before `to` are at `is` on the disk.
+@derive(Copy, Eq, Show)
+priv struct Stretch { from: u64, to: u64, is: u64 }
+
+priv struct Atlas { stretches: Vec<Stretch>, was: u64 }
+
+/// Where a table is, twice.
+@derive(Copy, Eq, Show)
+priv struct Tables { at: [u64; 2], len: u64, hash: Sum }
+
+const NO_END: u64 = 0xffff_ffff_ffff_ffff
+
+/// When a file gets shorter. See `Db.set_compact`.
+@derive(Copy, Eq, Show)
+pub enum Compact {
+    /// Never by itself. Gaps are used again by what comes later.
+    Off,
+    /// After a commit, if at least `waste` percent of the file is gaps and that is 1 MB or more: then up to `at_most` bytes move.
+    Gradual { waste: u64, at_most: u64 },
+}
+
+/// What `Db.compact` did. `more`: it stopped because of `at_most`, and can go on.
+@derive(Copy, Eq, Show)
+pub struct Compacted { pub before: u64, pub after: u64, pub moved: u64, pub more: bool }
+
+/// When the file gets shorter by itself. If you don't say: `.Gradual { waste: 10, at_most: 1_000_000 }`. It isn't kept in the file. Nothing happens for
+/// a session or a part, for a file that has sessions inside, or for one that was made before 0.0.5: see `Db.upgrade`.
+pub fn Db.set_compact(mut db: Db, how: Compact) { db.limits.tidy = how }
+
+/// Makes the file shorter now: moves what is at its end into gaps, until there is nothing to gain or `at_most` bytes were moved. Nothing happens
+/// if less than `waste` percent of it is gaps. All facts, the history and `root` stay. A crash at any time loses nothing.
+pub fn Db.compact(mut db: Db, at_most: u64 = 0xffff_ffff_ffff_ffff, waste: u64 = 0) -> Compacted needs { std.sys.Fs } fails { Error } {
+    may_write(db)?
+    if !db.mark.tight { fail refused("this file was made before 0.0.5, and what is in it can't move: upgrade it first") }
+    if db.inside || db.mark.base is .Some(_) || db.mark.part { fail refused("only a database can be compacted, and not a session or a part") }
+    if !db.kept.is_empty() { fail refused("there are sessions inside: ${std.text.join(db.kept.map { k => k.name.clone() }, ", ")}. Merge them and drop them, or split them off") }
+    if db.lists[0] != db.lists[1] { let m = db.mark.clone(); put_mark(mut db, m)? }
+    let before = disk_size(db.fd)?
+    let out = Compacted { before, after: before, moved: 0, more: false }
+    while out.moved < at_most {
+        let .Some(n) = shorten(mut db, at_most - out.moved, waste, 0)? else { out.after = disk_size(db.fd)?; return out }
+        out.moved += n
+    }
+    out.after = disk_size(db.fd)?
+    out.more = true
+    out
+}
+
+/// After a commit. That is done, so nothing here fails: at the worst the handle writes no more.
+priv fn tidy(mut db: Db) needs { std.sys.Fs } {
+    let .Gradual { waste, at_most } = db.limits.tidy else { return }
+    if !db.mark.tight || db.inside || db.mark.base is .Some(_) || db.mark.part || !db.kept.is_empty() || db.lists[0] != db.lists[1] || db.mark.foot.len == 0 { return }
+    try { let _ = shorten(mut db, at_most, waste, db.limits.least)? } catch { e => { let _: Error = e } }
+}
+
+priv fn disk_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Error } { try { std.sys.Fs.size(fd)? } catch { e => fail Error.Io { what: "$e" } } }
+
+/// The stretches of `db`, also if it has no table.
+priv fn stretches_of(db: Db) -> Vec<Stretch> { if db.map.is_empty() { [Stretch { from: 0, to: NO_END, is: 0 }] } else { db.map.clone() } }
+
+/// What of `a` is in a stretch, and where.
+priv fn spread(map: Vec<Stretch>, a: Vec<Piece>) -> Vec<Stretch> {
+    let (out, i): (Vec<Stretch>, u64) = ([], 0)
+    for p in a {
+        while i < map.len() && map[i].to <= p.from { i += 1 }
+        let k = i
+        while k < map.len() && map[k].from < p.to {
+            let s = map[k]
+            let (from, to) = (std.num.max(s.from, p.from), std.num.min(s.to, p.to))
+            if from < to { out.push(Stretch { from, to, is: s.is + from - s.from }) }
+            k += 1
+        }
+    }
+    out
+}
+
+priv fn on_disk(a: Vec<Stretch>) -> Vec<Piece> { join(a.map { s => Piece { from: s.is, to: s.is + s.to - s.from } }, []) }
+
+/// What is in no stretch, before the last one.
+priv fn holes(map: Vec<Stretch>) -> Vec<Piece> {
+    let (out, at): (Vec<Piece>, u64) = ([], 0)
+    for s in map { if s.from > at { out.push(Piece { from: at, to: s.from }) }; at = s.to }
+    out
+}
+
+priv fn table_places(m: Mark) -> Vec<Piece> { if m.table is .Some(l) { join([Piece { from: l.at[0], to: l.at[0] + l.len }, Piece { from: l.at[1], to: l.at[1] + l.len }], []) } else { [] } }
+
+/// Takes `n` bytes out of the first of `gaps` that has them in one piece.
+priv fn take_one(mut gaps: Vec<Piece>, n: u64) -> Option<u64> {
+    for i in 0..gaps.len() { if gaps[i].to - gaps[i].from >= n { let at = gaps[i].from; gaps[i].from += n; return .Some(at) } }
+    .None
+}
+
+/// One step: moves up to `most` bytes, and gives how many. Nothing if fewer than `least` bytes or `waste` percent are gaps, or if the file wouldn't get
+/// shorter. Both marks must lead to the same.
+priv fn shorten(mut db: Db, most: u64, waste: u64, least: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let (size, end, map) = (disk_size(db.fd)?, db.mark.end, stretches_of(db))
+    // Only this handle knows what a merge has written so far.
+    let free = without(free_in(db), db.merge.run.parts)
+    let live = spread(map, without([Piece { from: DATA, to: end }], free))
+    let gaps = without([Piece { from: DATA, to: size }], join(on_disk(live), table_places(db.mark)))
+    let empty = length_of(gaps)
+    if empty < least || empty.to_f64() * 100.0 < waste.to_f64() * size.to_f64() { return .None }
+    // Room for the longest table there can be: each move makes at most two stretches more. One bad sector shouldn't take both.
+    // `wide` is the most bytes that a number takes there.
+    let (wide, n) = (1u64, std.num.max(size, end))
+    while n > 127 { n = n >> 7; wide += 1 }
+    let long = std.num.max(std.num.min(db.limits.block, SLOT), 3 * wide * (2 * (map.len() + live.len() + gaps.len() + free.len()) + 4))
+    let (.Some(one), .Some(two)) = (take_one(mut gaps, long), take_one(mut gaps, long)) else { return .None }
+    live.sort_by { x, y => std.Ord.cmp(y.is, x.is) }
+    // Smaller gaps aren't worth a stretch.
+    let crumb = std.num.min(db.limits.block, SLOT)
+    let (moves, stay, left, g): (Vec<(Stretch, u64)>, Vec<Stretch>, u64, u64) = ([], [], most, 0)
+    for p in live {
+        let to = p.to
+        while p.from < to && left > 0 {
+            while g < gaps.len() && gaps[g].to - gaps[g].from < crumb { g += 1 }
+            if g == gaps.len() { break }
+            let k = std.num.min(left, std.num.min(to - p.from, gaps[g].to - gaps[g].from))
+            let is = p.is + (to - p.from) - k
+            if gaps[g].from + k > is { left = 0; break }
+            moves.push((Stretch { from: to - k, to, is: gaps[g].from }, is))
+            gaps[g].from += k
+            to -= k
+            left -= k
+        }
+        if p.from < to { stay.push(Stretch { from: p.from, to, is: p.is }) }
+    }
+    let next = stay.clone()
+    for m in moves { next.push(m.0) }
+    let short = DATA
+    for s in next { short = std.num.max(short, s.is + s.to - s.from) }
+    let tables: Vec<Piece> = [Piece { from: one, to: one + long }, Piece { from: two, to: two + long }]
+    for p in tables { short = std.num.max(short, p.to) }
+    if short + crumb > size { return .None }
+    // What is free stays free as long as nothing else has its place on the disk.
+    let taken = join(join(on_disk(next), tables), [Piece { from: short, to: NO_END }])
+    for s in spread(map, free) {
+        for p in without([Piece { from: s.is, to: s.is + s.to - s.from }], taken) { next.push(Stretch { from: s.from + p.from - s.is, to: s.from + p.to - s.is, is: p.from }) }
+    }
+    next.push(Stretch { from: 0, to: DATA, is: 0 })
+    next.sort_by { x, y => std.Ord.cmp(x.from, y.from) }
+    let all: Vec<Stretch> = []
+    for s in next {
+        let n = all.len()
+        if n > 0 && all[n - 1].to == s.from && all[n - 1].is + s.from - all[n - 1].from == s.is { all[n - 1].to = s.to } else { all.push(s) }
+    }
+    // Not one with what is before it: where it begins is where the last transaction ended.
+    all.push(Stretch { from: end, to: NO_END, is: short })
+    let b = table_bytes(all, size)
+    if b.len() > long { return .None }
+    let disk = whole_file(db.fd)
+    let moved: u64 = 0
+    // Until there is a mark, all of this is in gaps.
+    for (to, is) in moves {
+        let at: u64 = 0
+        let n = to.to - to.from
+        while at < n {
+            let c = std.bytes.Bytes.new()
+            get_at(disk, is + at, std.num.min(n - at, 1_000_000), mut c)?
+            if c.is_empty() { fail Error.Corrupt { at: is + at, why: "the file ends before its last transaction does" } }
+            put_at(disk, to.is + at, c.view_of())?
+            at += c.len()
+        }
+        moved += n
+    }
+    let l = Tables { at: [one, two], len: b.len(), hash: sum_of(b.view_of()) }
+    for at in l.at { put_at(disk, at, b.view_of())? }
+    db.poisoned = true
+    flushed(db.fd, .Ordered)?
+    let m = Mark { table: .Some(l), list: db.mark.list + 1, ..db.mark }
+    // Twice, so that no mark leads to what is cut off or written over from now on.
+    put_mark(mut db, m, .Ordered)?
+    put_mark(mut db, m)?
+    db.mark = move m
+    db.map = move all
+    db.was = size
+    // Without a flush: if this is lost, `was` tells who opens the file.
+    try { std.sys.Fs.truncate(db.fd, short)? } catch { e => fail Error.Io { what: "$e" } }
+    db.poisoned = false
+    .Some(moved)
+}
+
+priv fn table_bytes(all: Vec<Stretch>, was: u64) -> std.bytes.Bytes {
+    let (b, at) = (std.bytes.Bytes.new(), 0u64)
+    push_varint(mut b, was)
+    push_varint(mut b, all.len())
+    for s in all {
+        push_varint(mut b, s.from - at)
+        push_varint(mut b, if s.to == NO_END { 0 } else { s.to - s.from })
+        push_varint(mut b, s.is)
+        at = s.to
+    }
+    b
+}
+
+/// The table that `m` leads to, from the copy that isn't damaged. A file from elsewhere can say anything, so nothing in it is taken for granted.
+priv fn read_table(fd: std.os.Fd, m: Mark) -> Atlas needs { std.sys.Fs } fails { Error } {
+    let .Some(l) = m.table else { return Atlas { stretches: [], was: 0 } }
+    let size = disk_size(fd)?
+    for at in l.at {
+        if at > size || l.len > size - at { continue }
+        let b = std.bytes.Bytes.new()
+        get_at(whole_file(fd), at, l.len, mut b)?
+        if sum_of(b.view_of()) != l.hash { continue }
+        let t = table_in(b.view_of())
+        if move t is .Some(x) { return x }
+        fail Error.Corrupt { at, why: "the table of where everything is can't be read" }
+    }
+    fail Error.Corrupt { at: l.at[0], why: "both tables of where everything is are damaged" }
+}
+
+priv fn table_in(b: [u8]) -> Option<Atlas> {
+    let i: u64 = 0
+    let most: u64 = 1 << 60
+    let (was, n) = (read_varint(b, mut i), read_varint(b, mut i))
+    if was > most || n < 2 || n > b.len { return .None }
+    let (out, at): (Vec<Stretch>, u64) = ([], 0)
+    for k in 0..n {
+        let (skip, len, is) = (read_varint(b, mut i), read_varint(b, mut i), read_varint(b, mut i))
+        if skip > most || len > most || is > most || at + skip > most || (len == 0) != (k == n - 1) { return .None }
+        let from = at + skip
+        out.push(Stretch { from, to: if len == 0 { NO_END } else { from + len }, is })
+        at = from + len
+    }
+    if out[0].from != 0 || out[0].is != 0 || out[0].to < DATA || i != b.len { return .None }
+    // Nothing is in two places, or behind where the next commit goes.
+    let by = out.clone()
+    by.sort_by { x, y => std.Ord.cmp(x.is, y.is) }
+    for k in 1..by.len() { if by[k - 1].to == NO_END || by[k].is < by[k - 1].is + by[k - 1].to - by[k - 1].from { return .None } }
+    .Some(Atlas { stretches: move out, was })
+}
+
+/// The stretch that has `at`, or the first one after it.
+priv fn stretch_at(map: view Vec<Stretch>, at: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, map.len())
+    while lo < hi { let mid = (lo + hi) / 2; if map[mid].to <= at { lo = mid + 1 } else { hi = mid } }
+    lo
+}

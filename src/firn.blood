@@ -31,6 +31,8 @@ const HOST: u64 = 0x0000_0006_746f_6c63
 const PART: u64 = 0x0000_0007_746f_6c63
 /// Added to each of these if the blocks of its indexes are compressed. Who doesn't know of that refuses the file.
 const TIGHT: u64 = 0x0000_0008_0000_0000
+/// Added too if there is a table of where everything is: see tidy.blood.
+const MOVED: u64 = 0x0000_0010_0000_0000
 const IS_RUN: u64 = 0x8000_0000_0000_0000
 
 /// How much is in memory. After so many facts or bytes of values, the next commit writes a run first. `cache` is for
@@ -47,7 +49,7 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 /// quarter longer, since each one writes a run. With 2000 it is a tenth faster than with no run at all, and small ones take as long as before.
 ///
 /// `memory` is for facts that are unpacked, and `first` how many lookups an attribute has before that is thought of: see memory.blood.
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000, close: u64 = 2000, memory: u64 = 32_000_000, first: u64 = 64 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000, close: u64 = 2000, memory: u64 = 32_000_000, first: u64 = 64, tidy: Compact = .Gradual { waste: 10, at_most: 1_000_000 }, least: u64 = 1_000_000 }
 
 /// More runs than there are while a merge goes on.
 const MANY: u64 = 20
@@ -702,7 +704,7 @@ priv fn State.plan(s: State, ops: Vec<Op>) -> (Vec<Datom>, Vec<Hit>) needs { std
 
 /// Every frame up to `end` was acknowledged. `t` and `hash` are the ones of the last frame. `foot` is the one of the
 /// last run, and has the length 0 if there is none. `book` is the list of sessions inside, if there are any, and always in a `part`. `list` counts them: a run can leave `t` and `end` as they are.
-priv struct Mark { t: u64, end: u64, hash: [u8; 32], foot: Link, list: u64, old: bool, base: Option<Base> = .None, book: Option<Link> = .None, part: bool = false, tight: bool = false }
+priv struct Mark { t: u64, end: u64, hash: [u8; 32], foot: Link, list: u64, old: bool, base: Option<Base> = .None, book: Option<Link> = .None, part: bool = false, tight: bool = false, table: Option<Tables> = .None }
 
 /// Where a session began: after transaction `t` of its main database, whose frame has that hash. No entity was above `top`.
 /// Its log begins at `from`. If it was moved up, all before that is as it was, and ends with its last mark then.
@@ -710,6 +712,8 @@ priv struct Mark { t: u64, end: u64, hash: [u8; 32], foot: Link, list: u64, old:
 priv struct Base { t: u64, hash: [u8; 32], top: u64, from: u64 = DATA }
 
 const MARK_OF_SESSION: u64 = 200
+/// The longest mark there is: of a database with sessions inside and a table.
+const MARK_MOST: u64 = 248
 
 priv fn base_of(m: Mark) -> Base { m.base ?? Base { t: 0, hash: [0u8; 32], top: 0 } }
 
@@ -729,7 +733,7 @@ priv fn four(h: [u8; 32]) -> [u64; 4] { [u64_at(h, 0), u64_at(h, 8), u64_at(h, 1
 
 priv fn bytes_of(m: Mark) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    b.push_u64_le(if m.old { OLD_MAGIC } else { (if m.base is .Some(_) { SESSION } else if m.part { PART } else if m.book is .Some(_) { HOST } else { MAGIC }) | (if m.tight { TIGHT } else { 0 }) })
+    b.push_u64_le(if m.old { OLD_MAGIC } else { (if m.base is .Some(_) { SESSION } else if m.part { PART } else if m.book is .Some(_) { HOST } else { MAGIC }) | (if m.tight { TIGHT } else { 0 }) | (if m.table is .Some(_) { MOVED } else { 0 }) })
     b.push_u64_le(m.t)
     b.push_u64_le(m.end)
     b.push_bytes(m.hash)
@@ -741,6 +745,7 @@ priv fn bytes_of(m: Mark) -> std.bytes.Bytes {
     }
     if m.book is .Some(x) { b.push_u64_le(x.at); b.push_u64_le(x.len); b.push_bytes(x.hash.b) }
     if m.base is .Some(x) { b.push_u64_le(x.t); b.push_bytes(x.hash); b.push_u64_le(x.top); b.push_u64_le(x.from) }
+    if m.table is .Some(x) { b.push_u64_le(x.at[0]); b.push_u64_le(x.at[1]); b.push_u64_le(x.len); b.push_bytes(x.hash.b) }
     let h = std.hash.blake3(b.view_of())
     b.push_bytes(h)
     b
@@ -750,13 +755,15 @@ priv fn read_mark(b: [u8], at: u64) -> Option<Mark> {
     if at + 144 > b.len { return .None }
     let old = u64_at(b, at) == OLD_MAGIC
     let tight = !old && u64_at(b, at) & TIGHT != 0
-    let magic = if tight { u64_at(b, at) - TIGHT } else { u64_at(b, at) }
+    let moved = tight && u64_at(b, at) & MOVED != 0
+    let magic = u64_at(b, at) - (if tight { TIGHT } else { 0 }) - (if moved { MOVED } else { 0 })
     let (session, part) = (magic == SESSION, magic == PART)
     let host = part || magic == HOST
-    let sum = at + (if old { 56 } else if session { 168 } else if host { 160 } else { 112 })
+    let most = at + (if old { 56 } else if session { 168 } else if host { 160 } else { 112 })
+    let sum = most + (if moved { 56 } else { 0 })
     if sum + 32 > b.len || (!old && !session && !host && magic != MAGIC) || std.hash.blake3(b[at..sum]) != hash_at(b, sum) { return .None }
     let foot = if old { no_foot() } else { Link { at: u64_at(b, at + 56), len: u64_at(b, at + 64), hash: Sum { b: hash_at(b, at + 72) } } }
-    .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, list: if old { 0 } else { u64_at(b, at + 104) }, old, base: if session { .Some(Base { t: u64_at(b, at + 112), hash: hash_at(b, at + 120), top: u64_at(b, at + 152), from: u64_at(b, at + 160) }) } else { .None }, book: if host { .Some(Link { at: u64_at(b, at + 112), len: u64_at(b, at + 120), hash: Sum { b: hash_at(b, at + 128) } }) } else { .None }, part, tight })
+    .Some(Mark { t: u64_at(b, at + 8), end: u64_at(b, at + 16), hash: hash_at(b, at + 24), foot, list: if old { 0 } else { u64_at(b, at + 104) }, old, base: if session { .Some(Base { t: u64_at(b, at + 112), hash: hash_at(b, at + 120), top: u64_at(b, at + 152), from: u64_at(b, at + 160) }) } else { .None }, book: if host { .Some(Link { at: u64_at(b, at + 112), len: u64_at(b, at + 120), hash: Sum { b: hash_at(b, at + 128) } }) } else { .None }, part, tight, table: if moved { .Some(Tables { at: [u64_at(b, most), u64_at(b, most + 8)], len: u64_at(b, most + 16), hash: Sum { b: hash_at(b, most + 24) } }) } else { .None } })
 }
 
 /// Runs had another form in format 2, and frames in format 3. Both were trials, and nothing in firnDB reads them any more.
@@ -770,7 +777,7 @@ priv fn no_foot() -> Link { Link { at: 0, len: 0, hash: Sum { b: [0u8; 32] } } }
 priv fn genesis(old: bool) -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32], foot: no_foot(), list: 0, old, tight: !old } }
 
 /// The mark before the first frame of the file that `m` is of.
-priv fn origin(m: Mark) -> Mark { let x = base_of(m); Mark { t: x.t, hash: x.hash, end: x.from, base: m.base, book: m.book, part: m.part, tight: m.tight, ..genesis(m.old) } }
+priv fn origin(m: Mark) -> Mark { let x = base_of(m); Mark { t: x.t, hash: x.hash, end: x.from, base: m.base, book: m.book, part: m.part, tight: m.tight, table: m.table, ..genesis(m.old) } }
 
 /// What a new file holds: the same mark in both slots.
 priv fn new_file(first: Mark) -> std.bytes.Bytes {
@@ -849,6 +856,8 @@ priv fn frame_after(mut p: Part, fd: File, skip: Vec<Piece>, prev: Mark, end: u6
     let b = part_at(mut p, fd, at, 32)?
     if b.len == 32 && hash_at(b, 0) == prev.hash && !skip.any({ x => x.from <= at && at < x.to }) { return .Some(prev.end) }
     while at + 32 <= end {
+        // What is gone can be longer than the file.
+        if fd.parts is .None && fd.map is .Some(m) && !m.is_empty() { at = std.num.max(at, m[std.num.min(stretch_at(m, at), m.len() - 1)].from.saturating_sub(31)) }
         b = part_at(mut p, fd, at, std.num.min(end - at, 1_000_000))?
         if b.len < 32 { return .None }
         for i in 0..b.len - 31 { if b[i] == prev.hash[0] && hash_at(b, i) == prev.hash && !skip.any({ x => x.from <= at + i && at + i < x.to }) { return .Some(at + i - 8) } }
@@ -914,6 +923,10 @@ pub linear struct Db {
     priv name: str,
     priv inside: bool,
     priv parts: Vec<Piece>,
+    /// Where everything is in the file, if something was moved: see tidy.blood. For a session inside it is that of the file.
+    priv map: Vec<Stretch>,
+    /// How long the file was before that.
+    priv was: u64 = 0,
     /// The sessions inside this file, and what is free as soon as the next list says so.
     priv kept: Vec<Kept>,
     priv loose: Vec<Piece>,
@@ -961,10 +974,11 @@ priv fn start(path: str, make: bool, limits: Limits) -> Db needs { std.sys.Fs } 
 priv fn start_as(path: str, how: How, limits: Limits, move under: Vec<Db>, base: Option<Base>, on: Vec<str>, back: u64) -> Db needs { std.sys.Fs } fails { Error } {
     let inside = is_name(path)
     let parts: Vec<Piece> = if inside { try { pieces_of(under, path)? } catch { e => { close_all(move under); fail e } } } else { [] }
+    let map: Vec<Stretch> = if inside { map_of(under) } else { [] }
     let fd = try { std.sys.Fs.open(if inside { on[0].clone() } else { path.clone() }, match how { .Make => .ReadWriteCreate, .Look => .Read, _ => .ReadWrite })? } catch { e => { close_all(move under); fail Error.Io { what: "$e" } } }
     let db = Db {
         fd: move fd, cache: Mutex.new(new_cache(limits.cache)), memory: Mutex.new(new_memory(limits.memory, limits.first)), asked: Mutex.new([]), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
-        at: 0, top: 0, mark: genesis(false), slot: 0, limits: limits.clone(), poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
+        at: 0, top: 0, mark: genesis(false), slot: 0, limits: limits.clone(), poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, map: move map, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
     }
     errdefer Db.close(move db)
     // Who has a session inside has the database around it too, and that has the lock.
@@ -1016,7 +1030,15 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
     db.slot = other * SLOT
     db.seen = std.num.max(if s0 is .Some(x) { x.list } else { 0 }, if s1 is .Some(y) { y.list } else { 0 })
     // A power cut between the two marks of a move.
-    let apart = s0 is .Some(x) && s1 is .Some(y) && base_of(x).from != base_of(y).from
+    let apart = s0 is .Some(x) && s1 is .Some(y) && (base_of(x).from != base_of(y).from || x.table != y.table)
+    // The end of the file that a step of `tidy` didn't get to cut off.
+    let rest = false
+    if !db.inside {
+        let t = read_table(db.fd, best)?
+        db.map = move t.stretches
+        db.was = t.was
+        if !db.map.is_empty() { rest = how != .Look && size == db.was && best.end == db.map[db.map.len() - 1].from; size = file_len(file_of(db))? }
+    }
     for _i in 0..db.back { best = mark_before(file_of(db), best)? }
     if size < best.end { fail Error.Corrupt { at: size, why: "the file ends before transaction ${best.t} does" } }
     if base_of(best).from > best.end { fail Error.Corrupt { at: 0, why: "the log ends before it begins" } }
@@ -1047,6 +1069,7 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
         }
         let at = db.mark.end
         let acked = at < best.end
+        if rest && !acked && frame_in(mut p, file_of(db), db.mark, size)? is .None { break }
         if !acked && !best.old && end_of_run(mut p, file_of(db), at, size)? is .Some(end) {
             // Nothing is written after a run or an unmarked frame until there is a mark for it.
             if end + slack < size || db.mark.t > best.t { fail Error.Corrupt { at, why: "the marks are older than the data" } }
@@ -1073,6 +1096,8 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
         flushed(db.fd)?
         put_mark(mut db, m)?
     }
+    // Only when no mark leads there any more.
+    if rest { cut_off(file_of(db), m.end)? }
     if anew && m.t > origin(m).t {
         db.later = db.schemas[db.schemas.len() - 1].attrs.clone()
         db.schemas.truncate(first)
@@ -1163,12 +1188,12 @@ priv fn Db.stand_on(mut db: Db, best: Mark) needs { std.sys.Fs } fails { Error }
 }
 
 /// Writes `m` over the older mark. What it stands for must have been flushed, or at least be sure to get to the disk before it.
-priv fn put_mark(mut db: Db, m: Mark) needs { std.sys.Fs } fails { Error } {
+priv fn put_mark(mut db: Db, m: Mark, how: std.os.SyncMode = .Stable) needs { std.sys.Fs } fails { Error } {
     let b = bytes_of(m)
     // The one that was there can have been longer.
-    b.resize(MARK_OF_SESSION, 0)
+    b.resize(MARK_MOST, 0)
     put_at(file_of(db), db.slot, b.view_of())?
-    flushed(db.fd)?
+    flushed(db.fd, how)?
     db.seen = std.num.max(db.seen, m.list)
     db.lists[db.slot / SLOT] = m.list
     db.slot = SLOT - db.slot
@@ -1232,6 +1257,8 @@ pub fn Db.tx(db: Db, t: u64) -> Option<Tx> needs { std.sys.Fs } fails { Error } 
         let prev = Mark { t: t - 1, end: 0, hash: hash_at(b.view_of(), 8), ..db.mark }
         if read_frame(b.view_of(), prev, db.limits.unpack) is .Some((tx, m)) && m.end == s.len { return .Some(tx.clone()) }
     }
+    // Who only reads can be too late: it was moved.
+    if last_list(file_of(db))? != db.seen { fail Error.Moved }
     fail Error.Corrupt { at: s.from, why: "transaction $t is damaged" }
 }
 
@@ -1306,7 +1333,9 @@ priv fn change_from(mut db: Db, attrs: Vec<Attr>, ops: Vec<Op>, move merged: Opt
         if add_attrs(mut db.schemas, attrs, t) && db.schemas.try_pop() is .Some(next) { index_words(mut db, next.attrs)?; db.schemas.push(move next) }
         try { for i in 0..datoms.len() { let _ = db.apply(datoms[i], t, i, mut ended)? } } catch { e => { db.undo(datoms, t, ended); db.schemas.truncate(depth); fail e } }
     }
-    try { db.commit(attrs.clone(), datoms.clone(), ended, move merged, carried)? } catch { e => { db.undo(datoms, t, ended); db.schemas.truncate(depth); fail e } }
+    let _ = try { db.commit(attrs.clone(), datoms.clone(), ended, move merged, carried)? } catch { e => { db.undo(datoms, t, ended); db.schemas.truncate(depth); fail e } }
+    tidy(mut db)
+    t
 }
 
 /// Puts the changes in effect in memory, and checks the rules. If that fails nothing has changed, and else `undo` takes the facts

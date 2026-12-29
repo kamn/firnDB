@@ -25,6 +25,11 @@ pub fn Db.verify(db: Db) -> Vec<Damage> needs { std.sys.Fs } fails { Error } {
     if db.mark.book is .Some(l) { for k in 0..2u64 {
         if sum_of(part_at(mut p, file_of(db), l.at + k * apart_by(l.len), l.len)?) != l.hash { say(mut out, l.at + k * apart_by(l.len), "one of the two lists of sessions is damaged: the next session that begins or goes repairs it") }
     } }
+    if db.mark.table is .Some(l) { for at in l.at {
+        let b = std.bytes.Bytes.new()
+        get_at(whole_file(db.fd), at, l.len, mut b)?
+        if sum_of(b.view_of()) != l.hash { say(mut out, at, "one of the two tables of where everything is is damaged: to compact the file writes new ones") }
+    }; verify_places(db, mut out)? }
     // For each order whether all its trees can be read.
     let sound: Vec<bool> = [true, true, true]
     let firsts = verify_runs(db, mut sound, mut out)?
@@ -206,6 +211,16 @@ priv fn verify_log(db: Db, mut p: Part, older: Option<Mark>, firsts: Vec<u64>, g
     if whole { .Some(sum) } else { .None }
 }
 
+/// Checks that no two things are in one place on the disk, the tables too.
+priv fn verify_places(db: Db, mut out: Vec<Damage>) needs { std.sys.Fs } fails { Error } {
+    let all = spread(db.map, [Piece { from: 0, to: db.mark.end }]).map { s => Piece { from: s.is, to: s.is + s.to - s.from } }
+    all.append_move(table_places(db.mark))
+    all.sort_by { x, y => std.Ord.cmp(x.from, y.from) }
+    let (at, size) = (0u64, disk_size(db.fd)?)
+    for x in all { if x.from < at { say(mut out, x.from, "two things are in one place on the disk") }; at = std.num.max(at, x.to) }
+    if at > size { say(mut out, size, "the file ends before what is in it does") }
+}
+
 /// Checks that the log, the runs, the last list and what is free are all of the file, and that no byte is in two of them.
 priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
     let all = log.clone()
@@ -213,6 +228,7 @@ priv fn verify_space(db: Db, log: Vec<Piece>, mut out: Vec<Damage>) {
     all.append_move(free_in(db))
     all.append_move(foot_place(db.mark.foot))
     all.append_move(kept_places(db))
+    if !db.inside { all.append_move(holes(db.map)) }
     all.push(Piece { from: db.mark.end, to: db.mark.end })
     all.sort_by { x, y => std.Ord.cmp((x.from, x.to), (y.from, y.to)) }
     let at = base_of(db.mark).from

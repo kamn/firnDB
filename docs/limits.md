@@ -12,8 +12,10 @@
   does a twentieth in each of these commits, which takes longer.
 - A lookup takes 5 to 25 microseconds with 2 million facts. In memory, as in format 1, it was 1 to 8.
 - With 2 million facts `verify` takes 2 s and `reindex` 11 s, in some 15 MB of memory.
-- 2 million small and regular facts take 68 MB, and took 118 MB in format 1. The log is 3 MB of that, and more if the facts
-  are less alike. The rest stays below two and a half times what is in runs. A file never gets shorter.
+- 9 million small and regular facts take 136 MB, and took 369 MB before 0.0.5. After much was saved at once the file can be longer for a while: right after those 9 million it had 232 MB, and
+  each commit after that made it up to 1 MB shorter. See [A small file](storage.md#a-small-file).
+- **What comes from the file has to be unpacked.** With 9 million facts, too many for memory, a question for some 100 entities takes 24 ms, and took 14 ms before 0.0.5. A lookup takes 42 µs, and took 26.
+  What is in memory is as quick as before. Many facts are saved some 10 to 20% slower.
 - A commit of one fact has little to compress: it takes some 170 bytes in the log.
 - A damaged run also stops the commits that would merge it, until `reindex`.
 - `declare` checks all facts of the attributes that change, 0.3 s for a million. A `Total` takes longer, some 9 s if a million

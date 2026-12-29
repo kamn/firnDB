@@ -125,6 +125,7 @@ test "a part goes away and comes back" { provide { std.sys.MemFs, std.sys.Clock.
     let p = sh("preview|/t.firn|/b.firn")
     assert p.contains("+ 1 :plan \"spend 100\"") && p.contains("OUTDATED entity 1, budget") && p.ends_with("ready to merge")
     assert sh("merge|/t.firn|/b.firn").starts_with("merged as transaction 4")
+    assert sh("compact|/t.firn").starts_with("nothing to do: /t.firn has ") && sh("compact|/t.firn|--upgrade").starts_with("nothing to do")
     assert sh("reindex|/t.firn") == "made the indexes of /t.firn again" && sh("reindex|/b.firn|--on|/t.firn").starts_with("made")
 } }
 
