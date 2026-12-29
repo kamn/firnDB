@@ -30,6 +30,9 @@
 - **Attributes in memory are there as a whole.** A fact takes some 15 bytes if its value is a number or an entity, and some 40 with a text of ten letters. So with 32 MB, an attribute with more than
   some 2 million facts stays in the file, or 800,000 if its values are texts. The query that brings an attribute in waits for it: 3 to 9 ms with 50,000 entities, and some 60 to 150 ms with a million facts.
   While it comes in the process can take some 15 MB more than the limit. Sessions, parts and `history()` always read the file, and a reader starts anew after each `refresh` that found something.
+- **Adding up millions of facts is slow.** A total per city that joins 200,000 tasks to their people takes some 6 ms. With 2 million tasks it takes some 10 s, and with 20 million minutes, because the tables above are
+  full and each row is looked up. It also makes more than the 5 million rows that a query may have, so it ends with an error until you give it a higher `:max-rows`. Small questions stay quick: with 90 million facts a lookup takes
+  below 0.1 ms, and the tasks of one city some 20 ms.
 - **You needn't put the lines of a query in a good order.** Before a query runs, firnDB estimates from a few blocks of the index how many facts each line has, and begins with
   the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
   0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query

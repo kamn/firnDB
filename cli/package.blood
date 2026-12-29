@@ -1,7 +1,7 @@
 /// `firn` for a terminal.
 Package {
     name: "firn_cli"
-    version: "0.0.3"
+    version: "0.0.4"
     entry: "firn_cli.main"
     caps: [.Clock, .Fs, .Env, .Stdio]
     deps: [Dep { name: "firn", source: .Path { path: ".." }, caps: [.Clock, .Fs] }]
