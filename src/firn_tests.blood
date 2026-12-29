@@ -456,13 +456,17 @@ priv fn is_whole(db: Db) -> bool needs { std.sys.Fs } fails { Error } {
     names == want
 }
 
+/// What an ordered flush promises and no more: what was written before it can still be lost, but then all that came after it is lost too.
+priv fn ordered() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true } }
+
 /// Transactions on the file of `cut_setup`, after a power cut left it as `change` makes it.
-priv layer Cuts(l: Limits, old: bool, change: fn(mut Vec<u8>) -> ()): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
+priv layer Cuts(l: Limits, old: bool, change: fn(mut Vec<u8>) -> ()): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, std.sim.Disk } {
     fn setup() fails { std.sys.IoError } {
         cut_setup(l, old)?
         let b = std.sys.Fs.read("/db/c.firn")?
         change(mut b)
         std.sys.Fs.write("/db/c.firn", b)?
+        std.sim.Disk.faults(ordered())
     }
     fn run() fails { std.sys.IoError } { cut_run(l)? }
     fn verify() -> bool fails { std.sys.IoError } { cut_verify(l)? }
@@ -554,6 +558,24 @@ priv struct Left { name: str, change: fn(mut Vec<u8>) -> () }
 test "a power cut at any write or flush of a commit, also while an earlier cut is repaired, loses nothing acknowledged" {
     let cases = [Left { name: "commits", change: as_it_is }, Left { name: "torn frame", change: torn_frame }, Left { name: "torn mark", change: torn_mark }]
     for old in [false, true] { for c in cases { swept("${c.name} $old", provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(Limits {}, old, c.change) } { std.sim.sim_fs_cut_sweep()? }) } }
+}
+
+// Here `ACK` isn't written: that would flush the rest too.
+test "a power cut right after a commit has returned loses nothing of it, though its first flush only keeps the order" {
+    for l in [Limits {}, tiny()] { for seed in 0..40u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        cut_setup(l, false)?
+        std.sim.Disk.faults(ordered())
+        let acked: u64 = 0
+        {
+            let db = start("/db/c.firn", false, l)?
+            defer Db.close(move db)
+            for _i in 0..1 + seed % 3 { acked = db.transact([add(1, "user/name", text("t${db.t() + 1}"))])? }
+            std.sim.Disk.crash(seed)
+        }
+        let db = start("/db/c.firn", false, l)?
+        defer Db.close(move db)
+        assert db.t() == acked && db.now().get(1, "user/name")? == .Some(text("t$acked")) && db.verify()?.is_empty()
+    } } }
 }
 
 // Each of these transactions writes a run first.

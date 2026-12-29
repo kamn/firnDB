@@ -1142,7 +1142,7 @@ priv fn Db.stand_on(mut db: Db, best: Mark) needs { std.sys.Fs } fails { Error }
     db.runs = move runs
 }
 
-/// Writes `m` over the older mark. What it stands for must have been flushed.
+/// Writes `m` over the older mark. What it stands for must have been flushed, or at least be sure to get to the disk before it.
 priv fn put_mark(mut db: Db, m: Mark) needs { std.sys.Fs } fails { Error } {
     let b = bytes_of(m)
     // The one that was there can have been longer.
@@ -1325,7 +1325,8 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, en
     db.poisoned = true
     try {
         put_at(file_of(db), db.mark.end, f.view_of())?
-        flushed(db.fd)?
+        // The mark must not get to the disk before the frame. When the frame does is no matter: the flush of the mark waits for both.
+        flushed(db.fd, .Ordered)?
     } catch { e => fail Error.CommitUnknown { what: "$e" } }
     try { put_mark(mut db, next)? } catch { e => fail Error.CommitUnknown { what: "$e" } }
     db.poisoned = false

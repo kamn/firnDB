@@ -10,8 +10,9 @@ in is free for later ones, but only when both marks at the start lead to the new
 one still works. Reads go through a cache of 16 MB at most, which `db.set_cache(bytes)` changes. It has blocks as they are
 in the file, each checked when it came from there. What is true now is apart from what ended, so a value that changed a million times is as quick to read as another one.
 
-- **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. A run is written the same
-  way, before the frame. If that fails, the commit isn't there, and the error is `Io`.
+- **Commit:** write the frame, flush, write the older mark, flush. Only then does `transact` return. The first flush only has to keep the
+  order: no mark gets to the disk before its frame (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux, a full flush on Windows). The second is a full one, for
+  both. A run is written the same way before the frame, but with two full flushes. If that fails, the commit isn't there, and the error is `Io`.
 - **Crash or damage?** Past the last mark, a bad frame is a commit that nobody was told about, and is cut off. Before
   it, a bad frame is lost data: `open` refuses and changes nothing.
 - **`open` doesn't check old history.** It checks the marks, the list of runs, and what was written after the last run. That
@@ -117,7 +118,7 @@ only what it had under one attribute. Nothing brings it back.
 
 ## Tests
 
-`blood test` takes about a minute. It cuts the power before and after each write and flush (also while recovering),
+`blood test` takes about a minute. It cuts the power before and after each write and flush (also while recovering, and with a first flush that only keeps the order),
 fails each write, flush and read, also where the space of old runs is used again, damages every byte of a file, writes indexes with mistakes in them, cuts the file at each length, and compares random
 transactions, their refusals and every moment of the past with a simpler model, with room for so little in memory that nearly
 each commit writes a run. Random queries, over facts and rows, with rules, `not` and aggregates, are compared with a second way of answering
