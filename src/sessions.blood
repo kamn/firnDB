@@ -380,8 +380,10 @@ pub fn Db.catch_up(mut session: Db, plan: MergePlan) -> u64 needs { std.sys.Cloc
         change_from(mut session, attrs, ops, .Some(m.clone()), true, plan.read)?
     } catch { e => {
         if session.poisoned { fail e }
+        session.poisoned = true
         cut_off(file_of(session), old.end)?
         look_again(mut session)?
+        session.poisoned = false
         fail e
     } }
     // Twice, so that both lead to the same version.
@@ -710,7 +712,9 @@ priv fn take_out(mut db: Db, name: str) needs { std.sys.Fs } fails { Error } {
     let room = room_in(db, db.mark.end)
     write_book(mut db, move next, move room)?
     // Nobody finds the log of the session any more, also not who looks for that of the database without a list of what is free.
+    db.poisoned = true
     cut_off(File { fd: db.fd, parts: .Some(gone) }, 0)?
+    db.poisoned = false
 }
 
 /// Takes `n` bytes out of `room`, in pieces that aren't tiny.

@@ -1,0 +1,90 @@
+/// What `close` writes, and what happens when it can't.
+namespace firn
+
+/// Each close after a transaction writes a run: with all in memory until then, with many small runs, and with merges that take several.
+priv fn closing() -> Vec<Limits> { [Limits { close: 1 }, Limits { facts: 9, cache: 1200, block: 100, close: 1 }, Limits { facts: 9, cache: 1200, block: 100, merge: 100, close: 1 }] }
+
+/// How much `open` has to read again.
+priv fn left_in(path: str) -> u64 needs { std.sys.Fs } fails { Error } { let db = start(path, false, Limits {})?; defer Db.close(move db); tail_size(db) }
+
+test "a power cut while a database closes loses nothing" {
+    for c in [Left { name: "close", change: as_it_is }] { for l in closing() { swept(c.name, provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Cuts(l, false, c.change) } { std.sim.sim_fs_cut_sweep()? }) } }
+}
+
+test "a write, flush or read that fails while a database closes loses nothing" {
+    // How often it went wrong, and how often it didn't.
+    let met: Vec<u64> = [0, 0, 0]
+    let fine: u64 = 0
+    for l in closing() { for kind in 0..3u64 { for at in 1..70u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        cut_setup(l, false)?
+        let was = {
+            let db = start("/db/c.firn", false, l)?
+            defer Db.close(move db)
+            for _i in 0..3u64 { let _ = db.transact([add(1, "user/name", text("t${db.t() + 1}")), add(1, "task/tag", text("${db.t() + 1}".repeat(300)))])? }
+            // Those before `close` begins are never met.
+            std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
+            db.root()
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if left_in("/db/c.firn")? > 0 { met[kind] += 1 } else { fine += 1 }
+        let db = start("/db/c.firn", false, l)?
+        defer Db.close(move db)
+        assert db.t() == 6 && db.root() == was && is_whole(db)? && db.verify()?.is_empty() && std.sys.Fs.size(db.fd)? == db.mark.end
+        // It goes on as if nothing had been.
+        let _ = db.transact([add(1, "user/name", text("t7"))])?
+        assert is_whole(db)? && db.verify()?.is_empty()
+    } } } }
+    if !(met[0] > 3 && met[1] > 3 && met[2] > 0 && fine > 100) { std.test.fail_msg("$met $fine") }
+}
+
+test "a close writes only after a transaction, and only if there is enough" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let on: Vec<str> = ["/a.firn"]
+    { let db = start(on[0], true, Limits {})?; defer Db.close(move db); ana_and_ben(mut db)? }
+    let small = left_in(on[0])?
+    assert small > 0
+    let l = Limits { close: 1 }
+    let was = std.sys.Fs.read(on[0])?
+    // One that could write, one that only reads, and what a session began on, which nobody has locked.
+    { let db = start(on[0], false, l)?; defer Db.close(move db); let _ = insides(db.now())?; assert (try { let _ = db.transact([add(1, "none", int(1))])?; "" } catch { e => "$e" }).starts_with("Error.Rejected") }
+    { let db = read_with(on[0], [], l)?; defer Db.close(move db); let _ = insides(db.now())? }
+    { let s = session_with(on, "/s.firn", .Make, l)?; defer Db.close(move s); let _ = s.transact([add(1, "city", text("Rome"))])? }
+    assert std.sys.Fs.read(on[0])? == was
+    // The first of these leaves it in the log, and the second one doesn't.
+    { let db = start(on[0], false, Limits { close: small + 9 })?; defer Db.close(move db); let _ = db.transact([add(1, "city", text("Bonn"))])? }
+    assert left_in(on[0])? > small
+    { let db = start(on[0], false, Limits { close: small + 1 })?; defer Db.close(move db); let _ = db.transact([add(1, "city", text("Kiel"))])? }
+    assert left_in(on[0])? == 0
+} }
+
+test "readers, sessions, copies and who follows go on when a close moves the facts" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    let l = Limits { close: 1, ..small_and_bare() }
+    let on: Vec<str> = ["/a.firn"]
+    { let db = start(on[0], true, l)?; defer Db.close(move db); ana_and_ben(mut db)? }
+    let s = session_with(on, "/s.firn", .Make, l)?
+    defer Db.close(move s)
+    let _ = s.transact([add(3, "name", text("Dan"))])?
+    let r = read_with(on[0], [], l)?
+    defer Db.close(move r)
+    let (mine, want) = (insides(s.now())?, insides(r.now())?)
+    let (t, root, moved): (u64, str, u64) = (0, "", 0)
+    for i in 0..60u64 {
+        { let db = start(on[0], false, l)?; defer Db.close(move db); let _ = db.transact([add(10 + i % 9, "city", text("c$i"))])? }
+        assert left_in(on[0])? == 0
+        if (try { insides(r.now())? } catch { Error.Moved => { moved += 1; r.refresh()?; want = insides(r.now())?; want.clone() }, e => fail e }) != want { std.test.fail_msg("the reader, $i") }
+        if (try { insides(s.now())? } catch { Error.Moved => { s.refresh()?; insides(s.now())? }, e => fail e }) != mine { std.test.fail_msg("the session, $i") }
+        for c in Db.changes_in(on[0], t, root)? { assert c.t == t + 1; t = c.t; root = c.root.clone() }
+        if i % 20 == 19 {
+            let copy = "/copy$i.firn"
+            let _ = Db.backup(on[0], copy)?
+            let db = start(copy, false, l)?
+            defer Db.close(move db)
+            assert db.t() == t && std.enc.hex_str(db.root()) == root && db.verify()?.is_empty() && insides(db.now())? == { let m = start(on[0], false, l)?; defer Db.close(move m); insides(m.now())? }
+        }
+    }
+    assert moved > 3
+    let db = start(on[0], false, l)?
+    defer Db.close(move db)
+    let p = db.preview(mut s)?
+    let _ = db.merge(mut s, p)?
+    assert db.now().get(3, "name")? == .Some(text("Dan")) && db.verify()?.is_empty()
+} }

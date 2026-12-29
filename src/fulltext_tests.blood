@@ -505,7 +505,7 @@ test "a write, flush or read that fails while the words of old texts are written
     // What was written and read before the faults begin.
     let (writes, reads): (u64, u64) = (70, 200)
     let met: Vec<u64> = [0, 0, 0]
-    for kind in 0..3u64 { for at in 1..80u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    for kind in 0..3u64 { for at in 1..100u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let l = small()
         { let db = unflagged("/c.firn", l, 12)?; Db.close(move db) }
         {
@@ -514,6 +514,8 @@ test "a write, flush or read that fails while the words of old texts are written
             std.sim.Disk.faults(if kind == 2 { std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: reads + at } } else { std.sim.SimFsFaults { eio_at: writes + at, space: 0, drop_dirty_on_sync_eio: kind == 1 } })
             let said = try { let _ = db.declare(notes())?; "" } catch { e => "$e" }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            // They go past the last thing that this does.
+            assert at < 99 || said.is_empty()
             if !said.is_empty() {
                 met[kind] += 1
                 if kind == 2 {

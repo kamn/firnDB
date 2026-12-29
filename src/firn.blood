@@ -40,8 +40,11 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 ///
 /// `merge` is how many bytes of runs one commit merges, beside a part of a larger merge. Both together take about 0.1 s.
 /// `inside` is how many bytes a session in the file gets at first. `unpack` is how large the JSON of one transaction may be.
+///
+/// `close` is how many facts in memory `close` writes as a run. `open` reads 2000 of them again in 1 ms. With 200, a command that adds 400 facts takes a
+/// quarter longer, since each one writes a run. With 2000 it is a tenth faster than with no run at all, and small ones take as long as before.
 @derive(Copy)
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000, close: u64 = 2000 }
 
 /// More runs than there are while a merge goes on.
 const MANY: u64 = 20
@@ -832,7 +835,7 @@ priv fn frame_after(mut p: Part, fd: File, skip: Vec<Piece>, prev: Mark, end: u6
     let at = prev.end + 8
     if at + 32 > end { return .None }
     let b = part_at(mut p, fd, at, 32)?
-    if b.len == 32 && hash_at(b, 0) == prev.hash { return .Some(prev.end) }
+    if b.len == 32 && hash_at(b, 0) == prev.hash && !skip.any({ x => x.from <= at && at < x.to }) { return .Some(prev.end) }
     while at + 32 <= end {
         b = part_at(mut p, fd, at, std.num.min(end - at, 1_000_000))?
         if b.len < 32 { return .None }
@@ -881,6 +884,8 @@ pub linear struct Db {
     priv slot: u64,
     priv limits: Limits,
     priv poisoned: bool,
+    /// It saved a transaction.
+    priv saved: bool = false,
     /// From `open_to_read`: it has no lock, and the file can be written meanwhile.
     priv reader: bool = false,
     /// For a session its main database, which it only reads. There is one or none.
@@ -1109,7 +1114,7 @@ priv fn Db.replay(mut db: Db, last: Mark, mut stuck: bool) -> Mark needs { std.s
         let done = db.mark.t == last.t
         if !done && !is_full(db) { continue }
         // An earlier run can have gone further than what is left. Nothing may be behind the last one.
-        if done { cut_off(file_of(db), end_in(room, last.end))? }
+        if done { stuck = true; cut_off(file_of(db), end_in(room, last.end))?; stuck = false }
         let s = write_index(db, room, last.end, done, .Some(log.clone()), no_merge(), mut stuck)?
         if done { return Mark { list: last.list + 1, ..s.mark } }
         room = join(without(room, parts_of(s.runs)), s.dead)
@@ -1142,7 +1147,7 @@ priv fn Db.stand_on(mut db: Db, best: Mark) needs { std.sys.Fs } fails { Error }
     db.runs = move runs
 }
 
-/// Writes `m` over the older mark. What it stands for must have been flushed.
+/// Writes `m` over the older mark. What it stands for must have been flushed, or at least be sure to get to the disk before it.
 priv fn put_mark(mut db: Db, m: Mark) needs { std.sys.Fs } fails { Error } {
     let b = bytes_of(m)
     // The one that was there can have been longer.
@@ -1166,7 +1171,13 @@ priv fn add_attrs(mut schemas: Vec<Schema>, attrs: Vec<Attr>, t: u64) -> bool {
     true
 }
 
+/// If much was saved since the last run, it goes to one now, so that the next `open` doesn't read it again. If that fails, the file is as after a
+/// crash there: nothing is lost, and the next `open` reads the log.
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    if db.saved && !db.poisoned && !db.mark.old && !db.mark.part && db.under.is_empty() && tail_size(db) >= db.limits.close {
+        // Its mark twice, so that a new list of runs doesn't hang on one of them for as long as the file is closed.
+        try { to_run(mut db)?; let m = db.mark.clone(); put_mark(mut db, m)? } catch { e => { let _: Error = e } }
+    }
     let Db { fd, cache, noted, under, .. } = move db
     let _ = Mutex.into_inner(move cache)
     let _ = Mutex.into_inner(move noted)
@@ -1325,10 +1336,12 @@ priv fn Db.commit(mut db: Db, move attrs: Vec<Attr>, move datoms: Vec<Datom>, en
     db.poisoned = true
     try {
         put_at(file_of(db), db.mark.end, f.view_of())?
-        flushed(db.fd)?
+        // The mark must not get to the disk before the frame. When the frame does is no matter: the flush of the mark waits for both.
+        flushed(db.fd, .Ordered)?
     } catch { e => fail Error.CommitUnknown { what: "$e" } }
     try { put_mark(mut db, next)? } catch { e => fail Error.CommitUnknown { what: "$e" } }
     db.poisoned = false
+    db.saved = true
     forget_asked(db)
     db.settle(tx, ended, next)
     t
@@ -1424,7 +1437,9 @@ priv fn Db.write_words(mut db: Db, todo: Vec<u64>, end: u64, mut stuck: bool) ne
         }
     }
     // An earlier run can have gone further than what is left. Nothing may be behind the last one.
+    stuck = true
     cut_off(file_of(db), end_in(room, end))?
+    stuck = false
     let s = write_index(db, room, end, true, .Some(log), no_merge(), mut stuck)?
     if s.mark.end > end {
         // The frame comes behind it before there is a mark. Without its length this is torn until then.
@@ -1468,7 +1483,7 @@ priv fn ends_alone(k: str, by_entity: bool) -> bool { let r = Reading { k, at: 0
 /// Writes what is in memory and the newest runs that are no larger than it as one into `room`, and goes on with `g`.
 /// `end` is where the file ends. `log` is for who has no list of what is free: where all of the log is. That one is in no
 /// hurry, and merges all at once. A `Moved` that isn't the last one of a `replay` needs no list and no mark, so it has
-/// none. `stuck`: it was a write or a flush that failed.
+/// none. `stuck`: it was a write or a flush that failed, and then nothing is written again.
 priv fn write_index(db: Db, room: Vec<Piece>, end: u64, last: bool, log: Option<Vec<Piece>>, move g: Merge, mut stuck: bool) -> Moved needs { std.sys.Fs } fails { Error } {
     let w = write_in(file_of(db), room, db.limits.block)
     try {

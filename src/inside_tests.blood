@@ -409,3 +409,25 @@ test "a session doesn't take the place of another one of its length" { provide {
     db.bring_in("/same.firn", "#a")?
     assert !std.sys.Fs.exists("/same.firn")? && db.sessions().len() == 1 && db.verify()?.is_empty()
 } }
+
+test "a session that grows into the place right behind a transaction isn't taken for the next one" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+    // Its marks take all that it gets at first, so its first transaction is where it grows to.
+    let l = Limits { facts: 1, inside: DATA, block: 200 }
+    let on: Vec<str> = ["/m.firn"]
+    let end = {
+        let db = start(on[0], true, l)?
+        defer Db.close(move db)
+        ana_and_ben(mut db)?
+        let end = db.mark.end
+        // A run right behind the last transaction. Then its place is free.
+        to_run(mut db)?
+        end
+    }
+    { let s = session_with(on, "#s", .Make, l)?; Db.close(move s) }
+    { let db = start(on[0], false, l)?; defer Db.close(move db); for i in 0..3u64 { let _ = db.transact([add(1, "city", text("c$i"))])? } }
+    { let s = session_with(on, "#s", .Open, l)?; defer Db.close(move s); let _ = s.transact([add(1, "city", text("Rome"))])?; assert s.parts[1].from == end }
+    reindex_with(on[0], l)?
+    let db = start(on[0], false, l)?
+    defer Db.close(move db)
+    assert db.verify()?.is_empty() && db.now().get(1, "city")? == .Some(text("c2"))
+} }

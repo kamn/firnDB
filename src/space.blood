@@ -134,7 +134,7 @@ priv fn put_at(f: File, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-priv fn flushed(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail Error.Io { what: "$e" } } }
+priv fn flushed(fd: std.os.Fd, how: std.os.SyncMode = .Stable) needs { std.sys.Fs } fails { Error } { try { std.sys.Fs.sync(fd, how)? } catch { e => fail Error.Io { what: "$e" } } }
 
 /// How many zeros the last hash in a session inside can end with. So its end is known but for these.
 const ZEROS: u64 = 31
