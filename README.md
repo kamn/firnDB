@@ -34,7 +34,7 @@ firn changes team.firn --after 1
 ## In Blood
 
 ```sh
-blood pkg add github:kamn/firnDB@v0.0.2 --name firn --caps Clock,Fs
+blood pkg add github:kamn/firnDB@v0.0.3 --name firn --caps Clock,Fs
 ```
 
 ```rust
