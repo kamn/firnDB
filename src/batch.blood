@@ -617,8 +617,14 @@ priv fn joiner_for(mut e: Engine, p: Program, dbs: Vec<view State>, at: u64, src
     // A block that only this reads can be damaged, or have moved. Then the rows are looked up, as if nothing had been tried: who needs that block
     // checks it again, and says so. Any other failure is one of the disk, which could be gone at the next try, so it is told now.
     try {
-        let w = sweep(dbs[src], a, .None)?
-        while more_of(mut w, mut e.batch.values, timed, out.e.len() + 4096, mut out)? { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
+        if hold(dbs[src], a, facts / cheaper / 2 + 1, .None)? {
+            defer let_go(dbs[src], a)
+            let g = HowFar {}
+            while recall_rows(mut e, dbs[src], a, 1, [], [], timed, false, out.e.len() + 4096, mut g, mut out) { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
+        } else {
+            let w = sweep(dbs[src], a, .None)?
+            while more_of(mut w, mut e.batch.values, timed, out.e.len() + 4096, mut out)? { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
+        }
     } catch { Error.Corrupt { .. } | Error.Moved => { j.whole = false }, x => fail x }
     if out.e.len() > left { j.whole = false }
     if j.whole {
@@ -680,7 +686,9 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
     }
     let kind = s.attrs[a].kind
     let by: By = if es.is_empty() { .Value } else if vs.is_empty() { .Entity } else { .Both }
-    if hold(s, a, c.n, .Some(by))? {
+    // By both together a table for the query is faster than the links in memory, once there are enough rows for one.
+    let table: Option<u64> = if by == .Both { joiner_for(mut e, p, dbs, at, src, a, by, timed, c.n, m)? } else { .None }
+    if table is .None && hold(s, a, c.n, .Some(by))? {
         defer let_go(s, a)
         let .Facts { db } = s.of else { return }
         let (g, own) = (HowFar {}, if vs.is_empty() { [] } else { turn_back(db, a, kind, e.batch.values, vs) })
@@ -690,7 +698,8 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
             if !more { return }
         }
     }
-    if joiner_for(mut e, p, dbs, at, src, a, by, timed, c.n, m)? is .Some(i) {
+    if by != .Both { table = joiner_for(mut e, p, dbs, at, src, a, by, timed, c.n, m)? }
+    if table is .Some(i) {
         let (row, next): (u64, u32) = (0, NOWHERE)
         loop {
             let more = e.batch.tables[i].more(c.n, es, vs, one, most, mut row, mut next, mut out)
