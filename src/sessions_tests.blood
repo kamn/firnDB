@@ -703,6 +703,41 @@ test "a session doesn't catch up by an old plan, and what is refused leaves noth
     assert s.now().get(1, "city")? == .Some(text("Rome")) && s.now().get(3, "name")? == .Some(text("Dora"))
 } }
 
+/// Whether a write or flush that failed stopped the handle, and the last of the faults came after all that is done here.
+priv fn stops(said: str, stopped: bool, at: u64, mut met: u64) -> bool {
+    if !said.starts_with("Error.Io") { return true }
+    met += 1
+    stopped && at < 59
+}
+
+test "a write or flush that fails while something is cut off stops the handle" {
+    let (refused, dropped): (u64, u64) = (0, 0)
+    for lost in [false, true] { for at in 1..60u64 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let faults = std.sim.SimFsFaults { eio_at: 10 + at, space: 0, drop_dirty_on_sync_eio: lost }
+        let db = Db.create("/a.firn")?
+        defer Db.close(move db)
+        ana_and_ben(mut db)?
+        {
+            let s = Db.start_session(["/a.firn"], "/s.firn")?
+            defer Db.close(move s)
+            let _ = s.transact([add(3, "name", text("Dan"))])?
+            // Two that have one name.
+            let _ = db.transact([add(4, "name", text("Dan"))])?
+            let p = s.preview_catch_up()?
+            std.sim.Disk.faults(faults)
+            let said = try { let _ = s.catch_up(p)?; "" } catch { e => "$e" }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if !stops(said, s.poisoned, at, mut refused) { std.test.fail_msg("refused, $at: $said") }
+        }
+        begin_inside(mut db, "#s", "", new_file(origin(Mark { base: .Some(Base { t: db.mark.t, hash: db.mark.hash, top: db.top }), ..genesis(false) })))?
+        std.sim.Disk.faults(faults)
+        let said = try { db.drop_session("#s")?; "" } catch { e => "$e" }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if !stops(said, db.poisoned, at, mut dropped) { std.test.fail_msg("dropped, $at: $said") }
+    } } }
+    if refused < 6 || dropped < 12 { std.test.fail_msg("$refused $dropped") }
+}
+
 test "what one side made searchable stays so when the other changes the attribute" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
     let db = Db.create("/a.firn")?
     defer Db.close(move db)

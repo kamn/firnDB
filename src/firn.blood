@@ -1109,7 +1109,7 @@ priv fn Db.replay(mut db: Db, last: Mark, mut stuck: bool) -> Mark needs { std.s
         let done = db.mark.t == last.t
         if !done && !is_full(db) { continue }
         // An earlier run can have gone further than what is left. Nothing may be behind the last one.
-        if done { cut_off(file_of(db), end_in(room, last.end))? }
+        if done { stuck = true; cut_off(file_of(db), end_in(room, last.end))?; stuck = false }
         let s = write_index(db, room, last.end, done, .Some(log.clone()), no_merge(), mut stuck)?
         if done { return Mark { list: last.list + 1, ..s.mark } }
         room = join(without(room, parts_of(s.runs)), s.dead)
@@ -1424,7 +1424,9 @@ priv fn Db.write_words(mut db: Db, todo: Vec<u64>, end: u64, mut stuck: bool) ne
         }
     }
     // An earlier run can have gone further than what is left. Nothing may be behind the last one.
+    stuck = true
     cut_off(file_of(db), end_in(room, end))?
+    stuck = false
     let s = write_index(db, room, end, true, .Some(log), no_merge(), mut stuck)?
     if s.mark.end > end {
         // The frame comes behind it before there is a mark. Without its length this is torn until then.
@@ -1468,7 +1470,7 @@ priv fn ends_alone(k: str, by_entity: bool) -> bool { let r = Reading { k, at: 0
 /// Writes what is in memory and the newest runs that are no larger than it as one into `room`, and goes on with `g`.
 /// `end` is where the file ends. `log` is for who has no list of what is free: where all of the log is. That one is in no
 /// hurry, and merges all at once. A `Moved` that isn't the last one of a `replay` needs no list and no mark, so it has
-/// none. `stuck`: it was a write or a flush that failed.
+/// none. `stuck`: it was a write or a flush that failed, and then nothing is written again.
 priv fn write_index(db: Db, room: Vec<Piece>, end: u64, last: bool, log: Option<Vec<Piece>>, move g: Merge, mut stuck: bool) -> Moved needs { std.sys.Fs } fails { Error } {
     let w = write_in(file_of(db), room, db.limits.block)
     try {
