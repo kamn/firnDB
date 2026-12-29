@@ -27,8 +27,8 @@
 - Should a later version know more letters than this one, `reindex` makes the words again.
 - **A query with many rows takes some more memory.** From 64 rows on, what it reads goes into tables of numbers: up to 500,000 facts, some 14 MB, and with more
   each row is looked up. It is freed when the query ends. A rule that calls itself keeps all goals of a round together. Sessions, parts, `history()` and rows that are given go one by one.
-- **Attributes in memory are there as a whole.** One fact takes 50 to 80 bytes and a text its own length too, so with 32 MB an attribute with more than some 600,000 facts stays in the
-  file. The query that brings an attribute in waits for it: some 3 ms for 50,000 facts. Sessions, parts and `history()` always read the file, and a reader starts anew after each `refresh` that found something.
+- **Attributes in memory are there as a whole.** With 32 MB, one with more than some 650,000 facts stays in the file, or 400,000 if its values are texts.
+  The query that brings an attribute in waits for it, 3 to 9 ms with 50,000 entities. Sessions, parts and `history()` always read the file, and a reader starts anew after each `refresh` that found something.
 - **You needn't put the lines of a query in a good order.** Before a query runs, firnDB estimates from a few blocks of the index how many facts each line has, and begins with
   the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
   0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query
