@@ -19,15 +19,16 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  # All tests on Linux. Elsewhere those of the command, which use most of the library: minutes there cost more.
+  # All tests on Linux. On Windows those of the command, which use most of the library: minutes there cost more.
+  # The program for macOS is made on Linux and isn't run here, since GitHub often has no Mac free. Whoever releases runs all tests on a Mac.
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, target: linux-x86_64, tests: all }
-          - { os: macos-15, target: macos-arm64, tests: firn_cli }
-          - { os: windows-2025, target: windows-x86_64, tests: firn_cli }
+          - { os: ubuntu-24.04, target: linux-x86_64, host: linux-x86_64, tests: all }
+          - { os: ubuntu-24.04, target: macos-arm64, host: linux-x86_64 }
+          - { os: windows-2025, target: windows-x86_64, host: windows-x86_64, tests: firn_cli }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -38,8 +39,8 @@ jobs:
       - name: Install Blood
         run: |
           mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
-          gh release download "v$BLOOD" -R anomalyco/blood -p "blood-$BLOOD-${{ matrix.target }}.*" -p SHA256SUMS.txt
-          grep "blood-$BLOOD-${{ matrix.target }}\." SHA256SUMS.txt | tr -d '\r' > sum.txt
+          gh release download "v$BLOOD" -R anomalyco/blood -p "blood-$BLOOD-${{ matrix.host }}.*" -p SHA256SUMS.txt
+          grep "blood-$BLOOD-${{ matrix.host }}\." SHA256SUMS.txt | tr -d '\r' > sum.txt
           if command -v sha256sum; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
           if [ "$RUNNER_OS" = Windows ]; then 7z x -y ./*.zip > /dev/null; else tar xzf ./*.tar.gz; fi
           bin=$(dirname "$(find . -name blood -o -name blood.exe | head -1)")
@@ -61,14 +62,35 @@ jobs:
         if: matrix.tests == 'all'
         run: blood lint
       - name: Test
+        if: matrix.tests
         run: blood test ${{ matrix.tests != 'all' && matrix.tests || '' }} --engine native --timeout 1200 --slowest 5
       - name: Build
+        if: matrix.tests
         run: |
           mkdir dist
           exe=dist/firn; [ "$RUNNER_OS" = Windows ] && exe=dist/firn.exe
           blood build firn_cli.main --release -o "$exe"
           cp LICENSE README.md dist/
+      - name: Build for macOS
+        if: matrix.target == 'macos-arm64'
+        run: |
+          echo "ziglang==0.17.1 --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54" > "$RUNNER_TEMP/zig.txt"
+          python3 -m venv "$RUNNER_TEMP/zig" && "$RUNNER_TEMP/zig/bin/pip" install -q --only-binary :all: --require-hashes -r "$RUNNER_TEMP/zig.txt"
+          # clang compiles, and zig links: it has what that needs of macOS.
+          mkdir "$RUNNER_TEMP/cc" "$RUNNER_TEMP/no-sdk" dist
+          cat > "$RUNNER_TEMP/cc/clang" <<'END'
+          #!/bin/bash
+          for a in "$@"; do case $a in -c|--version|-v|-E|-S|-print*|-dump*) exec /usr/bin/clang "$@";; esac; done
+          out=()
+          for a in "$@"; do case $a in --target=*|-isysroot*|--) ;; *) out+=("$a");; esac; done
+          exec "$RUNNER_TEMP/zig/bin/python" -m ziglang cc -target aarch64-macos.15.0 "${out[@]}"
+          END
+          chmod +x "$RUNNER_TEMP/cc/clang"
+          BLOOD_DIRECT_LD=0 BLOOD_MACOSX_SDK="$RUNNER_TEMP/no-sdk" BLOOD_CC="$RUNNER_TEMP/cc/clang" blood build firn_cli.main --release --target aarch64-apple-darwin -o dist/firn
+          file dist/firn | tee /dev/stderr | grep -q "Mach-O 64-bit arm64 executable"
+          cp LICENSE README.md dist/
       - name: Try it on a real disk
+        if: matrix.tests
         run: |
           firn=$PWD/dist/firn; cd "$RUNNER_TEMP"
           "$firn" create t.firn
@@ -82,6 +104,7 @@ jobs:
           "$firn" check copy.firn
           [ "$("$firn" query copy.firn '[:find (count ?u) . :where [?u :user/name]]' | tr -d '\r')" = 2 ]
       - name: Kill it while it writes
+        if: matrix.tests
         run: $(command -v python3 || command -v python) tools/crash.py dist/firn 30
       - name: Pack
         run: |
