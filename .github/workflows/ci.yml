@@ -19,14 +19,14 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  # All tests on Linux. On Windows those of the command, which use most of the library: minutes there cost more.
+  # All tests on Linux, but not again for a tag: tag only what passed on main. On Windows those of the command, which use most of the library: minutes there cost more.
   # The program for macOS is made on Linux and isn't run here, since GitHub often has no Mac free. Whoever releases runs all tests on a Mac.
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, target: linux-x86_64, host: linux-x86_64, tests: all }
+          - { os: ubuntu-24.04, target: linux-x86_64, host: linux-x86_64, tests: "${{ startsWith(github.ref, 'refs/tags/') && 'firn_cli' || 'all' }}" }
           - { os: ubuntu-24.04, target: macos-arm64, host: linux-x86_64 }
           - { os: windows-2025, target: windows-x86_64, host: windows-x86_64, tests: firn_cli }
     runs-on: ${{ matrix.os }}
