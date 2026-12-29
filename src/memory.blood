@@ -427,8 +427,8 @@ priv fn has_links(mut m: Memory, a: u64, n: u64, by: Option<By>, many: bool, pas
         if old && !past { break }
         let (e, v) = needs_of(by, many, old)
         let f: view Facts = if old { m.cols[a].old } else { m.cols[a].now }
-        if e && !f.by_e.on { lacks += f.e.n }
-        if v && !f.by_v.on { lacks += f.e.n }
+        if e && !f.by_e.on { lacks += f.e.n + 1 }
+        if v && !f.by_v.on { lacks += f.e.n + 1 }
     }
     if lacks == 0 { m.cols[a].link(by, many, past); return true }
     m.cols[a].asks = m.cols[a].asks.saturating_add(n)
