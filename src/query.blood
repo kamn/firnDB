@@ -2082,7 +2082,7 @@ priv fn run_rows(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, bo
         // of them can end the query with an error: which one it is must not depend on this. A call keeps its rows.
         let flows = true
         for c in order.view_of()[at + 1..order.len()] { if can_fail(p.rules, b.clauses[c]) || b.clauses[c].step is .Call { .. } { flows = false } }
-        let together = rows.len() >= m.many && e.calm && looks_up(dbs, cl, rows)
+        let together = rows.len() >= m.many && e.calm && !by_order(p) && looks_up(dbs, cl, rows)
         if !together && by_key(cl.step, rows) is .Some(i) { sort_rows(mut rows, i) }
         if !cl.never { match cl.step {
             .Fact { .. } if together => if look_up_all(mut e, p, dbs, table, body, at, rows, flows, mut next, mut m)? { grew = true },

@@ -453,11 +453,14 @@ priv fn suits(dbs: Vec<view State>, kinds: Vec<Option<Kind>>, cl: Clause, known:
     }
 }
 
+/// Whether the order of the rows counts for the budget: of two aggregates that take each value once, a row that is new for both costs as much as one that is new for one.
+priv fn by_order(p: Program) -> bool { p.elems.count({ x => x is .Agg { name: "count-distinct", .. } || x is .Agg { name: "distinct", .. } || x is .Agg { n: .Some(_), .. } }) > 1 }
+
 /// Whether the rows go on from step `at` as columns. That has to be worth it, and nothing that is left can end the query with an error: which one it is depends on the order of the rows.
 priv fn goes_by_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, rows: Vec<Vec<Cell>>, m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
     let first = at == 0 && rows.len() == 1
     if first && m.many > 1 && !(b.clauses[order[0]].step is .Fact { e: .Var { i }, .. } && rows[0][i] is .Nil || b.clauses[order[0]].step is .Fact { e: .Any, .. }) { return false }
-    if (rows.len() < m.many && !first) || m.many == std.u64.MAX || (at == 0 && e.piece is .Some(_)) { return false }
+    if (rows.len() < m.many && !first) || m.many == std.u64.MAX || by_order(p) || (at == 0 && e.piece is .Some(_)) { return false }
     let cl: view Clause = b.clauses[order[at]]
     let .Fact { src, e: who, attr: .Some(a), v, .. } = cl.step else { return false }
     if first && m.many > 1 {

@@ -155,6 +155,34 @@ test "joins by columns answer as row by row, 1 of 3" { assert_same_joins(51) }
 test "joins by columns answer as row by row, 2 of 3" { assert_same_joins(52) }
 test "joins by columns answer as row by row, 3 of 3" { assert_same_joins(53) }
 
+test "two aggregates that take each value once count as many rows by columns as by rows" {
+    let proof = verify.check(name: "both distinct", seed: 54, trials: 60) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try {
+                let db = start("/j.firn", true, tiny())?
+                defer Db.close(move db)
+                let _ = db.declare([Attr { name: "l", kind: .Ref, many: true }, Attr { name: "m", kind: .Ref, many: true }, Attr { name: "boss", kind: .Ref }, Attr { name: "n", kind: .Int }, Attr { name: "s", kind: .Text, many: true },
+                    Attr { name: "ok", kind: .Bool }, Attr { name: "at", kind: .Instant, many: true }, Attr { name: "d", kind: .Decimal }, Attr { name: "here", kind: .Bool }])?
+                for _i in 0..3u64 { let _ = db.transact(some_facts(mut t, 12))? }
+                let odd = ""
+                for q in ["[:find ?a (count-distinct ?b) (count-distinct ?s) :where [?a :s ?s] [?b :s ?s]]", "[:find (count-distinct ?a) (distinct ?c) :where [?a :l ?b] [?b :m ?c]]", "[:find (min 3 ?n) (count-distinct ?b) :where [?a :n ?n] [?a :l ?b]]",
+                    "[:find (count-distinct ?b) (count-distinct ?s) :in $ % :where [?a :here true] (two ?a ?b) [?b :s ?s]]", "[:find ?a (count-distinct ?b) (count-distinct ?s) :in $ % :where (far ?a ?b) [?b :s ?s]]", "[:find (count-distinct ?a) (count-distinct ?b) :in $ % :where [?a :boss ?x] (far ?a ?b)]"] {
+                    let inputs: Vec<Cell> = if q.contains("%") { [word("[[(two ?a ?b) [?a :l ?c] [?c :m ?b]] [(far ?a ?b) [?a :l ?b]] [(far ?a ?b) [?a :l ?c] (far ?c ?b)]]")] } else { [] }
+                    for batch in [1u64, 256] {
+                        let (a, m) = (Meter { batch, many: std.u64.MAX }, Meter { batch, many: 1 })
+                        let (want, got) = ("${answer(q, [.Now { s: db.now() }], inputs, mut a)?}", "${answer(q, [.Now { s: db.now() }], inputs, mut m)?}")
+                        if want != got || a.used != m.used { odd = "$q by rows ${a.used} $want by columns ${m.used} $got" }
+                    }
+                }
+                odd
+            } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+}
+
 // ---- Reads that fail ----
 
 /// What each way is asked: by a table, by lookups, for texts, and for a rule that calls itself last.
