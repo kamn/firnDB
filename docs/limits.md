@@ -29,7 +29,7 @@
   each row is looked up. It is freed when the query ends. A rule that calls itself keeps all goals of a round together. Sessions, parts, `history()` and rows that are given go one by one.
 - **Attributes in memory are there as a whole.** A fact takes some 15 bytes if its value is a number or an entity, and some 40 with a text of ten letters. So with 32 MB, an attribute with more than
   some 2 million facts stays in the file, or 800,000 if its values are texts. The query that brings an attribute in waits for it: 3 to 9 ms with 50,000 entities, and some 60 to 150 ms with a million facts.
-  While it comes in the process can take some 10 MB more than the limit. Sessions, parts and `history()` always read the file, and a reader starts anew after each `refresh` that found something.
+  While it comes in the process can take some 15 MB more than the limit. Sessions, parts and `history()` always read the file, and a reader starts anew after each `refresh` that found something.
 - **You needn't put the lines of a query in a good order.** Before a query runs, firnDB estimates from a few blocks of the index how many facts each line has, and begins with
   the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
   0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query
