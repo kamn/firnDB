@@ -154,3 +154,90 @@ priv fn assert_same_joins(seed: u64) needs { std.test.Asserts } {
 test "joins by columns answer as row by row, 1 of 3" { assert_same_joins(51) }
 test "joins by columns answer as row by row, 2 of 3" { assert_same_joins(52) }
 test "joins by columns answer as row by row, 3 of 3" { assert_same_joins(53) }
+
+// ---- Reads that fail ----
+
+/// What each way is asked: by a table, by lookups, for texts, and for a rule that calls itself last.
+priv const FAILING: [str; 4] = ["[:find ?m (count ?e) :with ?b :where [?e :l ?b] [?b :n ?m]]", "[:find ?e ?s :where [?e :l ?b] [?b :boss ?c] [?c :s ?s]]", "[:find (count ?s) . :where [?e :l ?b] [?b :s ?s]]",
+    "[:find ?s :in $$ % ?a :where (far ?a ?b) [?b :s ?s]]"]
+
+priv fn linked() needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    // No cache, so that each block is read each time.
+    let db = start("/f.firn", true, Limits { facts: 40, cache: 0, block: 200 })?
+    defer Db.close(move db)
+    let _ = db.declare([Attr { name: "l", kind: .Ref, many: true }, Attr { name: "boss", kind: .Ref }, Attr { name: "n", kind: .Int }, Attr { name: "s", kind: .Text }, Attr { name: "here", kind: .Bool }])?
+    let _ = db.transact(Vec.from_fn(30, { i => add(i + 1, "here", .Bool { b: true }) }))?
+    for part in 0..3u64 {
+        let ops: Vec<Op> = []
+        for e in 1..31u64 { if e % 3 == part { ops.push(add(e, "l", .Ref { e: 1 + e % 30 })); ops.push(add(e, "l", .Ref { e: 1 + e * 7 % 30 })); ops.push(add(e, "boss", .Ref { e: 1 + e / 2 })); ops.push(add(e, "n", int((e % 5).to_i64()))); ops.push(add(e, "s", text("name $e"))) } }
+        let _ = db.transact(ops)?
+    }
+}
+
+/// The answer from the file as it is, or the error. `way` 0 goes row by row, 1 by columns, 2 by columns without tables. `took[2]` counts the answers
+/// after which the fault was still to come: the same question again meets it.
+priv fn from_file(q: str, way: u64, read_eio_at: u64, mut took: [u64; 3]) -> str needs { std.sys.Fs, std.sim.Disk } fails { Error } {
+    let db = start("/f.firn", false, Limits { facts: 40, cache: 0, block: 200 })?
+    defer Db.close(move db)
+    let inputs: Vec<Cell> = if q.contains("%") { [word("[[(far ?a ?b) [?a :l ?b]] [(far ?a ?b) [?a :l ?c] (far ?c ?b)]]"), ent(1)] } else { [] }
+    let got: Vec<str> = []
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at })
+    for _i in 0..2u64 {
+        let m = Meter { many: if way == 0 { std.u64.MAX } else { 1 }, tabled: if way == 2 { 0 } else { TABLED } }
+        got.push(try { "${answer(q, [.Now { s: db.now() }], inputs, mut m)?}" } catch { Error.Io { .. } => "io", Error.Corrupt { .. } => "corrupt", e => "$e" })
+        took[0] += m.columns + m.waves
+        took[1] += m.again
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    if got[0] != "io" && got[1] == "io" { took[2] += 1 }
+    got[0].clone()
+}
+
+test "a read that fails is an error on each way, and never tried again in silence" {
+    for q in FAILING {
+        // The first read of the query is the same on each way.
+        let begins: u64 = 0
+        for way in 0..3u64 {
+            let took: [u64; 3] = [0u64; 3]
+            let (want, first, n): (str, u64, u64) = ("", 0, 0)
+            // Reads are counted from the creation of the file on, and those before the query are never met.
+            for at in 0..100_000u64 {
+                let got = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { linked()?; from_file(q, way, at, mut took)? }
+                if at == 0 { want = got; continue }
+                if got == "io" { if n == 0 { first = at }; n += 1; continue }
+                if got != want { std.test.fail_msg("$q way $way read $at: $got") }
+                // The first that is well again comes after the last read of the query, or a failure was kept quiet.
+                if n > 0 { if took[2] != 1 { std.test.fail_msg("$q way $way: read $at failed and nobody said so") }; break }
+            }
+            if way == 0 { begins = first }
+            if n < 5 || first != begins { std.test.fail_msg("$q way $way: $n from $first, not $begins") }
+            assert (way == 0) == (took[0] == 0) && took[1] == 0
+        }
+    }
+}
+
+test "a damaged block stops those questions that need it, by columns as by rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        linked()?
+        let good = std.sys.Fs.read("/f.firn")?
+        let took: [u64; 3] = [0u64; 3]
+        let (said, fine): (u64, u64) = (0, 0)
+        let i = DATA
+        while i < good.len() {
+            let b = good.clone()
+            b[i] = b[i] ^ 255
+            i += 37
+            for q in FAILING {
+                std.sys.Fs.write("/f.firn", b)?
+                let by_rows = try { from_file(q, 0, 0, mut took)? } catch { Error.Corrupt { .. } => continue, e => fail e }
+                for way in 1..3u64 {
+                    std.sys.Fs.write("/f.firn", b)?
+                    let got = from_file(q, way, 0, mut took)?
+                    if got != by_rows { std.test.fail_msg("byte ${i - 37}, $q way $way: $got\n and by rows $by_rows") }
+                }
+                if by_rows == "corrupt" { said += 1 } else { fine += 1 }
+            }
+        }
+        if said < 20 || fine < 20 || took[1] > 0 { std.test.fail_msg("$said $fine ${took[1]}") }
+    }
+}

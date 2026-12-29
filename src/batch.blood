@@ -216,7 +216,7 @@ priv fn keys_from(o: Origin, want: [u8]) -> Block {
     let out = no_block()
     let .Some(set) = o.set else { return out }
     let from = std.bytes.to_str(want) ?? ""
-    try { set.for_each_range(.Included { value: from.clone() }, .Unbounded, { k => if !k.starts_with(from) { fail Stop {} }; out.text.push(k); out.ends.push(out.text.len()) }) } catch { Stop {} => () }
+    let _ = try { set.for_each_range(.Included { value: from.clone() }, .Unbounded, { k => if !k.starts_with(from) { fail Stop {} }; out.text.push(k); out.ends.push(out.text.len()) }); false } catch { Stop {} => true }
     out
 }
 
@@ -599,11 +599,12 @@ priv fn joiner_for(mut e: Engine, p: Program, dbs: Vec<view State>, at: u64, src
     let out = nothing_found()
     // Of what is no number only a few different ones can be kept.
     let most = e.batch.values.len() + m.kept / 2
-    // A block that only this reads can be damaged, or have moved. Then the rows are looked up, as if nothing had been tried.
+    // A block that only this reads can be damaged, or have moved. Then the rows are looked up, as if nothing had been tried: who needs that block
+    // checks it again, and says so. Any other failure is one of the disk, which could be gone at the next try, so it is told now.
     try {
         let w = sweep(dbs[src], a, .None)?
         while w.more(mut e.batch.values, timed, out.e.len() + 4096, mut out)? { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
-    } catch { _ => { j.whole = false } }
+    } catch { Error.Corrupt { .. } | Error.Moved => { j.whole = false }, x => fail x }
     if out.e.len() > left { j.whole = false }
     if j.whole {
         j.e = std.mem.take(mut out.e)
@@ -661,8 +662,7 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
     // In the order of the keys, and those that ask for the same together.
     let turn: Vec<u64> = Vec.from_fn(c.n, { i => i })
     let keys: view Vec<u64> = if by == .Value { vs } else { es }
-    let sorted = true
-    for i in 1..c.n { if keys[i] < keys[i - 1] { sorted = false; break } }
+    let sorted = for i in 1..c.n { if keys[i] < keys[i - 1] { break false } } else { true }
     if !sorted || by == .Both { turn.sort_by { x, y => if keys[x] != keys[y] { std.Ord.cmp(keys[x], keys[y]) } else if by == .Both { std.Ord.cmp(vs[x], vs[y]) } else { .Equal } } }
     let from: u64 = 0
     while from < c.n {

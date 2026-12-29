@@ -46,7 +46,7 @@ priv fn asks_prepared(mut t: std.Tape, mut sums: [u64; 2]) -> str needs { std.sy
     for round in 0..4u64 {
         let ops = some_facts(mut t, size)
         for e in 1..size + 1 { if t.bool() { ops.push(add(e, "id", int(e.to_i64() + 100 * t.pick(2).to_i64()))) } }
-        try { let _ = db.transact(ops)? } catch { Error.Rejected { .. } => (), e => fail e }
+        let _ = db.transact(ops)?
         // An attribute of a kind that changes what a query means, or one that it doesn't know.
         if round == 2 { let _ = db.declare([Attr { name: "s", kind: .Text, many: true, fulltext: true }, Attr { name: "n2", kind: .Int }])? }
         for x in mut made {

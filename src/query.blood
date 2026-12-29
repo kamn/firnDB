@@ -2775,11 +2775,16 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         if !done { e = new_engine(p, main, keep, free, most, cols); m.used = before }
     }
     if !done && !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) {
-        e.waves = m.many != std.u64.MAX && goes_in_waves(p)
+        // A part tells what the first goal lacks, and a session notes what is read, also by a try that starts over: they go the old way.
+        e.waves = m.many != std.u64.MAX && goes_in_waves(p) && !(dbs.any { s => is_told(s) })
         if e.waves {
             e.calm = true
             let (used, back, ways, lists) = (m.used, m.back, m.ways, m.indexes.len())
-            let done = try { run_rows(mut e, p, dbs, 0, 0, 0, rows.clone(), mut m)?; e.drain(p, dbs, mut m)?; true } catch { _ => false }
+            let done = try { run_rows(mut e, p, dbs, 0, 0, 0, rows.clone(), mut m)?; e.drain(p, dbs, mut m)?; true } catch {
+                // The limit, or a table that can't be shared: the other order can come out otherwise. A read that failed is told as it is.
+                Error.Query { .. } => false,
+                e => fail e,
+            }
             if !done {
                 m.again += 1
                 e = new_engine(p, main, keep, free, most, cols)
