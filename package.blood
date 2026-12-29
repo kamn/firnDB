@@ -3,5 +3,7 @@ Package {
     name: "firn"
     version: "0.0.3"
     caps: [.Clock, .Fs]
+    // A test reads with several threads, from a file in a temporary folder.
+    test_caps: [.Clock, .Env, .Fs, .Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
 }

@@ -2888,7 +2888,39 @@ priv fn read_rows(c: Cell, name: str) -> Rows fails { Error } {
 /// that the query can name.
 pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } {
     let m = Meter { fns: fns.clone() }
-    answer(query, srcs, inputs, mut m)?
+    answer_again(query, srcs, inputs, mut m)?
+}
+
+/// How many queries that `q` was asked last stay prepared, and how long the text of each and of its rules can be.
+const ASKS: u64 = 16
+const ASKS_TEXT: u64 = 10_000
+
+/// A query that `q` was asked, with the names of the functions that it was given.
+priv struct Asks { text: str, names: Vec<str>, form: Form, ins: Vec<Form>, again: bool, kept: Option<Planned> }
+
+/// The same as `answer`. If the query was among the last ones it isn't read and planned again, as if it had been prepared. While it runs nobody else has it, so who asks the same at that moment
+/// reads it anew.
+priv fn answer_again(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
+    if srcs.is_empty() { return answer(query, srcs, inputs, mut m)? }
+    let first: view State = match srcs[0] { .Now { s } => s, .Past { p } => p.s, .Rows { .. } => return answer(query, srcs, inputs, mut m)? }
+    let told = srcs.any({ x => match x { .Now { s } => is_told(s), .Past { p } => is_told(p.s), .Rows { .. } => false } })
+    let .Facts { db } = first.of else { return answer(query, srcs, inputs, mut m)? }
+    if told || query.len() > ASKS_TEXT { return answer(query, srcs, inputs, mut m)? }
+    let names: Vec<str> = m.fns.map { x => x.name.clone() }
+    let had: Option<Asks> = .None
+    db.asked.with({ mut xs => if xs.find_index({ x => x.text == query && x.names == names }) is .Some(i) { had = xs.try_remove(i) } })
+    let x = if move had is .Some(y) { move y } else {
+        let f = read_edn(query)?
+        let parts = query_parts(f, line_of(f, 1))?
+        Asks { text: query.clone(), names, ins: names_in(parts), again: !((parts.lookup("where") ?? []).any { y => asks_early(y) }), form: move f, kept: .None }
+    }
+    let out = try answer_form(x.form, x.ins, srcs, inputs, mut m, x.again, mut x.kept)
+    let short = if x.kept is .Some(k) { k.texts.fold(0u64, { n, y => n + y.len() }) <= ASKS_TEXT } else { false }
+    if short {
+        let back: Option<Asks> = .Some(move x)
+        db.asked.with({ mut xs => let .Some(y) = std.mem.take(mut back) else { return }; if xs.len() >= ASKS { let _ = xs.try_remove(0) }; xs.push(move y) })
+    }
+    match move out { .Ok(c) => c, .Err(e) => fail e }
 }
 
 priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {

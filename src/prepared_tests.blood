@@ -95,3 +95,91 @@ test "a mistake is found when the query is prepared, at the same line" {
         assert db.now().run(mut own, [num(1)])? == num(3) && db.history().run(mut own, [num(0)])? == num(4)
     }
 }
+
+/// More different queries than `q` keeps, again and again, against the way that keeps nothing. `sums` are how often a plan was used again, and how often it was asked.
+priv fn asks_kept(mut t: std.Tape, mut sums: [u64; 2]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = [Limits {}, tiny()][t.pick(2)]
+    let db = start("/p.firn", true, l)?
+    defer Db.close(move db)
+    let other = start("/o.firn", true, l)?
+    defer Db.close(move other)
+    declare_ten(mut db, false)?
+    declare_ten(mut other, true)?
+    let _ = other.transact(some_facts(mut t, 9))?
+    let _ = db.transact(some_facts(mut t, 9))?
+    let on: Vec<str> = ["/p.firn"]
+    let own = session_with(on, "/s.firn", .Make, l)?
+    defer Db.close(move own)
+    let _ = own.transact(some_facts(mut t, 9))?
+    let made: Vec<(str, Vec<Cell>)> = [("[:find ?n :in $$ ?a :where [?a :n ?n]]", [ent(1)]), ("[:find ?a .\n :where [?a :nobody 1]]", []), ("[:find ?a :where [?a :n \"x\"]\n", []), ("[:find ?s :where [[:id 3] :s ?s]]", []),
+        ("[:find ?a ?b :in $$ % :where (near ?a ?b)]", [word("[[(near ?a ?b) [?a :l ?b]]]")]), ("[:find ?a ?b :in $$ % :where (near ?a ?b)]", [word("[[(near ?a ?b) [?b :boss ?a]]]")]), ("[:find ?y ?a :in $$ ?x :where [?a :n _] [(flip ?x) ?y]]", [num(1)]), ("[:find ?a :in $$ $$two :where [?a :boss ?b] [$$two ?a :l ?b]]", [])]
+    for _i in 0..ASKS { let inputs: Vec<Cell> = []; let q = random_join(mut t, mut inputs); made.push((q, inputs)) }
+    let fns = flip_and_twos()
+    for round in 0..3u64 {
+        if round == 1 { let _ = db.declare([Attr { name: "s", kind: .Text, many: true, fulltext: true }, Attr { name: "n2", kind: .Int }])? }
+        let ops = some_facts(mut t, 9)
+        for e in 1..10u64 { ops.push(add(e, "id", int((e.to_i64() + round.to_i64()) % 9 + 10 * round.to_i64() * t.pick(2).to_i64()))) }
+        let _ = db.transact(ops)?
+        for _i in 0..30u64 {
+            let x: view (str, Vec<Cell>) = made[if t.bool() { t.pick(8) } else { t.pick(made.len()) }]
+            let src: Source = match t.pick(12) { 0 => .Past { p: db.history() }, 1 => .Past { p: db.since(2) }, 2 => .Now { s: db.as_of(2) }, 3 => .Now { s: other.now() }, 4 => .Now { s: own.now() }, _ => .Now { s: db.now() } }
+            let srcs: Vec<Source> = if x.0.contains("two") { [src, .Now { s: other.now() }] } else { [src] }
+            // The same names with other functions behind them, or none.
+            let given: Vec<Func> = match t.pick(4) { 0 => [], 1 => fns.map { f => Func { name: f.name.clone(), run: fns[0].run } }, _ => fns.clone() }
+            let (a, b) = (Meter { fns: given.clone() }, Meter { fns: given })
+            let want = try { "${answer(x.0, srcs, x.1, mut a)?}" } catch { e => "$e" }
+            let got = try { "${answer_again(x.0, srcs, x.1, mut b)?}" } catch { e => "$e" }
+            sums[0] += b.kept_plans
+            sums[1] += 1
+            if got != want || a.used != b.used || a.read != b.read { return "${x.0} ${x.1}\n kept ${b.used} $got\n new  ${a.used} $want" }
+            let (n, none) = (db.asked.with({ mut xs => xs.len() }), own.asked.with({ mut xs => xs.len() }))
+            if n > ASKS || none > 0 { return "$n queries are kept, and $none of a session" }
+        }
+    }
+    ""
+}
+
+test "a query that q was asked before answers as one that it never saw" {
+    let sums: [u64; 2] = [0u64; 2]
+    let proof = verify.check(name: "asked again", seed: 62, trials: 60) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try { asks_kept(mut t, mut sums)? } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+    if sums[0] * 10 < sums[1] { std.test.fail_msg("only ${sums[0]} of ${sums[1]} used a plan again") }
+}
+
+/// One of `asks` with an input, now or as of before the last change.
+priv fn ask_one(db: Db, asks: Vec<str>, i: u64) -> str needs { std.sys.Fs } {
+    let s = if i % 3 == 0 { db.as_of(db.t() - 1) } else { db.now() }
+    try { "${s.q(asks[if i % 2 == 0 { i / 2 % 4 } else { i % asks.len() }], [num((i % 5 + 1).to_i64())])?}" } catch { e => "$e" }
+}
+
+test "several tasks that ask q the same queries at once get the same answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        // Little room, so that attributes come and go while others read.
+        let db = start(dir.join("p.firn"), true, Limits { cache: 100_000, memory: 60_000, first: 0 })?
+        defer Db.close(move db)
+        declare_ten(mut db, false)?
+        let ops: Vec<Op> = []
+        for e in 1..1001u64 { ops.push(add(e, "n", int((e % 50).to_i64()))); ops.push(add(e, "boss", .Ref { e: 1 + e * 7 % 1000 })); ops.push(add(e, "s", text("name ${e % 90}"))); ops.push(add(e, "l", .Ref { e: 1 + e * 3 % 1000 })) }
+        let _ = db.transact(ops)?
+        let _ = db.transact([add(1, "n", int(7))])?
+        let asks: Vec<str> = ["[:find (count ?a) . :in $$ ?n :where [?a :n ?n] [?a :boss ?b] [?b :s ?s]]", "[:find ?s :in $$ ?n :where [?n :s ?s]]", "[:find ?b (count ?a) :in $$ ?n :where [?a :l ?b] [?a :n ?n]]", "[:find ?a :in $$ ?n :where [?a :n ?n] [?a :nobody 1]]"]
+        for i in 0..ASKS { asks.push("[:find ?a . :in $$ ?n :where [?a :n ?n] [?a :boss ?b] [(> ?b $i)]]") }
+        let is: Vec<u64> = [i for i in 0..6000u64]
+        let want = is.map { i => ask_one(db, asks, i) }
+        for _round in 0..3u64 {
+            let got = std.tasks.par_map(is, { i => ask_one(db, asks, i) })
+            for i in is { if got[i] != want[i] { std.test.fail_msg("$i: ${got[i]}\n alone ${want[i]}") } }
+        }
+        assert std.tasks.Tasks.width() > 1
+        let pins = db.memory.with({ mut m => m.cols.fold(0u64, { n, c => n + c.pins }) })
+        assert pins == 0 && db.memory_used() <= 60_000
+    }
+}

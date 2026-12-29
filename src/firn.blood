@@ -868,6 +868,8 @@ pub linear struct Db {
     priv fd: std.os.Fd,
     priv cache: Mutex<Cache>,
     priv memory: Mutex<Memory>,
+    /// What `q` was asked last, prepared.
+    priv asked: Mutex<Vec<Asks>>,
     /// The facts up to transaction `covered`, and those after it.
     priv runs: Vec<Run>,
     priv tail: Tail,
@@ -952,7 +954,7 @@ priv fn start_as(path: str, how: How, limits: Limits, move under: Vec<Db>, base:
     let parts: Vec<Piece> = if inside { try { pieces_of(under, path)? } catch { e => { close_all(move under); fail e } } } else { [] }
     let fd = try { std.sys.Fs.open(if inside { on[0].clone() } else { path.clone() }, match how { .Make => .ReadWriteCreate, .Look => .Read, _ => .ReadWrite })? } catch { e => { close_all(move under); fail Error.Io { what: "$e" } } }
     let db = Db {
-        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), memory: Mutex.new(new_memory(limits.memory, limits.first)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
+        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), memory: Mutex.new(new_memory(limits.memory, limits.first)), asked: Mutex.new([]), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
         at: 0, top: 0, mark: genesis(false), slot: 0, limits: limits.clone(), poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
     }
     errdefer Db.close(move db)
@@ -1182,9 +1184,10 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs } {
         // Its mark twice, so that a new list of runs doesn't hang on one of them for as long as the file is closed.
         try { to_run(mut db)?; let m = db.mark.clone(); put_mark(mut db, m)? } catch { e => { let _: Error = e } }
     }
-    let Db { fd, cache, memory, noted, under, .. } = move db
+    let Db { fd, cache, memory, asked, noted, under, .. } = move db
     let _ = Mutex.into_inner(move cache)
     let _ = Mutex.into_inner(move memory)
+    let _ = Mutex.into_inner(move asked)
     let _ = Mutex.into_inner(move noted)
     std.sys.Fs.close_quiet(move fd)
     close_all(move under)
