@@ -42,7 +42,7 @@ priv fn memory_differs(db: view Db, mut seen: [u64; 4]) -> str needs { std.sys.F
         let kind = db.now().attrs[a].kind
         let (mine, whole, lost): (Vec<str>, bool, u64) = db.memory.with({ mut m => if a < m.cols.len() && m.cols[a].here { if m.cols[a].pins > 0 { (["pinned"], false, 0) } else { (listed(m.cols[a], kind), m.cols[a].whole, lost_in(m.cols[a])) } } else { ([], false, 0) } })
         if mine.is_empty() { continue }
-        let .Some(c) = unpacked(db, a, whole, std.u64.MAX)? else { return "attribute $a can't be read" }
+        let .Some(c) = unpacked(db, a, whole, std.u64.MAX, 0)? else { return "attribute $a can't be read" }
         let file = listed(c, kind)
         if mine != file { return "attribute $a\n in memory $mine\n in the file $file" }
         seen[if whole { 1 } else { 0 }] += 1
@@ -304,7 +304,7 @@ test "with a damaged block an attribute stays in the file, and only who needs th
             defer Db.close(move db)
             for x in all {
                 let kind = db.now().attrs[x.0].kind
-                let c = try { unpacked(db, x.0, true, std.u64.MAX)? } catch { Error.Corrupt { .. } => { broken += 1; continue }, e => fail e }
+                let c = try { unpacked(db, x.0, true, std.u64.MAX, 0)? } catch { Error.Corrupt { .. } => { broken += 1; continue }, e => fail e }
                 if c is .Some(k) && listed(k, kind) == x.2 { continue }
                 std.test.fail_msg("byte ${i - 37}: attribute ${x.0} is read with a hole")
             }

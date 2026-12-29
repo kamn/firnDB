@@ -334,15 +334,18 @@ priv fn cell_at(c: Column, k: Kind, x: u64) -> Cell {
 
 priv fn size_of_all(m: Memory) -> u64 { let n: u64 = 100 * m.sizes.len(); for c in m.cols { n += c.size() }; n }
 
-/// Reads all facts of `a`, and with `whole` those that ended too. Nothing if they take more than `max` bytes.
-priv fn unpacked(db: view Db, a: u64, whole: bool, max: u64) -> Option<Column> needs { std.sys.Fs } fails { Error } {
+/// Reads all facts of `a`, and with `whole` those that ended too. Nothing if they take more than `max` bytes. Some `n` are true now: room for these is made at once, since what grows in steps leaves
+/// a multiple of its size behind.
+priv fn unpacked(db: view Db, a: u64, whole: bool, max: u64, n: u64) -> Option<Column> needs { std.sys.Fs } fails { Error } {
     let now = view_at(db, db.mark.t)
     let kind = now.attrs[a].kind
     let plain = is_number_itself(kind)
     let c = Column { here: true, whole, ..no_column() }
+    let first = true
     for ended in [false, true] {
         if ended && !whole { break }
         let f = no_facts()
+        if !ended { let room = n + n / 16; f.e.stretch(0, room); f.v.stretch(0, room); f.t.stretch(0, room) }
         let w = Sweep { ended, ..sweep(State { history: ended, ..now }, a, .None)? }
         let out = nothing_found()
         loop {
@@ -362,11 +365,20 @@ priv fn unpacked(db: view Db, a: u64, whole: bool, max: u64) -> Option<Column> n
             out.e.clear()
             out.v.clear()
             out.t.clear()
+            // How the first ones are says how much room all texts need.
+            if !ended && !plain && f.e.n > 0 && f.e.n < n && first {
+                first = false
+                let (bytes, k) = (c.words.text.len() * n / f.e.n, c.words.ends.n * n / f.e.n)
+                if bytes < max / 2 { make_long(mut c.words.text, bytes + bytes / 16); let had = c.words.ends.n; c.words.ends.stretch(k, k / 16); c.words.ends.n = had }
+            }
             if c.size() + f.size() > max { return .None }
             if !more { break }
         }
         if ended { c.old = move f } else { c.now = move f }
     }
+    // The guess can have been too much.
+    let size = c.words.text.len()
+    if c.words.text.cap() > size + size / 4 + 64 { let long = std.mem.replace(mut c.words.text, Vec.with_capacity_u8(size)); c.words.text.push_bytes(long.view_of()) }
     .Some(move c)
 }
 
@@ -459,7 +471,7 @@ priv fn bring_in(s: State, db: view Db, a: u64, whole: bool, worth: u64, by: Opt
     let go = later == 2 * worth && db.memory.with({ mut m => m.wishes[a].due = later; make_place(mut m, a, need, worth) })
     if !go { db.memory.with({ mut m => m.wishes[a].due = later }); return false }
     let many = s.attrs[a].many
-    let c: Option<Column> = try { unpacked(db, a, whole, max)? } catch { Error.Corrupt { .. } | Error.Moved => .None, e => fail e }
+    let c: Option<Column> = try { unpacked(db, a, whole, max, n)? } catch { Error.Corrupt { .. } | Error.Moved => .None, e => fail e }
     if c is .Some(_) { let .Some(x) = std.mem.take(mut c) else { return false }; x.link(by, many, whole); if x.size() <= max { c = .Some(move x) } }
     if c is .None { db.memory.with({ mut m => m.wishes[a].due = std.u64.MAX }); return false }
     db.memory.with({ mut m =>

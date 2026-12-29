@@ -62,8 +62,9 @@ fn rename(mut db: firn.Db, names: Vec<str>) needs { std.sys.Clock, std.sys.Fs } 
 }
 ```
 
-`run` answers as `q` does, but the query is read and checked only once. That is worth it for small questions: one lookup takes
-4 microseconds in place of 11. Functions of your own go to `prepare`, as its second argument.
+`run` answers as `q` does, but the query is read and checked only once. `q` does nearly the same by itself: it keeps the last 16 queries that a database was asked, by their exact text, so the
+second time one lookup takes 2 microseconds and not 10. Put what changes into `:in` and not into the text, or it is another query each time. `prepare` is for more queries than that, and it saves
+finding the text. Functions of your own go to `prepare`, as its second argument.
 
 - It holds nothing of a database, so there can be changes between two runs, and `as_of(t)`, `since(t)`, `history()` or another database can run it too.
 - If the schema, the kind of view or the rules in `%` are others than in the run before, it is checked and planned again.
