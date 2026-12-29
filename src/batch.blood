@@ -815,7 +815,7 @@ priv fn look_up_all(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64,
     e.batch.depth += 1
     // Another body may have looked up the same for the same goals.
     let id: Asked = Asked { wave: e.wave, src, a, who: head_of(b, rows[0], who), what: head_of(b, rows[0], what) }
-    let keeps = e.waves && table > 0 && at == 0 && !one && (!by_e || is_number_itself(kind)) && id.who != NOWHERE.to_u64() && id.what != NOWHERE.to_u64()
+    let keeps = e.waves && e.wave > 0 && table > 0 && at == 0 && !one && (!by_e || is_number_itself(kind)) && id.who != NOWHERE.to_u64() && id.what != NOWHERE.to_u64()
     let found = if keeps && e.memo.id == .Some(id) { std.mem.replace(mut e.memo, no_memo()) } else { find_all(mut e, s, a, who, what, rows, one)? }
     for i in 0..found.row.len() {
         let r: view Vec<Cell> = rows[found.row[i]]

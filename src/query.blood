@@ -1939,17 +1939,23 @@ priv fn Engine.share(mut e: Engine, p: Program, rule: u64, f: u64, mut m: Meter)
 
 /// Starts the bodies of the rule of `goal` for table `at`.
 priv fn Engine.start(mut e: Engine, p: Program, goal: Goal, at: u64) {
-    start_all(mut e, p, goal.rule, [goal.args.clone()], at)
+    let bodies: view Vec<Body> = p.rules[goal.rule].bodies
+    for i in 0..bodies.len() {
+        let row: Vec<Cell> = Vec.filled(bodies[i].vars.len(), Cell.Nil)
+        for j in 0..goal.args.len() { row[bodies[i].head[j]] = goal.args[j].clone() }
+        e.jobs.push(.Start { table: at, turn: e.tables[at].turn, body: i, rows: [move row], wave: 0 })
+    }
 }
 
 priv fn calls(b: Body, r: u64) -> bool { b.clauses.any { c => if c.step is .Call { rule, .. } { rule == r } else { false } } }
 
+/// The same for all `goals` that a table goes on to.
 priv fn start_all(mut e: Engine, p: Program, rule: u64, goals: Vec<Vec<Cell>>, at: u64) {
     let bodies: view Vec<Body> = p.rules[rule].bodies
     e.waves_made += 1
     // The last one is the first to go. That is one that doesn't go on to more goals, so that one that does can use what it found.
     let turn: Vec<u64> = Vec.from_fn(bodies.len(), { i => i })
-    if e.waves { turn.sort_by { x, y => std.Ord.cmp(if calls(bodies[x], rule) { 0u64 } else { 1 }, if calls(bodies[y], rule) { 0u64 } else { 1 }) } }
+    turn.sort_by { x, y => std.Ord.cmp(if calls(bodies[x], rule) { 0u64 } else { 1 }, if calls(bodies[y], rule) { 0u64 } else { 1 }) }
     for i in turn {
         let rows: Vec<Vec<Cell>> = Vec.filled(goals.len(), Vec.filled(bodies[i].vars.len(), Cell.Nil))
         for g in 0..goals.len() { for j in 0..goals[g].len() { rows[g][bodies[i].head[j]] = goals[g][j].clone() } }
@@ -2726,9 +2732,10 @@ priv fn goes_in_waves(p: Program) -> bool {
     while todo.try_pop() is .Some(i) {
         if !seen.insert(i) { continue }
         if p.rules[i].computed.any({ x => x }) { return false }
-        for b in p.rules[i].bodies { for c in b.clauses {
+        for b in p.rules[i].bodies { let own: u64 = 0; for c in b.clauses {
             let .Call { rule, neg, .. } = c.step else { continue }
-            if rule == i { again = true }
+            // With two calls in one body one of them needs a table of its own.
+            if rule == i { again = true; own += 1; if own > 1 { return false } }
             else if p.rules[rule].bodies.any({ x => calls(x, rule) }) { outside += 1; if i > 0 || first != .Some(rule) || outside > 1 { return false } }
             if neg && p.rules[rule].bodies.any({ x => x.clauses.any { y => y.step is .Call { .. } } }) { return false }
             todo.push(rule)
