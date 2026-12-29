@@ -59,7 +59,7 @@ fn check_file(path: str) -> bool needs { std.sys.Fs } fails { firn.Error } {
 - **A file from before runs** (format 1) opens and works as it did: `open` reads and checks all of it, all its facts are in
   memory, and older versions can still read it. It isn't converted. Formats 2 and 3 were trials, and are refused.
 - **A file from before 0.0.5** (format 4) works as it did too, and older versions can go on with it. Its blocks aren't compressed and it doesn't get shorter, until you
-  [upgrade](#a-small-file) it. Versions before 0.0.5 can't read a new file. They say "not a firnDB file, or both of its marks are damaged", and nothing is wrong with it.
+  [upgrade](#a-small-file) it. Versions before 0.0.5 can't read a new file. They say "not a firnDB file, or both of its marks are damaged", and nothing is wrong with it. The file says so itself: `head -c 620 team.firn` shows which version opens it.
   The JSON in it isn't compressed, so `root()` isn't the same as in a new file with the same facts. `verify` reads such a file once more, and `reindex` leaves it as it is.
 
 From TigerBeetle: assume that the disk lies, tell a torn write from damage, and test on a simulated disk

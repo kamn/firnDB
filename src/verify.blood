@@ -58,9 +58,9 @@ priv fn verify_marks(db: Db, mut p: Part, mut out: Vec<Damage>) -> Option<Mark> 
     let older: Option<Mark> = .None
     for slot in [0u64, SLOT] {
         let .Some(m) = read_mark(b, slot) else { say(mut out, slot, "a mark is damaged: to open the file again repairs it"); continue }
-        let (raw, last) = (bytes_of(m), bytes_of(db.mark))
+        let (raw, last, want) = (bytes_of(m), bytes_of(db.mark), new_file(m))
         if slot == db.slot { older = .Some(m.clone()) } else if raw.view_of() != last.view_of() { say(mut out, slot, "this is not the mark of the last transaction") }
-        for i in slot + raw.len()..std.num.min(slot + SLOT, b.len) { if b[i] != 0 { say(mut out, i, "unused bytes changed"); break } }
+        for i in slot + raw.len()..std.num.min(slot + SLOT, b.len) { if b[i] != want.byte(i) { say(mut out, i, "unused bytes changed"); break } }
     }
     older
 }

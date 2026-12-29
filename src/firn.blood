@@ -779,12 +779,28 @@ priv fn genesis(old: bool) -> Mark { Mark { t: 0, end: DATA, hash: [0u8; 32], fo
 /// The mark before the first frame of the file that `m` is of.
 priv fn origin(m: Mark) -> Mark { let x = base_of(m); Mark { t: x.t, hash: x.hash, end: x.from, base: m.base, book: m.book, part: m.part, tight: m.tight, table: m.table, ..genesis(m.old) } }
 
-/// What a new file holds: the same mark in both slots.
+/// For who looks into the file with something else, or with a version that can't read it. If a later format needs a newer version, this has to say so:
+/// `needs_newer` shows it.
+const NOTE: str = "firnDB file. It opens with firnDB 0.0.5 or newer. Older versions say that it is damaged, and it is not.\n"
+const NOTE_AT: u64 = 512
+
+/// What `open` says about a file of a format that came after this version.
+priv fn needs_newer(marks: [u8]) -> Option<str> {
+    let new = false
+    for at in [0u64, SLOT] { let n = u64_at(marks, at); if n & 0xffff_ffff == MAGIC & 0xffff_ffff && n >> 32 > 31 { new = true } }
+    if !new { return .None }
+    let to = NOTE_AT
+    while to < NOTE_AT + 200 && marks[to] >= 32 && marks[to] < 127 { to += 1 }
+    .Some("a newer version of firnDB made this file, and this one can't read it. ${std.text.from_utf8(marks[NOTE_AT..to].to_vec()) ?? ""}")
+}
+
+/// What a new file holds: the same mark in both slots, and the note between them.
 priv fn new_file(first: Mark) -> std.bytes.Bytes {
     let b = bytes_of(first)
     b.resize(SLOT, 0)
     let one = b.clone()
     b.push_bytes(one.view_of())
+    if first.tight { let i = NOTE_AT; for x in std.bytes.of_str(NOTE).view_of() { b.set(i, x); i += 1 } }
     b
 }
 
@@ -1025,7 +1041,7 @@ priv fn recover(mut db: Db, path: str, how: How, base: Option<Base>) needs { std
         (.Some(x), .Some(y)) => if x.t == y.t && x.list == y.list { (x, (x.t + 1) % 2) } else if (x.list, x.t) > (y.list, y.t) { (x, 1) } else { (y, 0) },
         (.Some(x), .None) => (x, 1),
         (.None, .Some(y)) => (y, 0),
-        (.None, .None) => fail Error.Corrupt { at: 0, why: if marks.len() == DATA && trial_of(marks.view_of()) is .Some(n) { "the file is of format $n, which this version of firnDB can't read" } else { "not a firnDB file, or both of its marks are damaged" } },
+        (.None, .None) => fail Error.Corrupt { at: 0, why: if marks.len() == DATA && trial_of(marks.view_of()) is .Some(n) { "the file is of format $n, which this version of firnDB can't read" } else if marks.len() == DATA && needs_newer(marks.view_of()) is .Some(why) { why } else { "not a firnDB file, or both of its marks are damaged" } },
     }
     db.slot = other * SLOT
     db.seen = std.num.max(if s0 is .Some(x) { x.list } else { 0 }, if s1 is .Some(y) { y.list } else { 0 })

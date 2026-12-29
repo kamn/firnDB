@@ -199,6 +199,23 @@ test "a copy made while the file gets shorter has all that was there when it beg
     }
 }
 
+test "a file says which version opens it, also after a repair, and one of a later format is refused with its own words" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        grown("/a.firn", eager(3000), 40)?
+        Db.backup("/a.firn", "/b.firn")?
+        for path in ["/a.firn", "/b.firn"] {
+            let b = std.sys.Fs.read(path)?
+            assert b.slice(NOTE_AT, NOTE_AT + NOTE.len()) == std.bytes.of_str(NOTE).view_of().to_vec()
+        }
+        let b = std.sys.Fs.read("/a.firn")?
+        for at in [0u64, SLOT] { b[at + 4] = 64 }
+        std.sys.Fs.write("/c.firn", b)?
+        let said = try { Db.close(move Db.open("/c.firn")?); "" } catch { e => "$e" }
+        assert said.contains("a newer version of firnDB made this file") && said.contains("opens with firnDB 0.0.5 or newer")
+        assert std.sys.Fs.read("/c.firn")? == b
+    }
+}
+
 test "one damaged table is found and does no harm, and without both the file isn't opened" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         grown("/a.firn", eager(3000), 100)?
