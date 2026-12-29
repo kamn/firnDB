@@ -407,6 +407,9 @@ pub fn State.entities(s: State) -> Vec<u64> needs { std.sys.Fs } fails { Error }
 
 pub fn State.all(s: State, e: u64, attr: str) -> Vec<Value> needs { std.sys.Fs } fails { Error } {
     let .Some(a) = s.attr_id(attr) else { return [] }
+    // Several values come in an order that only the file knows.
+    let hits: Vec<(u64, Cell, u64)> = []
+    if !s.attrs[a].many && recall(s, a, .Ref { e }, .Nil, mut hits)? && hits.len() <= 1 { return if hits.get_cloned(0) is .Some(x) && x.1.value() is .Some(v) { [v] } else { [] } }
     s.facts_of(e, .Some(a))?.map { f => f.v.clone() }
 }
 
@@ -415,6 +418,8 @@ pub fn State.get(s: State, e: u64, attr: str) -> Option<Value> needs { std.sys.F
 /// The entities whose `attr` is `v`, in order.
 pub fn State.find(s: State, attr: str, v: Value) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
     let .Some(a) = s.attr_id(attr) else { return [] }
+    let hits: Vec<(u64, Cell, u64)> = []
+    if recall(s, a, .Nil, Cell.of(v), mut hits)? { return hits.map { x => x.0 } }
     having(s, a, v)?
 }
 

@@ -110,6 +110,9 @@ priv fn asks_memory(mut t: std.Tape, mut seen: [u64; 4]) -> str needs { std.sys.
                 if db < 2 { used.push(m.used) }
             }
             if used[0] != used[1] { return "${x.0} ${x.1}\n way $way past $past many $many batch $batch: $used rows" }
+            let (es, vs): (Vec<u64>, Vec<Value>) = ([1 + t.pick(size), 1 + t.pick(size)], [odd_value("n", t.pick(9)), odd_value("s", t.pick(9)), odd_value("d", t.pick(9))])
+            let (one, two, three) = (finds(far.as_of(past), es, vs)?, finds(near.as_of(past), es, vs)?, finds(near.now(), es, vs)?)
+            if one != two || three != finds(far.now(), es, vs)? { return "$es $vs past $past\n far  $one\n near $two\n now  $three" }
             for a in answers { if a != answers[0] { return "${x.0} ${x.1}\n way $way past $past many $many batch $batch\n far  ${answers[0]}\n near $a" } }
             seen[2] += 1
         }
@@ -130,6 +133,87 @@ test "what is unpacked in memory answers as the file does, after each change and
     }
     proof.assert_ok()
     if seen[0] < 500 || seen[1] < 500 { std.test.fail_msg("too few of a kind: ${seen[0]} ${seen[1]} ${seen[2]}") }
+}
+
+/// The functions that read without a query, for some entities and values.
+priv fn finds(s: State, es: Vec<u64>, vs: Vec<Value>) -> str needs { std.sys.Fs } fails { Error } {
+    let out = ""
+    for a in s.attrs { for e in es { out.push("${s.all(e, a.name)?} ${s.get(e, a.name)?} "); out.push("${s.find(a.name, .Ref { e })?} ") }; for v in vs { out.push("${s.find(a.name, v)?} ") } }
+    out
+}
+
+/// Entities and values on both sides of where one more byte is needed. `far` says how many of them.
+priv fn wide(mut t: std.Tape, far: u64) -> u64 {
+    let edge: u64 = [0u64, 254, 65_534, 4_294_967_294, 9_223_372_036_854_775_806, std.u64.MAX - 3][t.pick(far)]
+    edge + 1 + t.pick(3)
+}
+
+priv fn wide_int(mut t: std.Tape, far: u64) -> i64 { let n = (wide(mut t, std.num.min(far, 5)) / 2).to_i64(); match t.pick(4) { 0 => -n - 1, 1 => std.i64.MIN + t.pick(2).to_i64(), 2 => std.i64.MAX - t.pick(2).to_i64(), _ => n } }
+
+priv const WIDE: [str; 8] = ["[:find ?a ?b ?n :where [?a :l ?b] [?b :n ?n]]", "[:find ?a ?n :where [?a :boss ?b] [?b :n ?n]]", "[:find ?a ?b :in $$ ?n :where [?a :n ?n] [?b :l ?a]]", "[:find ?b (count ?a) (sum ?m) :where [?a :boss ?b] [?a :m2 ?m]]",
+    "[:find ?a ?b :where [?a :l ?b] [?b :boss ?a]]", "[:find ?a ?at :where [?a :at ?at] [?a :n ?n] [(< ?n 0)]]", "[:find ?a ?b ?c :where [?a :l ?b] [?b :l ?c] [?a :boss ?c]]", "[:find (min ?n) (max ?n) (count ?a) :where [?a :n ?n] [?a :l _]]"]
+
+priv fn asks_wide(mut t: std.Tape, mut widths: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = [Limits {}, tiny()][t.pick(2)]
+    let far = start("/far.firn", true, Limits { memory: 0, ..l })?
+    defer Db.close(move far)
+    let near = start("/near.firn", true, Limits { first: 0, ..l })?
+    defer Db.close(move near)
+    let all: Vec<Attr> = [Attr { name: "n", kind: .Int }, Attr { name: "l", kind: .Ref, many: true }, Attr { name: "boss", kind: .Ref }, Attr { name: "at", kind: .Instant, many: true }, Attr { name: "m2", kind: .Int }]
+    let _ = far.declare(all.clone())?
+    let _ = near.declare(all)?
+    let es: Vec<u64> = []
+    // Each round has larger numbers than the one before, after the attributes came into memory.
+    for round in 1..7u64 {
+        let ops: Vec<Op> = []
+        for _i in 0..6u64 { es.push(wide(mut t, round)) }
+        // Many that are close to each other at first, so that they are found by their place, and later not.
+        if round == 2 { for e in 1..60u64 { if t.bool() { es.push(e) } } }
+        es.sort()
+        es.dedup()
+        for e in es {
+            ops.push(add(e, "n", int(wide_int(mut t, round))))
+            if t.bool() { ops.push(add(e, "m2", int(t.pick(300).to_i64() - 150))) }
+            if t.bool() { ops.push(add(e, "at", .Instant { ms: wide_int(mut t, round) })) }
+        }
+        let known = es.filter { e => ops.any { o => o is .Add { e: x, .. } && x == e } }
+        if !known.is_empty() { for e in es { if t.bool() { ops.push(add(e, "l", .Ref { e: known[t.pick(known.len())] })) }; if t.pick(3) == 0 { ops.push(add(e, "boss", .Ref { e: known[t.pick(known.len())] })) } } }
+        if far.transact(ops)? != near.transact(ops)? { return "not the same transaction" }
+        let e = es[t.pick(es.len())]
+        let gone: Vec<Op> = [del(e, far.now().attrs[f.a].name.clone(), f.v) for f in far.now().facts(e)? if far.now().attrs[f.a].name != "n"]
+        if far.transact(gone)? != near.transact(gone)? { return "not the same transaction" }
+        let past = 1 + t.pick(near.t())
+        let vs: Vec<Value> = [int(wide_int(mut t, round)), int(-150), .Instant { ms: wide_int(mut t, round) }]
+        let some: Vec<u64> = [es[t.pick(es.len())], es[es.len() - 1], wide(mut t, std.num.min(round, 6))]
+        for old in [false, true] {
+            let (a, b) = if old { (far.as_of(past), near.as_of(past)) } else { (far.now(), near.now()) }
+            for q in WIDE {
+                let input: Vec<Cell> = if q.contains("$$ ?n") { [Cell.of(vs[0])] } else { [] }
+                let (x, y) = (try { "${a.q(q, input)?}" } catch { e => "$e" }, try { "${b.q(q, input)?}" } catch { e => "$e" })
+                if x != y { return "$q round $round old $old\n far  $x\n near $y" }
+            }
+            let (x, y) = (finds(a, some, vs)?, finds(b, some, vs)?)
+            if x != y { return "$some $vs round $round old $old\n far  $x\n near $y" }
+        }
+        let seen: [u64; 4] = [0u64; 4]
+        let odd = memory_differs(near, mut seen)?
+        if !odd.is_empty() { return odd }
+        near.memory.with({ mut m => for c in m.cols { if c.here { widths[c.now.e.w] += 1; widths[4 + c.now.v.w] += 1; if c.now.by_e.on { widths[if c.now.by_e.direct { 8 } else { 9 }] += 1 } } } })
+    }
+    ""
+}
+
+test "numbers in memory are right in each width, and when a larger one comes" {
+    let widths: Vec<u64> = Vec.filled(10, 0u64)
+    let proof = verify.check(name: "widths", seed: 72, trials: 150) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try { asks_wide(mut t, mut widths)? } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+    if widths.any({ n => n < 100 }) { std.test.fail_msg("entities and values of 1, 2, 4 and 8 bytes, then found by place and by hash: $widths") }
 }
 
 // ---- Reads that fail while an attribute comes in ----
