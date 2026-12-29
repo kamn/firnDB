@@ -1827,6 +1827,19 @@ priv fn match_facts(s: view State, step: Step, line: u64, row: Vec<Cell>, keys: 
     let adds = clause_vars(step, false)
     adds.retain { i => row[i] is .Nil }
     let r = row.clone()
+    if want_a is .Some(x) && keys is .None && (of_one || v_known is .Some(_)) {
+        let hits: Vec<(u64, Cell, u64)> = []
+        if recall(s, x, value_in(row, e), want_v, mut hits)? {
+            for h in hits {
+                if unify(mut r, e, .Ref { e: h.0 }) && (attr is .Some(_) || a is .Any || unify(mut r, a, .Text { s: s.attrs[x].name.clone() })) && unify(mut r, v, h.1) && unify(mut r, t, .Int { n: h.2.to_i64() }) && unify(mut r, op, .Bool { b: true }) {
+                    f(r)?
+                    if adds.is_empty() { return }
+                }
+                for x in adds { r[x] = .Nil }
+            }
+            return
+        }
+    }
     for i in 0..(if each { s.attrs.len() } else { 1 }) {
         let prefix = if value_in(row, e) is .Ref { e: x } { of_entity(x, want_a, v_known) } else if each { of_attr(i, v_known) } else if want_a is .Some(x) { of_attr(x, v_known) } else { "" }
         let c = scan(s, of_one || prefix.is_empty(), prefix)?

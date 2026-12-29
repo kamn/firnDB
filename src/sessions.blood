@@ -187,6 +187,8 @@ priv fn clear_all(mut db: Db) {
     db.schemas = [Schema { t: 0, attrs: [] }]
     db.at = 0
     db.top = 0
+    let (max, first) = (db.limits.memory, db.limits.first)
+    db.memory.with({ mut m => m = new_memory(max, first) })
 }
 
 priv fn moved_away() -> Error { refused("the session didn't begin on this one as it is now. If this is a session that was moved up, catch up with it first") }

@@ -37,10 +37,10 @@ priv struct Joiner { src: u64, a: u64, by: By, timed: bool, whole: bool, e: Vec<
 priv struct Different { k: u64, n: u64, rows: Vec<u64>, slots: Vec<u32>, shift: u64 }
 
 /// What the batches of one query keep. `values` has what is no number, and in a column that is its place here. `kinds` is of what each variable has. `seen` is how many rows came to each step, `sizes` about how many
-/// facts an attribute has, and `live` which variables are asked for after each step. `groups` are places in those of the engine. `wait` has the rows that a call needs all together.
-priv struct Batch { values: Map<Cell, ()>, kinds: Vec<Option<Kind>>, tables: Vec<Joiner>, seen: Vec<u64>, alike: Vec<bool>, sizes: Map<(u64, u64), u64>, live: Vec<Vec<bool>>, keys: Different, groups: Vec<u64>, wait: Option<(u64, Cols)>, depth: u64 }
+/// facts an attribute has, and `live` which variables are asked for after each step. `groups` are places in those of the engine. `wait` has the rows that a call needs all together, and `turned` goes with `values`.
+priv struct Batch { values: Map<Cell, ()>, turned: Vec<Turned>, kinds: Vec<Option<Kind>>, tables: Vec<Joiner>, seen: Vec<u64>, alike: Vec<bool>, sizes: Map<(u64, u64), u64>, live: Vec<Vec<bool>>, keys: Different, groups: Vec<u64>, wait: Option<(u64, Cols)>, depth: u64 }
 
-priv fn no_batch() -> Batch { Batch { values: Map.new(), kinds: [], tables: [], seen: [], alike: [], sizes: Map.new(), live: [], keys: Different { k: 0, n: 0, rows: [], slots: [], shift: 58 }, groups: [], wait: .None, depth: 0 } }
+priv fn no_batch() -> Batch { Batch { values: Map.new(), turned: [], kinds: [], tables: [], seen: [], alike: [], sizes: Map.new(), live: [], keys: Different { k: 0, n: 0, rows: [], slots: [], shift: 58 }, groups: [], wait: .None, depth: 0 } }
 
 // ---- Numbers for values ----
 
@@ -89,10 +89,20 @@ priv fn in_sight(s: State, k: [u8], mut at: u64, past: bool, mut dead: Set<(u64,
     if t > s.after && t <= s.t { .Some(t) } else { .None }
 }
 
+/// The same for a fact that ended. Then `ends` gets the transaction in which it did.
+priv fn ended_at(k: [u8], from: u64, mut ends: Vec<u64>) -> Option<u64> {
+    let at = from
+    let (t, _i) = (number_at(k, mut at), number_at(k, mut at))
+    if at == k.len { return .None }
+    ends.push(number_at(k, mut at))
+    .Some(t)
+}
+
 // ---- All facts of an attribute ----
 
-/// Goes through all facts of an attribute in view, some at a time: first what is in memory, and then the runs from the newest on, each by itself.
-priv struct Sweep { s: State, m: Merged, order: Vec<u64>, r: Counter, begun: bool, v: u64, to: Option<str>, prefix: str, dead: Set<(u64, u64)> }
+/// Goes through all facts of an attribute in view, some at a time: first what is in memory, and then the runs from the newest on, each by itself. With `ended`
+/// it is those that ended, whatever is in view, and `row` gets the transactions in which they did.
+priv struct Sweep { s: State, m: Merged, order: Vec<u64>, r: Counter, begun: bool, v: u64, to: Option<str>, prefix: str, dead: Set<(u64, u64)>, ended: bool = false }
 
 priv fn sweep(s: State, a: u64, keys: Option<(str, str)>) -> Sweep from { s } needs { std.sys.Fs } fails { Error } {
     let prefix = of_kind(a, s.attrs[a].kind)
@@ -110,7 +120,7 @@ priv fn sweep(s: State, a: u64, keys: Option<(str, str)>) -> Sweep from { s } ne
 }
 
 /// Adds facts to `out` until it has `most`. False if there are no more.
-priv fn Sweep.more(mut w: Sweep, mut values: Map<Cell, ()>, timed: bool, most: u64, mut out: Matches) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn more_of(mut w: Sweep, mut values: Map<Cell, ()>, timed: bool, most: u64, mut out: Matches) -> bool needs { std.sys.Fs } fails { Error } {
     let (r, dead) = (std.mem.replace(mut w.r, no_counter()), std.mem.take(mut w.dead))
     let more = w.read_on(mut r, mut dead, mut values, timed, most, mut out)?
     w.r = move r
@@ -129,7 +139,8 @@ priv fn Sweep.read_on(mut w: Sweep, mut r: Counter, mut dead: Set<(u64, u64)>, m
             if w.to is .Some(hi) && std.bytes.cmp(k, hi) != .Less { break }
             let at = r.from
             let e = number_at(k, mut at)
-            if in_sight(w.s, k, mut at, past, mut dead) is .Some(t) {
+            let seen: Option<u64> = if w.ended { ended_at(k, at, mut out.row) } else { in_sight(w.s, k, mut at, past, mut dead) }
+            if seen is .Some(t) {
                 if r.news { w.v = number_in(mut values, k, w.prefix.len() - 1); r.news = false }
                 out.e.push(e)
                 out.v.push(w.v)
@@ -523,6 +534,7 @@ priv fn run_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, or
 priv fn forget_values(mut e: Engine, kept: u64) {
     if e.batch.values.len() <= kept || e.batch.wait is .Some(_) { return }
     e.batch.values = Map.new()
+    e.batch.turned.clear()
     e.batch.tables.clear()
     e.batch.keys = different(0)
     e.batch.groups.clear()
@@ -603,7 +615,7 @@ priv fn joiner_for(mut e: Engine, p: Program, dbs: Vec<view State>, at: u64, src
     // checks it again, and says so. Any other failure is one of the disk, which could be gone at the next try, so it is told now.
     try {
         let w = sweep(dbs[src], a, .None)?
-        while w.more(mut e.batch.values, timed, out.e.len() + 4096, mut out)? { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
+        while more_of(mut w, mut e.batch.values, timed, out.e.len() + 4096, mut out)? { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
     } catch { Error.Corrupt { .. } | Error.Moved => { j.whole = false }, x => fail x }
     if out.e.len() > left { j.whole = false }
     if j.whole {
@@ -637,9 +649,24 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
         for r in 0..c.n {
             let row: Vec<Cell> = Vec.filled(b.vars.len(), Cell.Nil)
             for i in 0..row.len() { if !c.vars[i].is_empty() && e.batch.kinds[i] is .Some(k) { row[i] = cell_for(e.batch.values, k, c.vars[i][r]) } }
-            let w = sweep(s, a, if m.whole { .None } else { bounds_of(p.rules, dbs, b, b.clauses[order[at]], later, row) })?
+            let keys: Option<(str, str)> = if m.whole { .None } else { bounds_of(p.rules, dbs, b, b.clauses[order[at]], later, row) }
+            // To read all of them once costs less than a column of them, so that comes with the second time.
+            let kind: u64 = if is_number_itself(s.attrs[a].kind) { 0 } else { 1 }
+            if keys is .None && !one && hold(s, a, facts_with(mut e, p, s, src, a)? / CHEAPER[kind] / 2 + 1)? {
+                defer let_go(s, a)
+                let g = HowFar {}
+                loop {
+                    let more = recall_rows(mut e, s, a, 1, es, vs, timed, false, most, mut g, mut out)
+                    out.row = Vec.filled(out.e.len(), r)
+                    hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?
+                    if !more { break }
+                    if top && e.batch.depth == 1 && e.batch.values.len() > m.kept && e.batch.wait is .None { renew(mut e, b, mut c) }
+                }
+                continue
+            }
+            let w = sweep(s, a, keys)?
             loop {
-                let more = w.more(mut e.batch.values, timed, if one { 1 } else { most }, mut out)?
+                let more = more_of(mut w, mut e.batch.values, timed, if one { 1 } else { most }, mut out)?
                 out.row = Vec.filled(out.e.len(), r)
                 hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?
                 if !more || one { break }
@@ -647,6 +674,17 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
             }
         }
         return
+    }
+    let kind = s.attrs[a].kind
+    if hold(s, a, c.n)? {
+        defer let_go(s, a)
+        let .Facts { db } = s.of else { return }
+        let (g, own) = (HowFar {}, if vs.is_empty() { [] } else { turn_back(db, a, kind, e.batch.values, vs) })
+        loop {
+            let more = recall_rows(mut e, s, a, c.n, es, own, timed, one, most, mut g, mut out)
+            hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?
+            if !more { return }
+        }
     }
     let by: By = if es.is_empty() { .Value } else if vs.is_empty() { .Entity } else { .Both }
     if joiner_for(mut e, p, dbs, at, src, a, by, timed, c.n, m)? is .Some(i) {
@@ -657,7 +695,6 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
             if !more { return }
         }
     }
-    let kind = s.attrs[a].kind
     let f = finder(s, by != .Value, by == .Both)
     // In the order of the keys, and those that ask for the same together.
     let turn: Vec<u64> = Vec.from_fn(c.n, { i => i })
@@ -691,6 +728,7 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
 /// Forgets all values but those that `c` has.
 priv fn renew(mut e: Engine, b: Body, mut c: Cols) {
     let old = std.mem.take(mut e.batch.values)
+    e.batch.turned.clear()
     e.batch.tables.clear()
     e.batch.keys = different(0)
     e.batch.groups.clear()
@@ -858,6 +896,10 @@ priv fn head_of(b: Body, row: Vec<Cell>, t: Term) -> u64 {
 /// Finds the facts of `a` for each of `rows`, in the order of the keys. Rows with the same key share what it finds.
 priv fn find_all(mut e: Engine, s: State, a: u64, who: Term, what: Term, rows: Vec<Vec<Cell>>, one: bool) -> Memo needs { std.sys.Fs } fails { Error } {
     let (by_e, by_v) = (value_in(rows[0], who) is .Ref { .. }, !(value_in(rows[0], what) is .Nil))
+    if hold(s, a, rows.len())? {
+        defer let_go(s, a)
+        return recall_all(mut e, s, a, who, what, rows, one)
+    }
     let f = finder(s, by_e, by_e && by_v)
     let keys: Vec<(Vec<u8>, u64)> = []
     for i in 0..rows.len() {

@@ -43,8 +43,10 @@ const IS_RUN: u64 = 0x8000_0000_0000_0000
 ///
 /// `close` is how many facts in memory `close` writes as a run. `open` reads 2000 of them again in 1 ms. With 200, a command that adds 400 facts takes a
 /// quarter longer, since each one writes a run. With 2000 it is a tenth faster than with no run at all, and small ones take as long as before.
+///
+/// `memory` is for facts that are unpacked, and `first` how many lookups an attribute has before that is thought of: see memory.blood.
 @derive(Copy)
-priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000, close: u64 = 2000 }
+priv struct Limits { facts: u64 = 10_000, bytes: u64 = 4_000_000, cache: u64 = 16_000_000, block: u64 = 4096, merge: u64 = 4_000_000, inside: u64 = 65_536, unpack: u64 = 0x100_0000_0000, close: u64 = 2000, memory: u64 = 32_000_000, first: u64 = 64 }
 
 /// More runs than there are while a merge goes on.
 const MANY: u64 = 20
@@ -490,6 +492,7 @@ priv fn Db.settle(mut db: Db, tx: Tx, ended: Vec<Ended>, next: Mark) {
     db.at = tx.at
     let _ = db.tail.txs.insert(spot_key(Spot { t: tx.t, at: tx.at, from: db.mark.end, len: next.end - db.mark.end, hash: four(next.hash) }))
     db.mark = next.clone()
+    db.memory.with({ mut m => remember(mut m, tx) })
 }
 
 /// What is wrong with a schema by itself.
@@ -864,6 +867,7 @@ priv fn end_of_run(mut p: Part, fd: File, at: u64, size: u64) -> Option<u64> nee
 pub linear struct Db {
     priv fd: std.os.Fd,
     priv cache: Mutex<Cache>,
+    priv memory: Mutex<Memory>,
     /// The facts up to transaction `covered`, and those after it.
     priv runs: Vec<Run>,
     priv tail: Tail,
@@ -948,7 +952,7 @@ priv fn start_as(path: str, how: How, limits: Limits, move under: Vec<Db>, base:
     let parts: Vec<Piece> = if inside { try { pieces_of(under, path)? } catch { e => { close_all(move under); fail e } } } else { [] }
     let fd = try { std.sys.Fs.open(if inside { on[0].clone() } else { path.clone() }, match how { .Make => .ReadWriteCreate, .Look => .Read, _ => .ReadWrite })? } catch { e => { close_all(move under); fail Error.Io { what: "$e" } } }
     let db = Db {
-        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
+        fd: move fd, cache: Mutex.new(new_cache(limits.cache)), memory: Mutex.new(new_memory(limits.memory, limits.first)), runs: [], tail: no_tail(), covered: 0, free: [], reach: DATA, lists: [0u64; 2], merge: no_merge(), schemas: [Schema { t: 0, attrs: [] }], later: [],
         at: 0, top: 0, mark: genesis(false), slot: 0, limits, poisoned: false, under: move under, on: on.clone(), back, seen: 0, name: path.clone(), inside, parts: move parts, kept: [], loose: [], known: .None, noted: Mutex.new(nothing_noted()),
     }
     errdefer Db.close(move db)
@@ -1178,8 +1182,9 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs } {
         // Its mark twice, so that a new list of runs doesn't hang on one of them for as long as the file is closed.
         try { to_run(mut db)?; let m = db.mark.clone(); put_mark(mut db, m)? } catch { e => { let _: Error = e } }
     }
-    let Db { fd, cache, noted, under, .. } = move db
+    let Db { fd, cache, memory, noted, under, .. } = move db
     let _ = Mutex.into_inner(move cache)
+    let _ = Mutex.into_inner(move memory)
     let _ = Mutex.into_inner(move noted)
     std.sys.Fs.close_quiet(move fd)
     close_all(move under)

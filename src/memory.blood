@@ -1,0 +1,427 @@
+/// Facts that are asked for again and again, unpacked in memory: all of an attribute as numbers in columns, with the ones of each entity and of each value
+/// linked together. So a lookup takes two or three reads of memory, and no block has to be searched and read again. It is only a copy. Who doesn't find an
+/// attribute here reads the file, and gets the same.
+///
+/// An attribute comes in when the lookups that went to the file have cost as much as it takes to read all of it, so one that is asked for only a few times never
+/// does. What a transaction changes is changed here too (`remember`), so a commit throws nothing away. All of it together never takes more than
+/// `Limits.memory`: see `make_place`.
+namespace firn
+
+/// The end of a fact that hasn't ended, and what stands for a fact that is no more. No transaction has this number.
+const NEVER: u32 = 0xffff_ffff
+
+/// What each fact takes in the columns and links at first, and its value if that is no number, in bytes. Only to see beforehand if there can be room.
+const TAKES: [u64; 2] = [48, 60]
+
+/// For each different key the last fact that has it is in `slots`, and `next` has the one before each. `slots` is never full.
+priv struct Chain { slots: Vec<u32>, next: Vec<u32>, shift: u64 }
+
+/// Facts of one attribute. One that is no more keeps its place with `t` as `NEVER`, until there are many of those. `end` is empty if none has ended.
+priv struct Facts { e: Vec<u64>, v: Vec<u64>, t: Vec<u32>, end: Vec<u32>, by_e: Chain, by_v: Chain, gone: u64 }
+
+/// An attribute, if it is `here`: what is true now, and what ended if somebody asked for that (`whole`). `values` has what is no number, and `v` its place there. `long` is how many
+/// bytes those take that need memory of their own, `saved` how many lookups in the file it made needless, `pins` how many read it right now, and `made` tells it from one that was here before.
+priv struct Column { here: bool, now: Facts, old: Facts, whole: bool, values: Map<Cell, ()>, long: u64, saved: u64, pins: u64, made: u64 }
+
+/// How many lookups an attribute had that isn't here, and with how many it is looked at again whether it is worth its place.
+@derive(Copy)
+priv struct Wish { n: u64, due: u64 }
+
+/// `cols` and `wishes` are by attribute. `first` is how many lookups come before the first estimate.
+priv struct Memory { max: u64, first: u64, cols: Vec<Column>, wishes: Vec<Wish>, made: u64 }
+
+priv fn no_column() -> Column { Column { here: false, now: no_facts(), old: no_facts(), whole: false, values: Map.new(), long: 0, saved: 0, pins: 0, made: 0 } }
+
+priv fn new_memory(max: u64, first: u64) -> Memory { Memory { max, first, cols: [], wishes: [], made: 0 } }
+
+/// How many bytes facts may take in memory so that lookups needn't read them from the blocks of the index again: 32 million if you don't say. With 0 there are none.
+/// Answers are the same with any number. What is there now goes. Sessions and parts have nothing of this.
+pub fn Db.set_memory(mut db: Db, bytes: u64) {
+    db.limits.memory = bytes
+    let first = db.limits.first
+    db.memory.with({ mut m => m = new_memory(bytes, first) })
+}
+
+/// How many bytes they take now.
+pub fn Db.memory_used(db: Db) -> u64 { db.memory.with({ mut m => size_of_all(m) }) }
+
+// ---- Links ----
+
+priv fn no_chain() -> Chain { Chain { slots: [], next: [], shift: 60 } }
+
+/// The slot of key `k`, or the empty one where it would go.
+@inline
+priv fn Chain.slot(c: Chain, keys: Vec<u64>, k: u64) -> u64 {
+    let mask = c.slots.len() - 1
+    let at = mixed_up(k, 0).wrapping_mul(0xff51_afd7_ed55_8ccd) >> c.shift
+    while c.slots[at] != NOWHERE && keys[c.slots[at].to_u64()] != k { at = (at + 1) & mask }
+    at
+}
+
+@inline
+priv fn Chain.first(c: Chain, keys: Vec<u64>, k: u64) -> u32 { c.slots[c.slot(keys, k)] }
+
+/// Links the last of `keys`, which is new.
+priv fn Chain.add(mut c: Chain, keys: Vec<u64>) {
+    let i = keys.len() - 1
+    if 3 * keys.len() > 2 * c.slots.len() { c.link(keys); return }
+    let at = c.slot(keys, keys[i])
+    c.next.push(c.slots[at])
+    c.slots[at] = i.to_u32()
+}
+
+/// Links all of them anew, with room for some more.
+priv fn Chain.link(mut c: Chain, keys: Vec<u64>) {
+    let n = keys.len()
+    c.shift = shift_for((n + n / 8) * 3 / 4 + 8)
+    c.slots = Vec.filled(1u64 << (64 - c.shift), NOWHERE)
+    c.next.clear()
+    c.next.reserve(n)
+    for i in 0..n { let at = c.slot(keys, keys[i]); c.next.push(c.slots[at]); c.slots[at] = i.to_u32() }
+}
+
+/// Takes fact `i` out, if it is near the front. Else it stays, and whoever comes by goes on. So does the last one of a key, since the slot must not become empty.
+priv fn Chain.cut(mut c: Chain, keys: Vec<u64>, i: u32) {
+    let at = c.slot(keys, keys[i.to_u64()])
+    let (j, next) = (c.slots[at], c.next[i.to_u64()])
+    if j == i { if next != NOWHERE { c.slots[at] = next }; return }
+    for _k in 0u64..64 {
+        let n = c.next[j.to_u64()]
+        if n == i { c.next[j.to_u64()] = next }
+        if n == i || n == NOWHERE { return }
+        j = n
+    }
+}
+
+// ---- Facts ----
+
+/// Which facts are in view, as in `State`.
+@derive(Copy)
+priv struct Window { after: u64, t: u64, past: bool }
+
+priv fn window_of(s: State, db: view Db) -> Window { Window { after: s.after, t: s.t, past: s.t < db.mark.t } }
+
+priv fn no_facts() -> Facts { Facts { e: [], v: [], t: [], end: [], by_e: no_chain(), by_v: no_chain(), gone: 0 } }
+
+@inline
+priv fn Facts.seen(f: Facts, i: u64, w: Window) -> bool {
+    let t = f.t[i].to_u64()
+    t <= w.t && t > w.after && (!w.past || f.end.is_empty() || f.end[i].to_u64() > w.t)
+}
+
+priv fn Facts.add(mut f: Facts, e: u64, v: u64, t: u64, end: Option<u64>) {
+    f.e.push(e)
+    f.v.push(v)
+    f.t.push(t.to_u32())
+    if end is .Some(x) { f.end.push(x.to_u32()) }
+    f.by_e.add(f.e)
+    f.by_v.add(f.v)
+}
+
+/// A fact in view with this entity and this value. It goes through both chains at once, so it ends with the shorter one.
+priv fn Facts.both(f: Facts, e: u64, v: u64, w: Window) -> u32 {
+    let (i, j) = (f.by_e.first(f.e, e), f.by_v.first(f.v, v))
+    while i != NOWHERE && j != NOWHERE {
+        let (x, y) = (i.to_u64(), j.to_u64())
+        if f.v[x] == v && f.seen(x, w) { return i }
+        if f.e[y] == e && f.seen(y, w) { return j }
+        i = f.by_e.next[x]
+        j = f.by_v.next[y]
+    }
+    NOWHERE
+}
+
+/// Takes out a fact that is true now, and gives the transaction in which it began.
+priv fn Facts.take(mut f: Facts, e: u64, v: u64) -> Option<u64> {
+    let i = f.both(e, v, Window { after: 0, t: NEVER.to_u64() - 1, past: false })
+    if i == NOWHERE { return .None }
+    let t = f.t[i.to_u64()].to_u64()
+    f.t[i.to_u64()] = NEVER
+    f.by_e.cut(f.e, i)
+    f.by_v.cut(f.v, i)
+    f.gone += 1
+    if f.gone > 64 + f.e.len() / 4 {
+        let old = std.mem.replace(mut f, no_facts())
+        for k in 0..old.e.len() { if old.t[k] != NEVER { f.e.push(old.e[k]); f.v.push(old.v[k]); f.t.push(old.t[k]) } }
+        f.by_e.link(f.e)
+        f.by_v.link(f.v)
+    }
+    .Some(t)
+}
+
+priv fn Chain.size(c: Chain) -> u64 { 4 * (c.slots.cap() + c.next.cap()) }
+
+priv fn Facts.size(f: Facts) -> u64 { 8 * (f.e.cap() + f.v.cap()) + 4 * (f.t.cap() + f.end.cap()) + f.by_e.size() + f.by_v.size() }
+
+// ---- Attributes ----
+
+/// What `values` takes for each value: the value itself, its hash, and the slots of the map. Measured.
+const VALUE: u64 = 52
+
+priv fn Column.size(c: Column) -> u64 { c.now.size() + c.old.size() + VALUE * c.values.capacity() + c.long }
+
+priv fn Column.number(mut c: Column, v: Cell) -> u64 {
+    let had = c.values.len()
+    let n = number_for(mut c.values, v)
+    if c.values.len() > had { c.long += long_of(v) }
+    n
+}
+
+/// The number that `v` has here. If it has none, that of no value.
+priv fn Column.known(c: Column, v: Cell) -> u64 {
+    match v { .Int { n } => n.to_u64(), .Ref { e } => e, .Instant { ms } => ms.to_u64(), .Bool { b } => if b { 1 } else { 0 }, _ => c.values.index_of_opt(v) ?? std.u64.MAX }
+}
+
+priv fn long_of(v: Cell) -> u64 { let n = match v { .Text { s } => s.len(), .Bytes { b } => b.hex.len(), _ => 0 }; if n > 23 { n + 16 } else { 0 } }
+
+priv fn size_of_all(m: Memory) -> u64 { let n: u64 = 0; for c in m.cols { n += c.size() }; n }
+
+/// Reads all facts of `a`, and with `whole` those that ended too. Nothing if they take more than `max` bytes, `about` is how many there may be.
+priv fn unpacked(db: view Db, a: u64, whole: bool, max: u64, about: u64) -> Option<Column> needs { std.sys.Fs } fails { Error } {
+    let now = view_at(db, db.mark.t)
+    let c = Column { here: true, whole, ..no_column() }
+    let first = true
+    for ended in [false, true] {
+        if ended && !whole { break }
+        let f = no_facts()
+        if first { let n = about + about / 8; f.e.reserve(n); f.v.reserve(n); f.t.reserve(n); first = false }
+        let w = Sweep { ended, ..sweep(State { history: ended, ..now }, a, .None)? }
+        let out = nothing_found()
+        let had: u64 = 0
+        loop {
+            let more = more_of(mut w, mut c.values, true, 4096, mut out)?
+            for i in 0..out.e.len() {
+                if out.t[i] >= NEVER.to_u64() || f.e.len() >= NEVER.to_u64() { return .None }
+                f.e.push(out.e[i])
+                f.v.push(out.v[i])
+                f.t.push(out.t[i].to_u32())
+                if ended { f.end.push(out.row[i].to_u32()) }
+            }
+            while had < c.values.len() { c.long += long_of(c.values.keys_view()[had]); had += 1 }
+            out.row.clear()
+            out.e.clear()
+            out.v.clear()
+            out.t.clear()
+            if c.size() + f.size() > max { return .None }
+            if !more { break }
+        }
+        f.by_e.link(f.e)
+        f.by_v.link(f.v)
+        if ended { c.old = move f } else { c.now = move f }
+    }
+    if c.size() > max { .None } else { .Some(move c) }
+}
+
+/// Makes sure that `need` more bytes fit, for attribute `a` with `worth` lookups that it would have saved. Whoever saved the least goes first. False if one that would have to go saved more
+/// than that: else two that don't fit together would throw each other out each time. What was saved long ago counts less and less.
+priv fn make_place(mut m: Memory, a: u64, need: u64, worth: u64) -> bool {
+    while size_of_all(m) + need > m.max {
+        let (least, at): (u64, Option<u64>) = (std.u64.MAX, .None)
+        for i in 0..m.cols.len() { if i != a && m.cols[i].here && m.cols[i].pins == 0 && m.cols[i].saved < least { least = m.cols[i].saved; at = .Some(i) } }
+        let .Some(i) = at else { return false }
+        if least >= worth { for c in mut m.cols { c.saved = c.saved / 2 }; return false }
+        m.cols[i] = no_column()
+        m.wishes[i] = Wish { n: 0, due: m.first }
+    }
+    true
+}
+
+/// Whether an attribute is there, and if not, whether it should be: then with how many lookups it had.
+priv enum There { Here, Away, Wanted { n: u64 } }
+
+/// Whether `n` lookups of `a` for `s` can be made in memory. If they can, `a` stays there until `let_go`. Else they count, and if there have been enough, it is read now.
+priv fn hold(s: State, a: u64, n: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Facts { db } = s.of else { return false }
+    if db.limits.memory == 0 || s.history || is_told(s) { return false }
+    let past = s.t < db.mark.t
+    let there: There = db.memory.with({ mut m =>
+        while m.cols.len() <= a { m.cols.push(no_column()); m.wishes.push(Wish { n: 0, due: m.first }) }
+        if m.cols[a].here && (m.cols[a].whole || !past) { m.cols[a].saved = m.cols[a].saved.saturating_add(n); m.cols[a].pins += 1; return .Here }
+        m.wishes[a].n = m.wishes[a].n.saturating_add(n)
+        if m.wishes[a].n >= m.wishes[a].due { .Wanted { n: m.wishes[a].n } } else { .Away }
+    })
+    match there { .Here => true, .Away => false, .Wanted { n: worth } => bring_in(s, db, a, past, worth)? }
+}
+
+priv fn let_go(s: State, a: u64) { if s.of is .Facts { db } { db.memory.with({ mut m => m.cols[a].pins -= 1 }) } }
+
+/// Reads `a` into memory if that is worth it, and holds it. A block that can't be read is told to who needs it, and that is the one who looks up a fact there.
+priv fn bring_in(s: State, db: view Db, a: u64, whole: bool, worth: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let kind = s.attrs[a].kind
+    let i: u64 = if is_number_itself(kind) { 0 } else { 1 }
+    let n = about(view_at(db, db.mark.t), of_attr(a, .None))?.0
+    let max = db.limits.memory
+    let need = n.saturating_mul(TAKES[0] + (if i == 0 { 0 } else { TAKES[1] / 2 }))
+    let later = if need > max { std.u64.MAX } else if worth.saturating_mul(CHEAPER[i]) < n { n / CHEAPER[i] + 1 } else { 2 * worth }
+    let go = later == 2 * worth && db.memory.with({ mut m => m.wishes[a].due = later; make_place(mut m, a, need, worth) })
+    if !go { db.memory.with({ mut m => m.wishes[a].due = later }); return false }
+    let c: Option<Column> = try { unpacked(db, a, whole, max, n)? } catch { Error.Corrupt { .. } | Error.Moved => .None, e => fail e }
+    if c is .None { db.memory.with({ mut m => m.wishes[a].due = std.u64.MAX }); return false }
+    db.memory.with({ mut m =>
+        let .Some(x) = std.mem.take(mut c) else { return false }
+        // Somebody else can have been faster, and be reading it.
+        if m.cols[a].pins > 0 { return false }
+        m.cols[a] = no_column()
+        if !make_place(mut m, a, x.size(), worth) { return false }
+        m.made += 1
+        x.made = m.made
+        x.pins = 1
+        x.saved = worth
+        m.cols[a] = move x
+        true
+    })
+}
+
+/// Transaction `tx` is there to stay, so what it changed changes here.
+priv fn remember(mut m: Memory, tx: Tx) {
+    for d in tx.datoms {
+        if d.a >= m.cols.len() || !m.cols[d.a].here { continue }
+        if !follow_datom(mut m.cols[d.a], d, tx.t) { m.cols[d.a] = no_column() }
+    }
+    if size_of_all(m) > m.max { let _ = make_place(mut m, std.u64.MAX, 0, std.u64.MAX) }
+}
+
+/// False if the column can't go on: then it is read again when it is needed.
+priv fn follow_datom(mut c: Column, d: Datom, t: u64) -> bool {
+    // Values that nobody has any more stay, until there are many of them.
+    if t >= NEVER.to_u64() || c.now.e.len() + 1 >= NEVER.to_u64() || c.values.len() > 1000 + 2 * (c.now.e.len() + c.old.e.len()) { return false }
+    if d.add { let v = c.number(Cell.of(d.v)); c.now.add(d.e, v, t, .None); return true }
+    let v = c.known(Cell.of(d.v))
+    let .Some(from) = c.now.take(d.e, v) else { return false }
+    if c.whole { c.old.add(d.e, v, from, .Some(t)) }
+    true
+}
+
+// ---- Questions ----
+
+/// How far a step got in the facts: the row, whether it is at what ended, and the fact to go on with if it has `begun` there. Who reads all facts has only `row`, which is one of them.
+@derive(Copy)
+priv struct HowFar { row: u64 = 0, old: bool = false, begun: bool = false, at: u32 = NOWHERE }
+
+/// Finds facts for the rows from `g` on, until there are `most`. `es` and `vs` are what each row has, with the numbers of this column, or empty if it has none. With `one` the first fact of each
+/// row is enough. False if all are done.
+priv fn Column.more(c: Column, w: Window, n: u64, es: Vec<u64>, vs: Vec<u64>, timed: bool, one: bool, most: u64, mut g: HowFar, mut out: Matches) -> bool {
+    let both = !es.is_empty() && !vs.is_empty()
+    while g.row < n {
+        let r = g.row
+        let f: view Facts = if g.old { c.old } else { c.now }
+        let done = false
+        if both {
+            let i = f.both(es[r], vs[r], w)
+            if i != NOWHERE { out.row.push(r); if timed { out.t.push(f.t[i.to_u64()].to_u64()) }; done = true }
+        } else {
+            let by_e = vs.is_empty()
+            let (chain, keys): (view Chain, view Vec<u64>) = if by_e { (f.by_e, f.e) } else { (f.by_v, f.v) }
+            let at = if g.begun { g.at } else { chain.first(keys, if by_e { es[r] } else { vs[r] }) }
+            while at != NOWHERE {
+                let i = at.to_u64()
+                at = chain.next[i]
+                if !f.seen(i, w) { continue }
+                out.row.push(r)
+                if by_e { out.v.push(f.v[i]) } else { out.e.push(f.e[i]) }
+                if timed { out.t.push(f.t[i].to_u64()) }
+                if one { done = true; break }
+                if out.row.len() >= most { g.begun = true; g.at = at; return true }
+            }
+        }
+        g.begun = false
+        if done || g.old || !w.past { g.row += 1; g.old = false } else { g.old = true }
+        if out.row.len() >= most { return g.row < n }
+    }
+    false
+}
+
+/// All facts, some at a time.
+priv fn Column.all(c: Column, w: Window, timed: bool, most: u64, mut g: HowFar, mut out: Matches) -> bool {
+    loop {
+        let f: view Facts = if g.old { c.old } else { c.now }
+        let i = g.row
+        while i < f.e.len() && out.e.len() < most {
+            if f.seen(i, w) { out.e.push(f.e[i]); out.v.push(f.v[i]); if timed { out.t.push(f.t[i].to_u64()) } }
+            i += 1
+        }
+        g.row = i
+        if i < f.e.len() { return true }
+        if g.old || !w.past { return false }
+        g.old = true
+        g.row = 0
+    }
+}
+
+/// The numbers that the values of a column have in a query: `to` is by place, and NOWHERE for those that didn't come up yet. `made` is which column that is.
+priv struct Turned { a: u64, made: u64, to: Vec<u32> }
+
+/// Puts the numbers of the query in place of those of column `c`, which is of attribute `a`.
+priv fn renumber(c: Column, a: u64, mut turned: Vec<Turned>, mut values: Map<Cell, ()>, mut v: Vec<u64>) {
+    let all = c.values.keys_view()
+    // A few are looked up each time, since a list of all would take longer.
+    if v.len() * 16 < all.len { for i in 0..v.len() { v[i] = place_of_value(mut values, all[v[i]]) }; return }
+    let k = turned.find_index({ x => x.a == a && x.made == c.made }) ?? turned.len()
+    if k == turned.len() { turned.push(Turned { a, made: c.made, to: Vec.filled(all.len, NOWHERE) }) }
+    for i in 0..v.len() {
+        let x = v[i]
+        if turned[k].to[x] == NOWHERE { turned[k].to[x] = place_of_value(mut values, all[x]).to_u32() }
+        v[i] = turned[k].to[x].to_u64()
+    }
+}
+
+/// The facts of `a` that fit `e`, `v` or both, each with its transaction. False if they aren't in memory. Nil fits all, but not both may be that.
+priv fn recall(s: State, a: u64, e: Cell, v: Cell, mut hits: Vec<(u64, Cell, u64)>) -> bool needs { std.sys.Fs } fails { Error } {
+    if !hold(s, a, 1)? { return false }
+    let .Facts { db } = s.of else { return false }
+    let kind = s.attrs[a].kind
+    let w = window_of(s, db)
+    db.memory.with({ mut m =>
+        m.cols[a].pins -= 1
+        // What is of another kind is no value of this attribute.
+        if v is .Nil || v.kind() == .Some(kind) { m.cols[a].few(w, kind, e, v, mut hits) }
+    })
+    true
+}
+
+priv fn Column.few(c: Column, w: Window, kind: Kind, e: Cell, v: Cell, mut hits: Vec<(u64, Cell, u64)>) {
+    let (es, vs): (Vec<u64>, Vec<u64>) = (if e is .Ref { e: x } { [x] } else { [] }, if v is .Nil { [] } else { [c.known(v)] })
+    let (g, out) = (HowFar {}, nothing_found())
+    let _ = c.more(w, 1, es, vs, true, false, std.u64.MAX, mut g, mut out)
+    for i in 0..out.row.len() { hits.push((if es.is_empty() { out.e[i] } else { es[0] }, if vs.is_empty() { cell_for(c.values, kind, out.v[i]) } else { v.clone() }, out.t[i])) }
+}
+
+/// The values of `vs`, which are numbers of the query, as numbers of the column of `a`.
+priv fn turn_back(db: view Db, a: u64, kind: Kind, values: Map<Cell, ()>, vs: Vec<u64>) -> Vec<u64> {
+    if is_number_itself(kind) { return vs.clone() }
+    db.memory.with({ mut m => vs.map { x => m.cols[a].known(cell_for(values, kind, x)) } })
+}
+
+/// `Column.more` for the attribute `a`, which is held, or `Column.all` if the rows have nothing of it. What it finds has the numbers of the query.
+priv fn recall_rows(mut e: Engine, s: State, a: u64, n: u64, es: Vec<u64>, vs: Vec<u64>, timed: bool, one: bool, most: u64, mut g: HowFar, mut out: Matches) -> bool {
+    let .Facts { db } = s.of else { return false }
+    let w = window_of(s, db)
+    let plain = is_number_itself(s.attrs[a].kind)
+    db.memory.with({ mut m =>
+        let c: view Column = m.cols[a]
+        let more = if es.is_empty() && vs.is_empty() { c.all(w, timed, most, mut g, mut out) } else { c.more(w, n, es, vs, timed, one, most, mut g, mut out) }
+        if !plain { renumber(c, a, mut e.batch.turned, mut e.batch.values, mut out.v) }
+        more
+    })
+}
+
+/// `find_all` in the column of `a`, which is held.
+priv fn recall_all(mut e: Engine, s: State, a: u64, who: Term, what: Term, rows: Vec<Vec<Cell>>, one: bool) -> Memo {
+    let .Facts { db } = s.of else { return no_memo() }
+    let (es, vs): (Vec<u64>, Vec<u64>) = ([], [])
+    db.memory.with({ mut m => for r in rows {
+        if value_in(r, who) is .Ref { e: x } { es.push(x) }
+        let v = value_in(r, what)
+        if !(v is .Nil) { vs.push(m.cols[a].known(v)) }
+    } })
+    let (g, out) = (HowFar {}, nothing_found())
+    let _ = recall_rows(mut e, s, a, rows.len(), es, vs, true, one, std.u64.MAX, mut g, mut out)
+    let found = no_memo()
+    for i in 0..out.row.len() {
+        if i == 0 || out.row[i] != out.row[i - 1] { found.row.push(out.row[i]); found.from.push(i); found.end.push(i + 1) } else { found.end[found.end.len() - 1] = i + 1 }
+    }
+    // As there: whom it found, or else what.
+    found.x = if vs.is_empty() { std.mem.take(mut out.v) } else if es.is_empty() { std.mem.take(mut out.e) } else { Vec.filled(out.row.len(), 0u64) }
+    found.t = std.mem.take(mut out.t)
+    found
+}
