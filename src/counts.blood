@@ -5,8 +5,10 @@
 namespace firn
 
 /// One of the runs or sets of a `Merged`, and the leaf of it that is being read, as it is in the file. `key` is the one that
-/// comes next, if it isn't `over`. Its value ends at `from`, and it starts with `group`.
-priv struct Counter { raw: std.bytes.Bytes, at: u64, key: std.bytes.Bytes, from: u64, group: str, over: bool }
+/// comes next, if it isn't `over`. Its value ends at `from`, and it starts with `group`. `news`: the value may be another one than before.
+priv struct Counter { raw: std.bytes.Bytes, at: u64, key: std.bytes.Bytes, from: u64, group: str, over: bool, news: bool = true }
+
+priv fn no_counter() -> Counter { Counter { raw: std.bytes.Bytes.new(), at: 0, key: std.bytes.Bytes.new(), from: 0, group: "", over: false } }
 
 /// Goes through the facts in view whose key by attribute starts with `prefix`, one group after the other: those with the
 /// same value if `each`, or else all of them.
@@ -16,7 +18,7 @@ priv fn groups_of(s: State, prefix: str, each: bool) -> Groups from { s } needs 
     let c = scan(s, false, prefix)?
     let g = Groups { s, m: move c.keys, counters: [], prefix: prefix.clone(), each }
     for i in 0..g.m.runs.len() + g.m.sets.len() {
-        let r = Counter { raw: std.bytes.Bytes.new(), at: 0, key: std.bytes.Bytes.new(), from: 0, group: "", over: false }
+        let r = no_counter()
         // From the first leaf only the keys with the prefix, and as they are read elsewhere: there may be only one.
         if has_head(mut g.m, i)? { pass(mut g.m, i, mut r, prefix)? } else { r.over = true }
         if !r.over { r.group = group_of(g, r) }
@@ -113,8 +115,13 @@ priv fn skip_number(k: [u8], mut at: u64) { let h = k[at].to_u64(); at += if h =
 priv fn value_end(k: [u8]) -> u64 {
     let at: u64 = 0
     skip_number(k, mut at)
-    let head = k[at]
-    at += 1
+    end_of_value(k, at)
+}
+
+/// Where the value ends that begins at `from`.
+priv fn end_of_value(k: [u8], from: u64) -> u64 {
+    let at = from + 1
+    let head = k[from]
     match head {
         2 => skip_number(k, mut at),
         3 => at += 1,
@@ -156,6 +163,7 @@ priv fn pass(mut m: Merged, i: u64, mut r: Counter, prefix: str) needs { std.sys
     r.key.push_bytes(b[x.rest..x.end])
     r.at = x.end
     if r.from > 0 && x.shared >= r.from { return }
+    r.news = true
     if r.key.view_of().starts_with(prefix) { r.from = value_end(r.key.view_of()) } else { r.over = true }
 }
 

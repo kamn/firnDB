@@ -1,0 +1,136 @@
+/// Joins by columns against the same ones row by row.
+namespace firn
+
+priv const LINKS: [str; 3] = ["l", "m", "boss"]
+priv const PLAIN: [str; 5] = ["n", "s", "ok", "at", "d"]
+
+priv fn odd_value(a: str, i: u64) -> Value {
+    match a {
+        "s" => text(["", "a", "a\u{0}", "a\u{0}b", "b", "\u{10ffff}", "long text that takes some place", "c"][i % 8]),
+        "ok" => .Bool { b: i % 2 == 0 },
+        "at" => at(i.to_i64() * 1000 - 3000),
+        "d" => .Decimal { d: half(i.to_i64()) },
+        _ => int([-9223372036854775807i64, -129, -1, 0, 1, 2, 3, 70000][i % 8]),
+    }
+}
+
+priv fn some_facts(mut t: std.Tape, n: u64) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for e in 1..n + 1 {
+        for a in LINKS { if t.pick(3) == 0 { ops.push(add(e, a, .Ref { e: 1 + t.pick(n) })) } }
+        for a in PLAIN { if t.pick(4) == 0 { ops.push(add(e, a, odd_value(a, t.pick(8)))) } }
+        ops.push(add(e, "here", .Bool { b: true }))
+    }
+    ops
+}
+
+/// A query of some patterns that hang together, and what goes with them.
+priv fn random_join(mut t: std.Tape, mut inputs: Vec<Cell>) -> str {
+    let (lines, es, vs): (Vec<str>, Vec<str>, Vec<str>) = ([], ["?a"], [])
+    let when = ""
+    for i in 0..1 + t.pick(5) {
+        let e = pick_of(mut t, es)
+        let tx = if when.is_empty() && t.pick(8) == 0 { when = "?tx"; " ?tx" } else { "" }
+        match t.pick(9) {
+            0 | 1 | 2 => { let o = if t.pick(4) == 0 { pick_of(mut t, es) } else { "?e$i" }; lines.push("[$e :${LINKS[t.pick(3)]} $o$tx]"); note(mut es, o) },
+            3 | 4 => { let o = "?e$i"; lines.push("[$o :${LINKS[t.pick(3)]} $e$tx]"); note(mut es, o) },
+            5 => { let a = PLAIN[t.pick(5)]; let o = "?o$i"; lines.push("[$e :$a ?$a] [$o :$a ?$a$tx]"); note(mut es, o); note(mut vs, "?$a") },
+            6 => lines.push("[$e :${LINKS[t.pick(3)]} _]"),
+            _ => { let a = PLAIN[t.pick(5)]; lines.push("[$e :$a ?$a$tx]"); note(mut vs, "?$a") },
+        }
+    }
+    if !(lines.any { l => l.contains("?a ") || l.contains("?a]") }) { lines.push("[?a :here true]") }
+    for v in vs { if t.pick(4) == 0 { lines.push("[(${pick_of(mut t, ["<", ">=", "!=", "="])} $v ${Cell.of(odd_value(v[1..v.len()], t.pick(8)))})]") } }
+    let e = pick_of(mut t, es)
+    match t.pick(12) {
+        0 => lines.push("(not [$e :l ?z] [?z :ok true])"),
+        1 => lines.push("(or [$e :ok true] [$e :n 1])"),
+        2 => lines.push("(far $e ?far)"),
+        3 => lines.push("(two $e ?far)"),
+        4 => lines.push("[(!= $e ?a)]"),
+        5 => if vs.any({ v => v == "?n" }) { lines.push("[(inc ?n) ?k]") },
+        _ => (),
+    }
+    let ins = "$$ %"
+    inputs.push(word("[[(two ?a ?b) [?a :l ?c] [?c :m ?b]] [(far ?a ?b) [?a :l ?b]] [(far ?a ?b) [?a :l ?c] (far ?c ?b)]]"))
+    match t.pick(5) {
+        0 => { ins.push(" ?a"); inputs.push(ent(1 + t.pick(9))) },
+        1 => { ins.push(" [?a ...]"); inputs.push(.List { items: [ent(1), ent(2), ent(3), ent(2), ent(5), ent(8)] }) },
+        _ => (),
+    }
+    for i in 1..lines.len() { let j = t.pick(i + 1); let x = lines[j].clone(); lines[j] = lines[i].clone(); lines[i] = x }
+    let all = es.clone()
+    for v in vs { all.push(v.clone()) }
+    if !when.is_empty() { all.push(when) }
+    let (finds, with): (Vec<str>, Vec<str>) = ([], [])
+    for v in all { match t.pick(4) { 0 | 1 => finds.push(v.clone()), 2 => with.push(v.clone()), _ => () } }
+    if finds.is_empty() || t.bool() {
+        for _i in 0..1 + t.pick(2) {
+            let v = pick_of(mut t, all)
+            let num = v == "?n" || v == "?d"
+            finds.push("(${["count", "count-distinct", "max", "min", "sum", "avg"][t.pick(if num { 6 } else { 4 })]} $v)")
+        }
+    }
+    let end = if t.pick(5) == 0 { " :limit ${t.pick(7)}" } else { "" }
+    "[:find ${std.text.join(finds, " ")}${if with.is_empty() { "" } else { " :with ${std.text.join(with, " ")}" }} :in $ins :where ${std.text.join(lines, " ")}$end]"
+}
+
+priv fn asks_joins(mut t: std.Tape, mut sums: [u64; 3]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = [Limits {}, tiny(), Limits { facts: 12, cache: 1200, block: 100 }, Limits { facts: 60, cache: 20_000, block: 300 }][t.pick(4)]
+    let db = start("/j.firn", true, l)?
+    defer Db.close(move db)
+    let _ = db.declare([Attr { name: "l", kind: .Ref, many: true }, Attr { name: "m", kind: .Ref, many: true }, Attr { name: "boss", kind: .Ref }, Attr { name: "n", kind: .Int }, Attr { name: "s", kind: .Text, many: true },
+        Attr { name: "ok", kind: .Bool }, Attr { name: "at", kind: .Instant, many: true }, Attr { name: "d", kind: .Decimal }, Attr { name: "here", kind: .Bool }])?
+    let size = 4 + t.pick(12)
+    for _i in 0..1 + t.pick(5) { let _ = db.transact(some_facts(mut t, size))? }
+    let mid = db.t()
+    for _i in 0..t.pick(4) { let _ = db.transact(some_facts(mut t, size))? }
+    let on: Vec<str> = ["/j.firn"]
+    let s = session_with(on, "/js.firn", .Make, l)?
+    defer Db.close(move s)
+    if t.bool() { let _ = s.transact(some_facts(mut t, size))? }
+    let _ = db.transact(some_facts(mut t, size))?
+    for _q in 0..10u64 {
+        let inputs: Vec<Cell> = []
+        let q = random_join(mut t, mut inputs)
+        let src: Source = match t.pick(9) { 0 => .Past { p: db.history() }, 1 | 2 => .Past { p: db.since(mid) }, 3 | 4 => .Now { s: db.as_of(mid) }, 5 => .Now { s: s.now() }, _ => .Now { s: db.now() } }
+        let batch = [1u64, 3, 256][t.pick(3)]
+        let a = Meter { batch, many: std.u64.MAX, max: 100_000 }
+        let want = try { "${answer(q, [src], inputs, mut a)?}" } catch { e => "$e" }
+        // With a table for each join, with none, with few values that are remembered, and as it is outside of tests.
+        for c in [Meter { batch, many: 1, max: 100_000 }, Meter { batch, many: 1, tabled: 0, max: 100_000 }, Meter { batch, many: 1 + t.pick(4), kept: t.pick(6), max: 100_000 }, Meter { max: 100_000 }] {
+            let m = Meter { batch: c.batch, many: c.many, tabled: c.tabled, kept: c.kept, max: c.max }
+            let got = try { "${answer(q, [src], inputs, mut m)?}" } catch { e => "$e" }
+            if m.columns > 0 { sums[0] += 1 }
+            if got != want || (m.used != a.used && a.used <= a.max) { return "$q $inputs\n batch ${m.batch} many ${m.many} tabled ${m.tabled} kept ${m.kept}\n by columns ${m.used} $got\n by rows    ${a.used} $want" }
+        }
+        if want.contains("Error") || want == "[]" { sums[1] += 1 }
+        sums[2] += 1
+        // A limit stops both or none.
+        if a.used == 0 || a.used > a.max { continue }
+        for max in [a.used - 1, a.used, t.pick(a.used)] {
+            let (o, m) = (Meter { batch, many: std.u64.MAX, max }, Meter { batch, many: 1, max })
+            let by_rows = try { "${answer(q, [src], inputs, mut o)?}" } catch { e => "$e" }
+            let got = try { "${answer(q, [src], inputs, mut m)?}" } catch { e => "$e" }
+            if got != by_rows { return "$q $inputs with at most $max of ${a.used}\n by columns $got\n by rows    $by_rows" }
+        }
+    }
+    ""
+}
+
+priv fn assert_same_joins(seed: u64) needs { std.test.Asserts } {
+    let sums: [u64; 3] = [0u64; 3]
+    let proof = verify.check(name: "joins", seed: seed, trials: 150) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try { asks_joins(mut t, mut sums)? } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+    if sums[0] < sums[2] || sums[1] * 2 > sums[2] { std.test.fail_msg("too few of a kind: ${sums[0]} ${sums[1]} ${sums[2]}") }
+}
+
+test "joins by columns answer as row by row, 1 of 3" { assert_same_joins(51) }
+test "joins by columns answer as row by row, 2 of 3" { assert_same_joins(52) }
+test "joins by columns answer as row by row, 3 of 3" { assert_same_joins(53) }

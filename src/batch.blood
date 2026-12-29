@@ -1,0 +1,748 @@
+/// The steps of a query for many rows at once. A row is a number in each column, and not a list of cells: what is looked up is found by one scan of the
+/// attribute and a table in memory, or in the order of the keys. Few rows, and all that this file can't do, go the way of `run_rows`, and what both count for
+/// `:max-rows` is the same.
+namespace firn
+
+/// From how many rows on this is worth its start.
+const ROWS: u64 = 64
+
+/// How many facts all tables of a query have at most: some 14 MB. With more, each row is looked up.
+const TABLED: u64 = 500_000
+
+/// How many values that are no numbers are kept, before all of them are forgotten between two batches.
+const KEPT: u64 = 50_000
+
+/// To read a fact with all others of its attribute takes about an eighth of a lookup.
+const CHEAPER: u64 = 8
+
+const NOWHERE: u32 = 0xffff_ffff
+
+/// Rows by columns. A column without anything is of a variable that has no value yet, or that nobody asks for any more. `times` says how many rows each one stands for, and is
+/// empty if all are one.
+priv struct Cols { n: u64, vars: Vec<Vec<u64>>, times: Vec<u64> }
+
+/// What a step found: for row `row` the entity, the value and the transaction. Those that were known already stay empty.
+priv struct Matches { row: Vec<u64>, e: Vec<u64>, v: Vec<u64>, t: Vec<u64> }
+
+priv fn nothing_found() -> Matches { Matches { row: [], e: [], v: [], t: [] } }
+
+/// By which part of a fact a table finds it.
+@derive(Copy, Eq)
+priv enum By { Entity, Value, Both }
+
+/// The facts of attribute `a`, by `by`. The first one with a hash is in `slots`, and `next` has the one after each. `t` is there if `timed`. If there are too many it isn't `whole`.
+priv struct Joiner { src: u64, a: u64, by: By, timed: bool, whole: bool, e: Vec<u64>, v: Vec<u64>, t: Vec<u64>, next: Vec<u32>, slots: Vec<u32>, shift: u64 }
+
+/// Different rows of `k` numbers, in the order in which they came.
+priv struct Different { k: u64, n: u64, rows: Vec<u64>, slots: Vec<u32>, shift: u64 }
+
+/// What the batches of one query keep. `values` has what is no number, and in a column that is its place here. `kinds` is of what each variable has. `seen` is how many rows came to each step, `sizes` about how many
+/// facts an attribute has, and `live` which variables are asked for after each step. `groups` are places in those of the engine. `wait` has the rows that a call needs all together.
+priv struct Batch { values: Map<Cell, ()>, kinds: Vec<Option<Kind>>, tables: Vec<Joiner>, seen: Vec<u64>, sizes: Map<(u64, u64), u64>, live: Vec<Vec<bool>>, keys: Different, groups: Vec<u64>, wait: Option<(u64, Cols)>, depth: u64 }
+
+priv fn no_batch() -> Batch { Batch { values: Map.new(), kinds: [], tables: [], seen: [], sizes: Map.new(), live: [], keys: different(0), groups: [], wait: .None, depth: 0 } }
+
+// ---- Numbers for values ----
+
+priv fn is_number_itself(k: Kind) -> bool { k == .Int || k == .Ref || k == .Instant || k == .Bool }
+
+priv fn place_of_value(mut values: Map<Cell, ()>, c: Cell) -> u64 { if values.index_of_opt(c) is .Some(i) { i } else { values.put(c.clone(), ()); values.len() - 1 } }
+
+priv fn number_for(mut values: Map<Cell, ()>, c: Cell) -> u64 {
+    match c { .Int { n } => n.to_u64(), .Ref { e } => e, .Instant { ms } => ms.to_u64(), .Bool { b } => if b { 1 } else { 0 }, _ => place_of_value(mut values, c) }
+}
+
+priv fn cell_for(values: Map<Cell, ()>, k: Kind, x: u64) -> Cell {
+    match k { .Int => .Int { n: x.to_i64() }, .Ref => .Ref { e: x }, .Instant => .Instant { ms: x.to_i64() }, .Bool => .Bool { b: x == 1 }, _ => values.keys_view()[x].clone() }
+}
+
+/// The number for the value at `from` in a key.
+priv fn number_in(mut values: Map<Cell, ()>, k: [u8], from: u64) -> u64 {
+    let at = from + 1
+    match k[from] {
+        0 | 1 => signed_at(k, mut at).to_u64(),
+        2 => number_at(k, mut at),
+        3 => k[at].to_u64(),
+        _ => { let r = Reading { k: std.bytes.to_str(k[from..k.len]) ?? "", at: 0 }; place_of_value(mut values, Cell.of(next_value(mut r))) },
+    }
+}
+
+/// The same as `next_signed`, in bytes.
+priv fn signed_at(k: [u8], mut at: u64) -> i64 {
+    let head = k[at].to_u64()
+    at += 1
+    let n: u64 = 0
+    let (size, flip): (u64, u64) = if head >= 16 { (head - 16, 0) } else { (15 - head, 127) }
+    for _i in 0..size { n = (n << 7) | (k[at].to_u64() ^ flip); at += 1 }
+    if head >= 16 { n.to_i64() } else { -n.to_i64() - 1 }
+}
+
+/// The transaction of the fact whose key goes on at `at` with that, if it is in view. An end by itself is in a newer run than its fact, or in memory. So who reads what is newest first
+/// has it in `dead` before the fact comes.
+priv fn in_sight(s: State, k: [u8], mut at: u64, past: bool, mut dead: Set<(u64, u64)>) -> Option<u64> {
+    let (t, i) = (number_at(k, mut at), number_at(k, mut at))
+    if at < k.len {
+        let over = number_at(k, mut at)
+        if !past { if over <= s.t { let _ = dead.insert((t, i)) }; return .None }
+        if over <= s.t { return .None }
+    } else if !dead.is_empty() && dead.contains((t, i)) { return .None }
+    if t > s.after && t <= s.t { .Some(t) } else { .None }
+}
+
+// ---- All facts of an attribute ----
+
+/// Goes through all facts of an attribute in view, some at a time: first what is in memory, and then the runs from the newest on, each by itself.
+priv struct Sweep { s: State, m: Merged, order: Vec<u64>, r: Counter, begun: bool, v: u64, to: Option<str>, prefix: str, dead: Set<(u64, u64)> }
+
+priv fn sweep(s: State, a: u64, keys: Option<(str, str)>) -> Sweep from { s } needs { std.sys.Fs } fails { Error } {
+    let prefix = of_kind(a, s.attrs[a].kind)
+    let c = scan(s, false, of_attr(a, .None))?
+    let to: Option<str> = .None
+    if keys is .Some((lo, hi)) { seek(mut c, lo); to = .Some(hi.clone()) }
+    // From the last one to the first: what is past has no ends for what is live.
+    let (runs, sets) = (c.keys.runs.len(), c.keys.sets.len())
+    let order: Vec<u64> = []
+    for i in c.keys.live..runs { order.push(i) }
+    for i in c.keys.live_sets..sets { order.push(runs + i) }
+    for i in 0..c.keys.live { order.push(i) }
+    for i in 0..c.keys.live_sets { order.push(runs + i) }
+    Sweep { s, m: move c.keys, order, r: no_counter(), begun: false, v: 0, to, prefix, dead: Set.new() }
+}
+
+/// Adds facts to `out` until it has `most`. False if there are no more.
+priv fn Sweep.more(mut w: Sweep, mut values: Map<Cell, ()>, timed: bool, most: u64, mut out: Matches) -> bool needs { std.sys.Fs } fails { Error } {
+    let (r, dead) = (std.mem.replace(mut w.r, no_counter()), std.mem.take(mut w.dead))
+    let more = w.read_on(mut r, mut dead, mut values, timed, most, mut out)?
+    w.r = move r
+    w.dead = move dead
+    more
+}
+
+priv fn Sweep.read_on(mut w: Sweep, mut r: Counter, mut dead: Set<(u64, u64)>, mut values: Map<Cell, ()>, timed: bool, most: u64, mut out: Matches) -> bool needs { std.sys.Fs } fails { Error } {
+    while !w.order.is_empty() {
+        let i = w.order[w.order.len() - 1]
+        if !w.begun { w.begun = true; if has_head(mut w.m, i)? { pass(mut w.m, i, mut r, w.prefix)? } else { r.over = true } }
+        let past = if i < w.m.runs.len() { i >= w.m.live } else { i >= w.m.runs.len() + w.m.live_sets }
+        while !r.over {
+            if out.e.len() >= most { return true }
+            let k: [u8] = r.key.view_of()
+            if w.to is .Some(hi) && std.bytes.cmp(k, hi) != .Less { break }
+            let at = r.from
+            let e = number_at(k, mut at)
+            if in_sight(w.s, k, mut at, past, mut dead) is .Some(t) {
+                if r.news { w.v = number_in(mut values, k, w.prefix.len() - 1); r.news = false }
+                out.e.push(e)
+                out.v.push(w.v)
+                if timed { out.t.push(t) }
+            }
+            pass(mut w.m, i, mut r, w.prefix)?
+        }
+        w.order.truncate(w.order.len() - 1)
+        w.begun = false
+        r = no_counter()
+    }
+    false
+}
+
+// ---- Some facts, by one key after the other ----
+
+/// One tree of one run, or one set in memory. `leaf` is as it is in the file, `key` a key of it, which comes next if `held`, and `at` where the one after that begins. The next leaf begins with `hi`.
+/// `asked` is what was looked for last: who asks for more than that needn't go down from the root again.
+priv struct Origin {
+    w: Option<RunWalk> = .None, set: Option<view std.BTreeSet<str>> = .None, past: bool, low: u64 = 0, top: u64 = std.u64.MAX, leaf: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0,
+    key: std.bytes.Bytes = std.bytes.Bytes.new(), held: bool = false, hi: Option<str> = .None, asked: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Finds the facts of one entity, or of one value, for many of them. `keys` are those of `want` that are in memory. `i` is the origin that is read, from the newest on.
+priv struct Finder { s: State, by_entity: bool, whole: bool, origins: Vec<Origin>, want: Vec<u8>, i: u64, begun: bool, keys: Block, k: u64, dead: Set<(u64, u64)> }
+
+priv fn finder(s: State, by_entity: bool, whole: bool) -> Finder from { s } {
+    let f = Finder { s, by_entity, whole, origins: [], want: [], i: 0, begun: false, keys: no_block(), k: 0, dead: Set.new() }
+    let .Facts { db } = s.of else { return f }
+    let tree = if by_entity { BY_ENTITY } else { BY_ATTR }
+    let trees: Vec<u64> = if s.t < db.mark.t { [tree, PAST + tree] } else { [tree] }
+    for x in trees {
+        let set = set_of(db.tail, x)
+        if set.len() > 0 { f.origins.push(Origin { set: .Some(set), past: x >= PAST }) }
+        let i = db.runs.len()
+        while i > 0 {
+            i -= 1
+            let .Some(root) = db.runs[i].trees[x] else { continue }
+            let cap: Option<Cap> = if db.reader { .Some(Cap { t: std.u64.MAX, tree: x, list: db.seen }) } else { .None }
+            let w = RunWalk { cap, ..walk_run(file_of(db), db.cache, root, "") }
+            let (low, top): (u64, u64) = if by_entity { (db.runs[i].low, db.runs[i].top) } else { (0, std.u64.MAX) }
+            f.origins.push(Origin { w: .Some(move w), past: x >= PAST, low, top })
+        }
+    }
+    f
+}
+
+/// Asks for the keys that start with `f.want`, which is of entity `e` if this is by entity.
+priv fn Finder.begin(mut f: Finder) { f.i = 0; f.begun = false; if !f.dead.is_empty() { f.dead.clear() } }
+
+/// The next fact: its value, or its entity if this isn't by entity, and its transaction. `e` is the entity that is looked for.
+priv fn Finder.next(mut f: Finder, e: u64, mut values: Map<Cell, ()>) -> Option<(u64, u64)> needs { std.sys.Fs } fails { Error } {
+    let (want, dead) = (std.mem.take(mut f.want), std.mem.take(mut f.dead))
+    let out = f.read_on(want, mut dead, e, mut values)?
+    f.want = move want
+    f.dead = move dead
+    out
+}
+
+priv fn Finder.read_on(mut f: Finder, want: Vec<u8>, mut dead: Set<(u64, u64)>, e: u64, mut values: Map<Cell, ()>) -> Option<(u64, u64)> needs { std.sys.Fs } fails { Error } {
+    while f.i < f.origins.len() {
+        let past = f.origins[f.i].past
+        if f.by_entity && (e < f.origins[f.i].low || e > f.origins[f.i].top) { f.i += 1; f.begun = false; continue }
+        let in_memory = f.origins[f.i].set is .Some(_)
+        let there = if in_memory {
+            if f.begun { f.k += 1 } else { f.keys = keys_from(f.origins[f.i], want); f.k = 0 }
+            f.k < f.keys.ends.len()
+        } else if f.begun { f.origins[f.i].step(want)? } else { f.origins[f.i].find(want)? }
+        f.begun = there
+        if !there { f.i += 1; continue }
+        let k: [u8] = if in_memory { key_at(f.keys, f.k) } else { f.origins[f.i].key.view_of() }
+        let from = want.len()
+        let at = from
+        let x: u64 = 0
+        if !f.by_entity { x = number_at(k, mut at) } else if !f.whole { at = end_of_value(k, at) }
+        let .Some(t) = in_sight(f.s, k, mut at, past, mut dead) else { continue }
+        if f.by_entity && !f.whole { x = number_in(mut values, k, from) }
+        return .Some((x, t))
+    }
+    .None
+}
+
+priv fn keys_from(o: Origin, want: [u8]) -> Block {
+    let out = no_block()
+    let .Some(set) = o.set else { return out }
+    let from = std.bytes.to_str(want) ?? ""
+    try { set.for_each_range(.Included { value: from.clone() }, .Unbounded, { k => if !k.starts_with(from) { fail Stop {} }; out.text.push(k); out.ends.push(out.text.len()) }) } catch { Stop {} => () }
+    out
+}
+
+/// Goes to the first key that isn't below `want`. True if it starts with that.
+priv fn Origin.find(mut o: Origin, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let near = o.at > 0 && std.bytes.cmp(o.asked.view_of(), want) == .Less && (if o.hi is .Some(h) { std.bytes.cmp(want, h) == .Less } else { true })
+    o.asked.clear()
+    o.asked.push_bytes(want)
+    if !near { o.down(std.bytes.to_str(want) ?? "")? }
+    if o.skip(want)? { return o.key.view_of().starts_with(want) }
+    o.over(want)?
+}
+
+/// Goes to the next key. True if it still starts with `want`.
+priv fn Origin.step(mut o: Origin, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    if o.at == o.leaf.len() { o.held = false; return o.over(want)? }
+    let leaf = std.mem.take(mut o.leaf)
+    let x = o.pass_in(leaf.view_of())?
+    o.leaf = move leaf
+    x.shared >= want.len || o.key.view_of().starts_with(want)
+}
+
+priv fn Origin.pass_in(mut o: Origin, b: [u8]) -> Entry fails { Error } {
+    let .Some(x) = entry_at(b, o.at) else { fail torn() }
+    if x.shared > o.key.len() { fail torn() }
+    o.key.truncate(x.shared)
+    o.key.push_bytes(b[x.rest..x.end])
+    o.at = x.end
+    x
+}
+
+priv fn torn() -> Error { Error.Corrupt { at: 0, why: "a block of an index can't be read" } }
+
+/// Goes to the first key of the next leaf, if that can start with `want`.
+priv fn Origin.over(mut o: Origin, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(h) = o.hi else { return false }
+    let b: [u8] = h
+    if !b.starts_with(want) { return false }
+    let lo = h.clone()
+    o.down(lo)?
+    o.skip(want)? && o.key.view_of().starts_with(want)
+}
+
+/// A leaf, and where to go on in it: `key` is the key before `at`, if there is one.
+priv struct Spotted { leaf: std.bytes.Bytes, at: u64, key: std.bytes.Bytes }
+
+/// Holds the leaf that `lo` is in, at a key before that one.
+priv fn Origin.down(mut o: Origin, lo: str) needs { std.sys.Fs } fails { Error } {
+    let (x, hi) = if o.w is .Some(w) { leaf_with(w, lo)? } else { return }
+    o.leaf = move x.leaf
+    o.at = x.at
+    o.key = move x.key
+    o.hi = move hi
+    o.held = false
+}
+
+/// The leaf of a run that `lo` is in, and what the next one begins with.
+priv fn leaf_with(w: RunWalk, lo: str) -> (Spotted, Option<str>) needs { std.sys.Fs } fails { Error } {
+    let l = w.root
+    let hi: Option<str> = .None
+    loop {
+        let (leaf, there): (Option<Spotted>, Found) = (.None, .Miss)
+        w.cache.with({ mut c => spot(mut c, l, lo, mut leaf, mut there) })
+        if move leaf is .Some(x) { return (move x, move hi) }
+        if there is .Miss {
+            let raw = read_for(w, l)?
+            let rest: Option<std.bytes.Bytes> = .Some(raw.clone())
+            w.cache.with({ mut c => let .Some(x) = std.mem.take(mut rest) else { return }; keep(mut c, l, move x) })
+            if raw.byte(0) == 0 { return (Spotted { leaf: move raw, at: 1, key: std.bytes.Bytes.new() }, move hi) }
+            there = look(raw.view_of(), lo, "")
+        }
+        let .Down { to, then } = move there else { fail bad_block(l) }
+        l = to
+        if then is .Some(_) { hi = move then }
+    }
+}
+
+/// Looks for `lo` in a block that is in the cache, as `look_up`, but leaves a leaf as it is.
+priv fn spot(mut c: Cache, l: Link, lo: str, mut leaf: Option<Spotted>, mut there: Found) {
+    let _ = c.slots.modify(l.at) { s =>
+        if s.hash != l.hash { return }
+        s.asks += 1
+        if s.asks == MARKED { let (marks, starts) = marks_of(s.raw.view_of()); s.marks = move marks; s.starts = move starts }
+        s.used = true
+        let i = lower(s.marks, lo)
+        let start = if i == 0 { 1 } else { s.starts[i - 1] }
+        if s.raw.byte(0) == 0 {
+            let key = std.bytes.Bytes.new()
+            if i > 0 { key.push_str(key_at(s.marks, i - 1)) }
+            leaf = .Some(Spotted { leaf: s.raw.clone(), at: start, key: move key })
+        } else if i == 0 { there = look(s.raw.view_of(), lo, "") } else { there = look_after(s.raw.view_of(), start, key_at(s.marks, i - 1), lo, "") }
+    }
+}
+
+/// Goes on in the leaf to the first key that isn't below `want`. False if it has none. As `look_after`, and `same` is what the last key has in common with `want`.
+priv fn Origin.skip(mut o: Origin, want: [u8]) -> bool fails { Error } {
+    let leaf = std.mem.take(mut o.leaf)
+    let there = o.skip_in(leaf.view_of(), want)?
+    o.leaf = move leaf
+    there
+}
+
+priv fn Origin.skip_in(mut o: Origin, b: [u8], want: [u8]) -> bool fails { Error } {
+    let same = std.bytes.common_prefix_len(o.key.view_of(), want)
+    if o.held && (same == want.len || (same < o.key.len() && o.key.byte(same) > want[same])) { return true }
+    let at = o.at
+    o.held = false
+    loop {
+        while b.len - at > 2 && (b[at] | b[at + 1]) < 128 {
+            let shared = b[at].to_u64()
+            if shared <= same && (shared == want.len || b[at + 2] >= want[shared]) { break }
+            at += 2 + b[at + 1].to_u64()
+            if at > b.len { fail torn() }
+        }
+        if at == b.len { o.at = at; o.key.clear(); return false }
+        let .Some(x) = entry_at(b, at) else { fail torn() }
+        at = x.end
+        if x.shared > same { continue }
+        let n = x.shared + std.bytes.common_prefix_len(b[x.rest..x.end], want[x.shared..want.len])
+        let size = x.shared + x.end - x.rest
+        if n < want.len && (n == size || b[x.rest + n - x.shared] < want[n]) { same = n; continue }
+        o.key.clear()
+        o.key.push_bytes(want[0..x.shared])
+        o.key.push_bytes(b[x.rest..x.end])
+        o.held = true
+        o.at = at
+        return true
+    }
+}
+
+// ---- Tables ----
+
+priv fn mixed_up(x: u64, y: u64) -> u64 { x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y ^ (y >> 32)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f) }
+
+/// How far a hash has to be shifted for a table for `n`, which has at least twice as many places.
+priv fn shift_for(n: u64) -> u64 { let x: u64 = 60; while x > 1 && (1u64 << (64 - x)) < 2 * n { x -= 1 }; x }
+
+priv fn Joiner.slot(j: Joiner, e: u64, v: u64) -> u64 { (match j.by { .Entity => mixed_up(e, 0), .Value => mixed_up(v, 0), .Both => mixed_up(e, v) }).wrapping_mul(0xff51_afd7_ed55_8ccd) >> j.shift }
+
+/// Makes the slots for the facts that are there.
+priv fn Joiner.fill(mut j: Joiner) {
+    j.shift = shift_for(j.e.len())
+    j.slots = Vec.filled(1u64 << (64 - j.shift), NOWHERE)
+    j.next = Vec.filled(j.e.len(), NOWHERE)
+    for i in 0..j.e.len() { let at = j.slot(j.e[i], j.v[i]); j.next[i] = j.slots[at]; j.slots[at] = i.to_u32() }
+}
+
+/// Finds rows from row `row` on, until there are `most`. `at` is the fact to go on with, or `NOWHERE` for the first of the next row. With `one` the first fact of each row is enough. False if all are done.
+priv fn Joiner.more(j: Joiner, n: u64, e: Vec<u64>, v: Vec<u64>, one: bool, most: u64, mut row: u64, mut at: u32, mut out: Matches) -> bool {
+    let (by_e, by_v) = (j.by != .Value, j.by != .Entity)
+    while row < n {
+        let (x, y): (u64, u64) = (if by_e { e[row] } else { 0 }, if by_v { v[row] } else { 0 })
+        if at == NOWHERE { at = j.slots[j.slot(x, y)] }
+        while at != NOWHERE {
+            let i = at.to_u64()
+            at = j.next[i]
+            if (by_e && j.e[i] != x) || (by_v && j.v[i] != y) { continue }
+            out.row.push(row)
+            if !by_e { out.e.push(j.e[i]) }
+            if !by_v { out.v.push(j.v[i]) }
+            if j.timed { out.t.push(j.t[i]) }
+            if one { at = NOWHERE; break }
+            if out.row.len() >= most && at != NOWHERE { return true }
+        }
+        row += 1
+        if out.row.len() >= most { return row < n }
+    }
+    false
+}
+
+priv fn different(k: u64) -> Different { Different { k, n: 0, rows: [], slots: Vec.filled(64, NOWHERE), shift: 58 } }
+
+/// The place of a row, and whether it is a new one.
+priv fn Different.place(mut d: Different, row: Vec<u64>) -> (u64, bool) {
+    let h: u64 = 0
+    for x in row { h = mixed_up(h, x) }
+    let mask = d.slots.len() - 1
+    let at = h.wrapping_mul(0xff51_afd7_ed55_8ccd) >> d.shift
+    while d.slots[at] != NOWHERE {
+        let i = d.slots[at].to_u64() * d.k
+        let same = true
+        for j in 0..d.k { if d.rows[i + j] != row[j] { same = false } }
+        if same { return (d.slots[at].to_u64(), false) }
+        at = (at + 1) & mask
+    }
+    let n = d.n
+    d.slots[at] = n.to_u32()
+    d.n += 1
+    for x in row { d.rows.push(x) }
+    if 2 * (n + 1) > d.slots.len() { d.grow() }
+    (n, true)
+}
+
+priv fn Different.grow(mut d: Different) {
+    let (n, size) = (d.n, 4 * d.slots.len())
+    d.shift -= 2
+    d.slots = Vec.filled(size, NOWHERE)
+    for i in 0..n {
+        let h: u64 = 0
+        for j in 0..d.k { h = mixed_up(h, d.rows[i * d.k + j]) }
+        let at = h.wrapping_mul(0xff51_afd7_ed55_8ccd) >> d.shift
+        while d.slots[at] != NOWHERE { at = (at + 1) & (size - 1) }
+        d.slots[at] = i.to_u32()
+    }
+}
+
+// ---- Steps ----
+
+/// Whether `cl` can go for many rows at once, if `known` are the variables that have a value.
+priv fn suits(dbs: Vec<view State>, kinds: Vec<Option<Kind>>, cl: Clause, known: Vec<bool>) -> bool {
+    match cl.step {
+        .Fact { src, e, attr, v, t, op, .. } => {
+            let .Some(a) = attr else { return false }
+            let s: view State = dbs[src]
+            // What a session and a part are asked for is told one by one.
+            if cl.never || !cl.plain || !(op is .Any) || s.history || s.of is .Rows { .. } || is_told(s) { return false }
+            if t is .Const { .. } || (t is .Var { i } && (known[i] || t == e || t == v)) || (e is .Var { i } && e == v && !known[i]) { return false }
+            let fits = !(v is .Var { i } && kinds[i] != .Some(s.attrs[a].kind)) && !(e is .Var { i } && kinds[i] != .Some(.Ref)) && !(t is .Var { i } && kinds[i] != .Some(.Int))
+            fits && !(e is .Const { c } && !(c is .Ref { .. })) && !(v is .Const { c } && ty_of(c) != (.Is { k: s.attrs[a].kind }))
+        },
+        .Fn { name, sub, args, out: .Test, .. } => sub == 0 && ["=", "!=", "<", "<=", ">", ">="].any({ x => x == name }) && args.all({ a => if a is .Var { i } { known[i] } else { true } }),
+        _ => false,
+    }
+}
+
+/// Whether the rows go on from step `at` as columns. That has to be worth it, and nothing that is left can end the query with an error: which one it is depends on the order of the rows.
+priv fn goes_by_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, rows: Vec<Vec<Cell>>, m: Meter) -> bool needs { std.sys.Fs } fails { Error } {
+    let first = at == 0 && rows.len() == 1
+    if first && m.many > 1 && !(b.clauses[order[0]].step is .Fact { e: .Var { i }, .. } && rows[0][i] is .Nil || b.clauses[order[0]].step is .Fact { e: .Any, .. }) { return false }
+    if (rows.len() < m.many && !first) || m.many == std.u64.MAX || (at == 0 && e.piece is .Some(_)) { return false }
+    let cl: view Clause = b.clauses[order[at]]
+    let .Fact { src, e: who, attr: .Some(a), v, .. } = cl.step else { return false }
+    let known: Vec<bool> = rows[0].map { c => !(c is .Nil) }
+    if first && m.many > 1 {
+        // One row is worth it only if it finds many.
+        if has_value(known, who) || !cl.plain || dbs[src].of is .Rows { .. } { return false }
+        let c = value_in(rows[0], v)
+        let n: u64 = if c is .Nil { facts_with(mut e, p, dbs[src], src, a)? } else { p.sizes.lookup((src, false, of_attr(a, c.value()))) ?? 0 }
+        if n < m.many.saturating_mul(4) { return false }
+    }
+    let calls = false
+    for c in order.view_of()[at..order.len()] { if can_fail(p.rules, b.clauses[c]) { return false }; if b.clauses[c].step is .Call { .. } { calls = true } }
+    // In which order such a rule is asked can count for the budget.
+    if calls && (p.rules.any { r => r.bodies.any { x => x.clauses.any { c => if c.step is .Call { rule, .. } { p.rules[rule].bodies.any { y => y.clauses.any { d => if d.step is .Call { rule: again, .. } { again == rule } else { false } } } } else { false } } } }) { return false }
+    if e.batch.live.is_empty() {
+        for i in 0..order.len() {
+            let after: Vec<bool> = Vec.filled(b.vars.len(), false)
+            for h in b.head { after[h] = true }
+            for c in order.view_of()[i + 1..order.len()] { for needs in [false, true] { for x in clause_vars(b.clauses[c].step, needs) { after[x] = true } } }
+            e.batch.live.push(after)
+        }
+        e.batch.seen = Vec.filled(order.len(), 0u64)
+        e.batch.kinds = b.tys.map { t => if t is .Is { k } { .Some(k) } else { .None } }
+    }
+    // All rows have a value in the same places, and each variable has only one kind.
+    for i in 0..known.len() {
+        if !known[i] || !(e.batch.live[at][i] || clause_vars(cl.step, false).contains(i)) { continue }
+        let k = rows[0][i].kind()
+        if k is .None || (e.batch.kinds[i] is .Some(_) && e.batch.kinds[i] != k) || rows.any({ r => r[i].kind() != k }) { return false }
+        e.batch.kinds[i] = k
+    }
+    suits(dbs, e.batch.kinds, cl, known)
+}
+
+/// About how many facts `a` has.
+priv fn facts_with(mut e: Engine, p: Program, s: State, src: u64, a: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if e.batch.sizes.lookup((src, a)) is .Some(n) { return n }
+    let n = p.sizes.lookup((src, false, of_attr(a, .None))) ?? about(s, of_attr(a, .None))?.0
+    e.batch.sizes.insert((src, a), n)
+    n
+}
+
+/// Takes `rows` from step `at` to the end.
+priv fn run_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, move rows: Vec<Vec<Cell>>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
+    m.columns += 1
+    e.batch.depth += 1
+    let was = std.mem.take(mut e.batch.wait)
+    let most = m.batch.saturating_mul(SORTED)
+    let asks = clause_vars(b.clauses[order[at]].step, false)
+    let from: u64 = 0
+    while from < rows.len() {
+        let to = std.num.min(from.saturating_add(most), rows.len())
+        let c = Cols { n: to - from, vars: Vec.filled(b.vars.len(), []), times: [] }
+        for i in 0..b.vars.len() {
+            if rows[0][i] is .Nil || !(e.batch.live[at][i] || asks.contains(i)) { continue }
+            for r in from..to { c.vars[i].push(number_for(mut e.batch.values, rows[r][i])) }
+        }
+        from = to
+        walk_columns(mut e, p, dbs, b, order, at, move c, true, mut m)?
+        if e.batch.depth == 1 { forget_values(mut e, m.kept) }
+    }
+    e.batch.depth -= 1
+    let rest = std.mem.replace(mut e.batch.wait, move was)
+    if rest is .Some((i, c)) { let all = to_rows(e, b, c); run_rows(mut e, p, dbs, 0, 0, i, move all, mut m)? }
+}
+
+/// A query needn't remember all texts that it ever saw. The tables go too, since they may have places of them.
+priv fn forget_values(mut e: Engine, kept: u64) {
+    if e.batch.values.len() <= kept || e.batch.wait is .Some(_) { return }
+    e.batch.values = Map.new()
+    e.batch.tables.clear()
+    e.batch.keys = different(0)
+    e.batch.groups.clear()
+}
+
+priv fn to_rows(e: Engine, b: Body, c: Cols) -> Vec<Vec<Cell>> {
+    let out: Vec<Vec<Cell>> = Vec.filled(c.n, Vec.filled(b.vars.len(), Cell.Nil))
+    for i in 0..c.vars.len() { if e.batch.kinds[i] is .Some(k) { for r in 0..c.vars[i].len() { out[r][i] = cell_for(e.batch.values, k, c.vars[i][r]) } } }
+    out
+}
+
+priv fn weight_of(c: Cols) -> u64 { if c.times.is_empty() { return c.n }; let n: u64 = 0; for x in c.times { n = n.saturating_add(x) }; n }
+
+/// Takes `c` from step `at` to the end. `top`: nobody else has places of `values` now.
+priv fn walk_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, from: u64, move c: Cols, top: bool, mut m: Meter) needs { std.sys.Fs } fails { Error } {
+    let at = from
+    loop {
+        if c.n == 0 { return }
+        if at == order.len() { land_columns(mut e, p, b, c, mut m)?; return }
+        let cl: view Clause = b.clauses[order[at]]
+        let known: Vec<bool> = c.vars.map { x => !x.is_empty() }
+        if !suits(dbs, e.batch.kinds, cl, known) { hand_over(mut e, p, dbs, b, order, at, move c, mut m)?; return }
+        if cl.step is .Fact { .. } { join_facts(mut e, p, dbs, b, order, at, move c, top && at == from, mut m)?; return }
+        c = sift(e, p, dbs, b, cl, c)?
+        spend(mut m, weight_of(c))?
+        at += 1
+    }
+}
+
+/// Lets `run_rows` go on with these rows. A call needs all of them at once, as there.
+priv fn hand_over(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, move c: Cols, mut m: Meter) needs { std.sys.Fs } fails { Error } {
+    if !(order.view_of()[at..order.len()].any { x => b.clauses[x].step is .Call { .. } }) { let rows = to_rows(e, b, c); run_rows(mut e, p, dbs, 0, 0, at, move rows, mut m)?; return }
+    let all = std.mem.take(mut e.batch.wait) ?? (at, Cols { n: 0, vars: Vec.filled(c.vars.len(), []), times: [] })
+    all.1.n += c.n
+    for i in 0..c.vars.len() { all.1.vars[i].append_copy(c.vars[i]) }
+    e.batch.wait = .Some(move all)
+}
+
+/// The rows of `c` that a comparison leaves.
+priv fn sift(e: Engine, p: Program, dbs: Vec<view State>, b: Body, cl: Clause, c: Cols) -> Cols needs { std.sys.Fs } fails { Error } {
+    let .Fn { name, src, attrs, args, .. } = cl.step else { return c.clone() }
+    let keep: Vec<u64> = []
+    let whole = args.len() == 2 && args.all({ a => if a is .Var { i } { e.batch.kinds[i] == .Some(.Int) } else { a is .Const { c: .Int { .. } } } })
+    if whole {
+        let ends: Vec<Vec<u64>> = args.map { a => if a is .Const { c: .Int { n } } { [n.to_u64()] } else { [] } }
+        let col: Vec<u64> = args.map { a => if a is .Var { i } { i } else { 0 } }
+        let (x, y): ([u64], [u64]) = (if ends[0].is_empty() { c.vars[col[0]] } else { ends[0] }, if ends[1].is_empty() { c.vars[col[1]] } else { ends[1] })
+        let (dx, dy): (u64, u64) = (if ends[0].is_empty() { 1 } else { 0 }, if ends[1].is_empty() { 1 } else { 0 })
+        let what: u64 = match name { "<" => 0, "<=" => 1, ">" => 2, ">=" => 3, "=" => 4, _ => 5 }
+        for r in 0..c.n {
+            let (k, l) = (x[r * dx].to_i64(), y[r * dy].to_i64())
+            if match what { 0 => k < l, 1 => k <= l, 2 => k > l, 3 => k >= l, 4 => k == l, _ => k != l } { keep.push(r) }
+        }
+    } else {
+        for r in 0..c.n {
+            let xs: Vec<Cell> = []
+            for a in args { xs.push(match a { .Var { i } => cell_for(e.batch.values, e.batch.kinds[i] ?? .Int, c.vars[i][r]), .Const { c: x } => x.clone(), .Any => .Nil }) }
+            if apply_fn(dbs, name, src, attrs, xs, cl.line)? == (.Bool { b: true }) { keep.push(r) }
+        }
+    }
+    Cols { n: keep.len(), vars: c.vars.map { x => if x.is_empty() { [] } else { [x[r] for r in keep] } }, times: if c.times.is_empty() { [] } else { [c.times[r] for r in keep] } }
+}
+
+/// The table for a step to which `n` more rows come, if reading all facts of its attribute is cheaper than to look up each. It stays for the next ones.
+priv fn joiner_for(mut e: Engine, p: Program, dbs: Vec<view State>, at: u64, src: u64, a: u64, by: By, timed: bool, n: u64, m: Meter) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    for i in 0..e.batch.tables.len() { let j: view Joiner = e.batch.tables[i]; if j.src == src && j.a == a && j.by == by && j.timed == timed { return if j.whole { .Some(i) } else { .None } } }
+    e.batch.seen[at] += n
+    let facts = facts_with(mut e, p, dbs[src], src, a)?
+    let left = m.tabled
+    for j in e.batch.tables { left -= j.e.len() }
+    if facts > left || e.batch.seen[at].saturating_mul(CHEAPER) < facts { return .None }
+    let j = Joiner { src, a, by, timed, whole: true, e: [], v: [], t: [], next: [], slots: [], shift: 0 }
+    let out = nothing_found()
+    // Of what is no number only a few different ones can be kept.
+    let most = e.batch.values.len() + m.kept / 2
+    // A block that only this reads can be damaged, or have moved. Then the rows are looked up, as if nothing had been tried.
+    try {
+        let w = sweep(dbs[src], a, .None)?
+        while w.more(mut e.batch.values, timed, out.e.len() + 4096, mut out)? { if out.e.len() > left || e.batch.values.len() > most { j.whole = false; break } }
+    } catch { _ => { j.whole = false } }
+    if out.e.len() > left { j.whole = false }
+    if j.whole {
+        j.e = std.mem.take(mut out.e)
+        j.v = std.mem.take(mut out.v)
+        j.t = std.mem.take(mut out.t)
+        j.fill()
+    }
+    let whole = j.whole
+    e.batch.tables.push(move j)
+    if whole { .Some(e.batch.tables.len() - 1) } else { .None }
+}
+
+/// The column of `t`, or the same constant in each row, or nothing.
+priv fn column_of(mut e: Engine, c: Cols, t: Term) -> Vec<u64> {
+    match t { .Any => [], .Var { i } => c.vars[i].clone(), .Const { c: x } => Vec.filled(c.n, number_for(mut e.batch.values, x)) }
+}
+
+/// Takes `c` through step `at`, which finds facts, and what it makes to the end, some at a time.
+priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, move c: Cols, top: bool, mut m: Meter) needs { std.sys.Fs } fails { Error } {
+    let .Fact { src, e: who, attr: .Some(a), v: what, t: when, .. } = b.clauses[order[at]].step else { return }
+    let s: view State = dbs[src]
+    let (es, vs) = (column_of(mut e, c, who), column_of(mut e, c, what))
+    let timed = when is .Var { .. }
+    let most = m.batch.saturating_mul(SORTED)
+    // One match is enough if it adds nothing.
+    let one = !timed && !(who is .Var { .. } && es.is_empty()) && !(what is .Var { .. } && vs.is_empty())
+    let out = nothing_found()
+    if es.is_empty() && vs.is_empty() {
+        let later = order.view_of()[at + 1..order.len()]
+        for r in 0..c.n {
+            let row: Vec<Cell> = Vec.filled(b.vars.len(), Cell.Nil)
+            for i in 0..row.len() { if !c.vars[i].is_empty() && e.batch.kinds[i] is .Some(k) { row[i] = cell_for(e.batch.values, k, c.vars[i][r]) } }
+            let w = sweep(s, a, if m.whole { .None } else { bounds_of(p.rules, dbs, b, b.clauses[order[at]], later, row) })?
+            loop {
+                let more = w.more(mut e.batch.values, timed, if one { 1 } else { most }, mut out)?
+                out.row = Vec.filled(out.e.len(), r)
+                hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?
+                if !more || one { break }
+                if top && e.batch.depth == 1 && e.batch.values.len() > m.kept && e.batch.wait is .None { renew(mut e, b, mut c); w.r.news = true }
+            }
+        }
+        return
+    }
+    let by: By = if es.is_empty() { .Value } else if vs.is_empty() { .Entity } else { .Both }
+    if joiner_for(mut e, p, dbs, at, src, a, by, timed, c.n, m)? is .Some(i) {
+        let (row, next): (u64, u32) = (0, NOWHERE)
+        loop {
+            let more = e.batch.tables[i].more(c.n, es, vs, one, most, mut row, mut next, mut out)
+            hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?
+            if !more { return }
+        }
+    }
+    let kind = s.attrs[a].kind
+    let f = finder(s, by != .Value, by == .Both)
+    // In the order of the keys, and those that ask for the same together.
+    let turn: Vec<u64> = Vec.from_fn(c.n, { i => i })
+    let keys: view Vec<u64> = if by == .Value { vs } else { es }
+    let sorted = true
+    for i in 1..c.n { if keys[i] < keys[i - 1] { sorted = false; break } }
+    if !sorted || by == .Both { turn.sort_by { x, y => if keys[x] != keys[y] { std.Ord.cmp(keys[x], keys[y]) } else if by == .Both { std.Ord.cmp(vs[x], vs[y]) } else { .Equal } } }
+    let from: u64 = 0
+    while from < c.n {
+        let r = turn[from]
+        let to = from + 1
+        while to < c.n && keys[turn[to]] == keys[r] && (by != .Both || vs[turn[to]] == vs[r]) { to += 1 }
+        f.want.clear()
+        if by != .Value { push_number(mut f.want, es[r]) }
+        push_number(mut f.want, a)
+        if by != .Entity && cell_for(e.batch.values, kind, vs[r]).value() is .Some(x) { push_value(mut f.want, x) }
+        f.begin()
+        while f.next(if by == .Value { 0 } else { es[r] }, mut e.batch.values)? is .Some((x, t)) {
+            for i in from..to {
+                out.row.push(turn[i])
+                if by == .Value { out.e.push(x) } else if by == .Entity { out.v.push(x) }
+                if timed { out.t.push(t) }
+            }
+            if out.row.len() >= most { hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?; if top && e.batch.depth == 1 && e.batch.values.len() > m.kept && e.batch.wait is .None && is_number_itself(kind) { renew(mut e, b, mut c) } }
+            if one { break }
+        }
+        from = to
+    }
+    hand_on(mut e, p, dbs, b, order, at, c, mut out, mut m)?
+}
+
+/// Forgets all values but those that `c` has.
+priv fn renew(mut e: Engine, b: Body, mut c: Cols) {
+    let old = std.mem.take(mut e.batch.values)
+    e.batch.tables.clear()
+    e.batch.keys = different(0)
+    e.batch.groups.clear()
+    for i in 0..c.vars.len() {
+        let .Some(k) = e.batch.kinds[i] else { continue }
+        if !is_number_itself(k) { for r in 0..c.vars[i].len() { c.vars[i][r] = place_of_value(mut e.batch.values, old.keys_view()[c.vars[i][r]]) } }
+    }
+}
+
+/// Makes rows of what step `at` found for those of `c`, and takes them to the end. `out` is empty then.
+priv fn hand_on(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, order: Vec<u64>, at: u64, c: Cols, mut out: Matches, mut m: Meter) needs { std.sys.Fs } fails { Error } {
+    if out.row.is_empty() { return }
+    let .Fact { e: who, v: what, t: when, .. } = b.clauses[order[at]].step else { return }
+    if at == 0 { m.read += out.row.len() }
+    let next = Cols { n: out.row.len(), vars: Vec.filled(b.vars.len(), []), times: if c.times.is_empty() { [] } else { [c.times[r] for r in out.row] } }
+    if !e.free { spend(mut m, weight_of(next))? }
+    let live: view Vec<bool> = e.batch.live[at]
+    for i in 0..next.vars.len() { if live[i] && !c.vars[i].is_empty() { next.vars[i] = [c.vars[i][r] for r in out.row] } }
+    if who is .Var { i } && live[i] && c.vars[i].is_empty() { next.vars[i] = std.mem.take(mut out.e) }
+    if what is .Var { i } && live[i] && c.vars[i].is_empty() { next.vars[i] = std.mem.take(mut out.v) }
+    if when is .Var { i } && live[i] { next.vars[i] = std.mem.take(mut out.t) }
+    out.row.clear()
+    out.e.clear()
+    out.v.clear()
+    out.t.clear()
+    walk_columns(mut e, p, dbs, b, order, at + 1, move next, false, mut m)?
+}
+
+/// Keeps the rows of `c`, as `land_row`.
+priv fn land_columns(mut e: Engine, p: Program, b: Body, c: Cols, mut m: Meter) fails { Error } {
+    let adds = e.keep == .Groups && p.elems.all({ x => match x { .Agg { name: "count", .. } => true, .Agg { name, col, .. } => (name == "sum" || name == "avg") && b.tys[b.head[col]] == (.Is { k: .Int }), _ => true } })
+    let row: Vec<Cell> = Vec.filled(b.vars.len(), Cell.Nil)
+    let kinds: Vec<Kind> = e.batch.kinds.map { k => k ?? .Int }
+    if !adds {
+        for r in 0..c.n {
+            for h in b.head { row[h] = cell_for(e.batch.values, kinds[h], c.vars[h][r]) }
+            let _ = land_row(mut e, p, b, 0, row, mut m)?
+        }
+        return
+    }
+    if e.batch.groups.is_empty() { e.batch.keys = different(e.by.len()) }
+    let by = e.by.clone()
+    let key: Vec<u64> = []
+    for r in 0..c.n {
+        key.clear()
+        for i in by { key.push(c.vars[i][r]) }
+        let (place, fresh) = e.batch.keys.place(key)
+        if fresh {
+            let had = e.groups.len()
+            let n = group_with(mut e, by.map { i => cell_for(e.batch.values, kinds[i], c.vars[i][r]) }, p, b)
+            if e.groups.len() > had { spend(mut m, 1)? }
+            e.batch.groups.push(n)
+        }
+        let g = e.batch.groups[place]
+        let i = g * (e.tallies.len() / e.groups.len())
+        for x in p.elems {
+            let .Agg { col, .. } = x else { continue }
+            match e.tallies[i] { .Sum { i: s } => add_digits(mut e.sums[s], c.vars[b.head[col]][r].to_i64(), 0), .Count { n } => { e.tallies[i] = .Count { n: n + 1 } }, _ => () }
+            i += 1
+        }
+    }
+}

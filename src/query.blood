@@ -167,6 +167,8 @@ priv struct Program {
     max_rows: u64,
     /// How the first rows can be found without the others, if they can.
     ahead: Option<Ahead>,
+    /// What the planner found: see `Planner.size`.
+    sizes: Map<(u64, bool, str), u64>,
 }
 
 // ---- Compiling: names and kinds ----
@@ -270,7 +272,7 @@ priv fn attr_of(s: State, f: Form, line: u64) -> u64 fails { Error } {
 
 priv fn kind_word(k: Kind) -> str { match k { .Int => "a whole number", .Text => "a text", .Bool => "true or false", .Ref => "an entity", .Decimal => "a decimal", .Instant => "an instant", .Uuid => "a uuid", .Bytes => "bytes" } }
 
-priv fn Cell.kind(c: Cell) -> Option<Kind> {
+fn Cell.kind(c: Cell) -> Option<Kind> {
     match c { .Int { .. } => .Some(.Int), .Text { .. } => .Some(.Text), .Bool { .. } => .Some(.Bool), .Ref { .. } => .Some(.Ref), .Decimal { .. } => .Some(.Decimal), .Instant { .. } => .Some(.Instant), .Uuid { .. } => .Some(.Uuid), .Bytes { .. } => .Some(.Bytes), _ => .None }
 }
 
@@ -1636,7 +1638,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
     for i in 0..keys.len() { if keys.slice(0, i).contains(keys[i]) { fail bad(line, "two parts have the name ${keys[i]}") } }
     let once = comes_once(dbs, c.rules[0].bodies[0], p.plans[0].orders[0], n_in)
     Program {
-        once, ahead: p.ahead, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
+        once, ahead: p.ahead, sizes: move p.sizes, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
         offset, limit,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
@@ -1671,12 +1673,12 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// some of its places, the rows by what they have there. `batch` is how many rows go through the steps at a time.
 /// `back` is what was given back: see `Engine.share`.
 /// `fns` are the functions that were given. Blood 0.0.23 refuses a function that has a closure in a loop and gives a `Meter` on
-/// after it, since a `Func` could be that closure. So `Engine.run` and `match_rows` have none.
+/// after it, since a `Func` could be that closure. So `run_rows` and `match_rows` have none.
 /// `ways` is for tests: how often groups were counted while the rows were read, rows kept that can't come twice, and a
 /// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
 /// And `ahead`: how often the first rows were found without the others, and how often that was given up. `read` is how many facts the first step found, and with
-/// `whole` it reads all of them.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2] }
+/// `whole` it reads all of them. From `many` rows on they go as columns, never if that is the highest number, and `columns` is how often they did: see batch.blood.
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0 }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -1727,6 +1729,7 @@ priv struct Engine {
     cols: Vec<u64>,
     /// The keys that the first clause of the query itself reads, if that goes piece by piece: see `Ahead`.
     piece: Option<(str, str)>,
+    batch: Batch,
 }
 
 /// How the rows of the query itself are kept.
@@ -1951,7 +1954,7 @@ priv fn Engine.holds(mut e: Engine, p: Program, dbs: Vec<view State>, goal: Goal
 priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
     while e.jobs.try_pop() is .Some(job) {
         match job {
-            .Start { table, turn, body, row } => if turn == e.tables[table].turn { e.run(p, dbs, table, body, 0, [row], mut m)? },
+            .Start { table, turn, body, row } => if turn == e.tables[table].turn { run_rows(mut e, p, dbs, table, body, 0, [row], mut m)? },
             .Feed { waiter } => {
                 let w: view Waiter = e.waiters[waiter]
                 let (table, body, at) = (w.table, w.body, w.at)
@@ -1974,14 +1977,14 @@ priv fn Engine.drain(mut e: Engine, p: Program, dbs: Vec<view State>, mut m: Met
                     } }
                 }
                 e.waiters[waiter].read = n
-                e.run(p, dbs, table, body, at + 1, rows, mut m)?
+                run_rows(mut e, p, dbs, table, body, at + 1, rows, mut m)?
             },
         }
     }
 }
 
 /// Takes `rows` through the steps of a body from step `at`, up to the next call of a rule or the end.
-priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, from: u64, move rows: Vec<Vec<Cell>>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
+priv fn run_rows(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, body: u64, from: u64, move rows: Vec<Vec<Cell>>, mut m: Meter) needs { std.sys.Fs } fails { Error } {
     let plan: view Plan = p.plans[e.tables[table].plan]
     let b: view Body = p.rules[plan.rule].bodies[body]
     let order: view Vec<u64> = plan.orders[body]
@@ -1989,6 +1992,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
     let grew = false
     for at in from..order.len() {
         if rows.is_empty() { return }
+        if table == 0 && goes_by_columns(mut e, p, dbs, b, order, at, rows, m)? { run_columns(mut e, p, dbs, b, order, at, move rows, mut m)?; return }
         let cl: view Clause = b.clauses[order[at]]
         let next: Vec<Vec<Cell>> = []
         // Some rows can go through all that is left before the others are read, so that few are in memory. Not if one
@@ -2001,7 +2005,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
             .Time { src, t, at: when } => for r in rows { let n = next.len(); match_times(dbs[src], t, when, r, mut next)?; spend(mut m, next.len() - n + 1)? },
             .Row { src, .. } => for r in rows {
                 match_rows(dbs[src], cl.step, r, mut m, mut next)?
-                if flows && next.len() >= m.batch { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+                if flows && next.len() >= m.batch { run_rows(mut e, p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
             },
             .Fn { name, sub, args, out, .. } => {
                 let known: Map<Vec<Cell>, Cell> = Map.new()
@@ -2077,7 +2081,7 @@ priv fn Engine.run(mut e: Engine, p: Program, dbs: Vec<view State>, table: u64, 
         } }
         rows = move next
     }
-    for r in rows { if e.land(p, b, table, r, mut m)? { grew = true } }
+    for r in rows { if land_row(mut e, p, b, table, r, mut m)? { grew = true } }
     if grew { for w in e.tables[table].waiting.clone() { e.jobs.push(.Feed { waiter: w }) } }
 }
 
@@ -2113,9 +2117,9 @@ priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table:
     match_facts(dbs[src], step, b.clauses[order[at]].line, r, keys) { x =>
         if first { m.read += 1 }
         spend(mut m, costs)?
-        if at + 1 == order.len() { if e.land(p, b, table, x, mut m)? { grew = true }; return }
+        if at + 1 == order.len() { if land_row(mut e, p, b, table, x, mut m)? { grew = true }; return }
         next.push(x.clone())
-        if flows && next.len() >= most { e.run(p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
+        if flows && next.len() >= most { run_rows(mut e, p, dbs, table, body, at + 1, std.mem.take(mut next), mut m)? }
     }?
     grew
 }
@@ -2123,7 +2127,7 @@ priv fn Engine.run_facts(mut e: Engine, p: Program, dbs: Vec<view State>, table:
 priv fn col_of(x: Elem) -> u64 { match x { .Var { col } => col, .Agg { col, .. } => col, .Pull { col, .. } => col } }
 
 /// Keeps what a body found. True if it is a new answer of a table.
-priv fn Engine.land(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cell>, mut m: Meter) -> bool fails { Error } {
+priv fn land_row(mut e: Engine, p: Program, b: Body, table: u64, row: Vec<Cell>, mut m: Meter) -> bool fails { Error } {
     if table == 0 && e.keep == .Groups { e.count(p, b, row, mut m)?; return false }
     let answer: Vec<Cell> = b.head.map { i => row[i].clone() }
     // The row may be of a goal that the table went on to.
@@ -2176,29 +2180,35 @@ priv fn Engine.count_facts(mut e: Engine, p: Program, dbs: Vec<view State>, row:
     true
 }
 
+/// The place of the group with `key`, which is made if it isn't there.
+priv fn group_with(mut e: Engine, key: Vec<Cell>, p: Program, b: Body) -> u64 {
+    // Rows of one group often come together.
+    let at = e.last
+    if at >= e.groups.len() || e.groups.keys_view()[at] != key { at = e.groups.index_of_opt(key) ?? e.groups.len() }
+    e.last = at
+    if at < e.groups.len() { return at }
+    for x in p.elems {
+        let .Agg { name, n, col } = x else { continue }
+        e.tallies.push(match tally_for(name, n, b.tys[b.head[col]], true) {
+            .Some(.Sum { .. }) => { e.sums.push(no_sum()); .Sum { i: e.sums.len() - 1 } },
+            .Some(.Seen { .. }) => { e.sets.push(Set.new()); .Seen { i: e.sets.len() - 1 } },
+            .Some(.Best { .. }) => .Best { c: .Nil },
+            _ => .Count { n: 0 },
+        })
+    }
+    let _ = e.groups.put(key.clone(), ())
+    at
+}
+
 /// Adds a row to its group. It counts for the budget if a group or a value of `Seen` is new, so never more than a set of rows.
 priv fn Engine.count(mut e: Engine, p: Program, b: Body, row: Vec<Cell>, mut m: Meter) fails { Error } {
     let key = std.mem.take(mut e.key)
     key.clear()
     for i in e.by { key.push(row[i].clone()) }
-    // Rows of one group often come together.
-    let at = e.last
-    if at >= e.groups.len() || e.groups.keys_view()[at] != key { at = e.groups.index_of_opt(key) ?? e.groups.len() }
-    let fresh = at == e.groups.len()
-    if fresh {
-        for x in p.elems {
-            let .Agg { name, n, col } = x else { continue }
-            e.tallies.push(match tally_for(name, n, b.tys[b.head[col]], true) {
-                .Some(.Sum { .. }) => { e.sums.push(no_sum()); .Sum { i: e.sums.len() - 1 } },
-                .Some(.Seen { .. }) => { e.sets.push(Set.new()); .Seen { i: e.sets.len() - 1 } },
-                .Some(.Best { .. }) => .Best { c: .Nil },
-                _ => .Count { n: 0 },
-            })
-        }
-        let _ = e.groups.put(key.clone(), ())
-    }
+    let had = e.groups.len()
+    let at = group_with(mut e, key, p, b)
+    let fresh = e.groups.len() > had
     e.key = move key
-    e.last = at
     let i = at * (e.tallies.len() / e.groups.len())
     for x in p.elems {
         let .Agg { name, col, .. } = x else { continue }
@@ -2497,12 +2507,15 @@ priv fn no_sum() -> Sum64 { Sum64 { n: 0, decimal: false, parts: [] } }
 
 priv fn add_to(mut s: Sum64, name: str, x: Cell) fails { Error } {
     let .Decimal { d } = as_decimal(x) else { fail bad(0, "($name) takes numbers, and got $x") }
-    let i = d.scale()
+    if x is .Decimal { .. } { s.decimal = true }
+    add_digits(mut s, d.digits, d.scale())
+}
+
+priv fn add_digits(mut s: Sum64, digits: i64, i: u64) {
     while s.parts.len() <= i { s.parts.push((0, big(0))) }
     s.n += 1
-    if x is .Decimal { .. } { s.decimal = true }
     let had = s.parts[i].0
-    s.parts[i].0 = try { had.checked_add(d.digits)? } catch { std.Overflow { .. } => { s.parts[i].1 = s.parts[i].1.add(big(had)); d.digits } }
+    s.parts[i].0 = try { had.checked_add(digits)? } catch { std.Overflow { .. } => { s.parts[i].1 = s.parts[i].1.add(big(had)); digits } }
 }
 
 /// A decimal if one of the numbers is.
@@ -2610,7 +2623,7 @@ priv fn Engine.run_ahead(mut e: Engine, p: Program, dbs: Vec<view State>, x: Ahe
     while lo < hi {
         let part = piece_of(s, a, lo, hi, x.down, n)?
         e.piece = .Some(part.clone())
-        e.run(p, dbs, 0, 0, 0, [row.clone()], mut m)?
+        run_rows(mut e, p, dbs, 0, 0, 0, [row.clone()], mut m)?
         e.drain(p, dbs, mut m)?
         let got = match e.keep { .Groups => e.groups.len(), .Once => e.once.len(), .Table => e.tables[0].rows.len() }
         if got >= need { return true }
@@ -2622,7 +2635,7 @@ priv fn Engine.run_ahead(mut e: Engine, p: Program, dbs: Vec<view State>, x: Ahe
 }
 
 priv fn new_engine(p: Program, main: Body, keep: Keep, free: bool, most: u64, cols: Vec<u64>) -> Engine {
-    Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols], piece: .None }
+    Engine { first: Vec.filled(p.plans.len(), .None), tables: [Table { plan: 0, args: [], wants: [], alone: false, reached: Set.new(), turn: 0, mark: 0, rows: Set.new(), waiting: [] }], waiters: [], jobs: [], open: Map.new(), done: Map.new(), regexes: Map.new(), once: [], groups: Map.new(), tallies: [], sums: [], sets: [], keep, free, most, cols: cols.clone(), key: [], last: 0, by: [main.head[c] for c in cols], piece: .None, batch: no_batch() }
 }
 
 priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
@@ -2655,7 +2668,7 @@ priv fn run_program(p: Program, dbs: Vec<view State>, inputs: Vec<Cell>, mut m: 
         // What it found comes again.
         if !done { e = new_engine(p, main, keep, free, most, cols); m.used = before }
     }
-    if !done && !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { e.run(p, dbs, 0, 0, 0, rows, mut m)? }
+    if !done && !(counts && once && rows.len() == 1 && e.count_facts(p, dbs, rows[0], mut m)?) { run_rows(mut e, p, dbs, 0, 0, 0, rows, mut m)? }
     e.drain(p, dbs, mut m)?
 
     let found: [Vec<Cell>] = if once { e.once.view_of() } else { e.tables[0].rows.items_view() }
