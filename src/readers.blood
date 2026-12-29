@@ -1,7 +1,7 @@
 /// Many can read a file, also while another program writes it. A reader takes no lock and waits for nobody.
 ///
 /// It shows the moment when it was opened, or was last given to `refresh`. The log and what a block says never change, but the space of a run that
-/// was merged gets other bytes later. Each block is checked when it is read, so a reader that is too old for that gets the error `Moved`, and never a
+/// was merged gets other bytes later, and so does what a file leaves behind that gets shorter. Each block is checked when it is read, so a reader that is too old for that gets the error `Moved`, and never a
 /// wrong answer. Then `refresh` it and ask again.
 namespace firn
 

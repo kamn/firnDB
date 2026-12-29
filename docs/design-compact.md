@@ -112,7 +112,7 @@ Each step is useful alone, and is checked before the next one begins.
 
 1. **Compressed blocks (done), and the table.** One format change, not two: neither is released without the other. *Stop if* a lookup from the cache gets slower, or the test file doesn't come below 8 MB once the gaps are gone.
 2. **`firn compact` and `db.compact`**, with `waste` and `at_most`.
-3. **`.Gradual`** as the default: the same step, after a save. *Look again at the default if* loading many facts gets more than 10% slower.
+3. **`.Gradual`** as the default: the same step, after a save. *Look again at the default if* loading many facts gets more than 10% slower. Tidying costs 3% there (9 million facts, 40.8 s and 39.8 without, side by side, once). The rest of the 15 to 20% is compression.
 4. **`.Punch`**, for who wants the steadiest saves. It depends on nothing above.
 
 How it is tested: the whole suite in all three modes; `crash.py`, with kills in the middle of moving, cutting and punching; readers and backups running while it tidies; damaged tables; the simulated disk with torn and lost writes; and the same questions, now and in the past, before and after.
