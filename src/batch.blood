@@ -40,7 +40,7 @@ priv struct Different { k: u64, n: u64, rows: Vec<u64>, slots: Vec<u32>, shift: 
 /// facts an attribute has, and `live` which variables are asked for after each step. `groups` are places in those of the engine. `wait` has the rows that a call needs all together.
 priv struct Batch { values: Map<Cell, ()>, kinds: Vec<Option<Kind>>, tables: Vec<Joiner>, seen: Vec<u64>, alike: Vec<bool>, sizes: Map<(u64, u64), u64>, live: Vec<Vec<bool>>, keys: Different, groups: Vec<u64>, wait: Option<(u64, Cols)>, depth: u64 }
 
-priv fn no_batch() -> Batch { Batch { values: Map.new(), kinds: [], tables: [], seen: [], alike: [], sizes: Map.new(), live: [], keys: different(0), groups: [], wait: .None, depth: 0 } }
+priv fn no_batch() -> Batch { Batch { values: Map.new(), kinds: [], tables: [], seen: [], alike: [], sizes: Map.new(), live: [], keys: Different { k: 0, n: 0, rows: [], slots: [], shift: 58 }, groups: [], wait: .None, depth: 0 } }
 
 // ---- Numbers for values ----
 
@@ -449,6 +449,11 @@ priv fn goes_by_columns(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body
     if (rows.len() < m.many && !first) || m.many == std.u64.MAX || (at == 0 && e.piece is .Some(_)) { return false }
     let cl: view Clause = b.clauses[order[at]]
     let .Fact { src, e: who, attr: .Some(a), v, .. } = cl.step else { return false }
+    if first && m.many > 1 {
+        // This is all that most small queries come to, so it copies nothing.
+        let given = match v { .Any => false, .Var { i } => !(rows[0][i] is .Nil), .Const { .. } => true }
+        if given && (dbs[src].attrs[a].unique || p.sizes.is_empty()) { return false }
+    }
     let known: Vec<bool> = rows[0].map { c => !(c is .Nil) }
     if first && m.many > 1 {
         // One row is worth it only if it finds many.
