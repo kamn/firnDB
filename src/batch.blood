@@ -655,7 +655,7 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
             let keys: Option<(str, str)> = if m.whole { .None } else { bounds_of(p.rules, dbs, b, b.clauses[order[at]], later, row) }
             // To read all of them once costs less than a column of them, so that comes with the second time.
             let kind: u64 = if is_number_itself(s.attrs[a].kind) { 0 } else { 1 }
-            if keys is .None && !one && hold(s, a, facts_with(mut e, p, s, src, a)? / CHEAPER[kind] / 2 + 1)? {
+            if keys is .None && !one && hold(s, a, facts_with(mut e, p, s, src, a)? / CHEAPER[kind] / 2 + 1, .None)? {
                 defer let_go(s, a)
                 let g = HowFar {}
                 loop {
@@ -679,7 +679,8 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
         return
     }
     let kind = s.attrs[a].kind
-    if hold(s, a, c.n)? {
+    let by: By = if es.is_empty() { .Value } else if vs.is_empty() { .Entity } else { .Both }
+    if hold(s, a, c.n, .Some(by))? {
         defer let_go(s, a)
         let .Facts { db } = s.of else { return }
         let (g, own) = (HowFar {}, if vs.is_empty() { [] } else { turn_back(db, a, kind, e.batch.values, vs) })
@@ -689,7 +690,6 @@ priv fn join_facts(mut e: Engine, p: Program, dbs: Vec<view State>, b: Body, ord
             if !more { return }
         }
     }
-    let by: By = if es.is_empty() { .Value } else if vs.is_empty() { .Entity } else { .Both }
     if joiner_for(mut e, p, dbs, at, src, a, by, timed, c.n, m)? is .Some(i) {
         let (row, next): (u64, u32) = (0, NOWHERE)
         loop {
@@ -899,7 +899,7 @@ priv fn head_of(b: Body, row: Vec<Cell>, t: Term) -> u64 {
 /// Finds the facts of `a` for each of `rows`, in the order of the keys. Rows with the same key share what it finds.
 priv fn find_all(mut e: Engine, s: State, a: u64, who: Term, what: Term, rows: Vec<Vec<Cell>>, one: bool) -> Memo needs { std.sys.Fs } fails { Error } {
     let (by_e, by_v) = (value_in(rows[0], who) is .Ref { .. }, !(value_in(rows[0], what) is .Nil))
-    if hold(s, a, rows.len())? {
+    if hold(s, a, rows.len(), .Some(if !by_e { By.Value } else if by_v { By.Both } else { By.Entity }))? {
         defer let_go(s, a)
         return recall_all(mut e, s, a, who, what, rows, one)
     }

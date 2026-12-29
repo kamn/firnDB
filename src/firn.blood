@@ -491,7 +491,8 @@ priv fn Db.settle(mut db: Db, tx: Tx, ended: Vec<Ended>, next: Mark) {
     db.at = tx.at
     let _ = db.tail.txs.insert(spot_key(Spot { t: tx.t, at: tx.at, from: db.mark.end, len: next.end - db.mark.end, hash: four(next.hash) }))
     db.mark = next.clone()
-    db.memory.with({ mut m => remember(mut m, tx) })
+    let many = db.schemas[db.schemas.len() - 1].attrs.map { a => a.many }
+    db.memory.with({ mut m => remember(mut m, tx, many) })
 }
 
 /// What is wrong with a schema by itself.
