@@ -50,6 +50,27 @@ fn change(mut db: firn.Db, e: u64) -> bool needs { std.sys.Clock, std.sys.Fs } f
 }
 ```
 
+## The same query many times
+
+```rust
+fn rename(mut db: firn.Db, names: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { firn.Error } {
+    let find = db.now().prepare("[:find ?u . :in $ ?n :where [?u :user/name ?n]]")?
+    for n in names {
+        let .Ref { e } = db.now().run(mut find, [.Text { s: n.clone() }])? else { continue }
+        let _ = db.transact([.Add { e, attr: "user/name", v: .Text { s: "$n (old)" } }])?
+    }
+}
+```
+
+`run` answers as `q` does, but the query is read and checked only once. That is worth it for small questions: one lookup takes
+4 microseconds in place of 11. Functions of your own go to `prepare`, as its second argument.
+
+- It holds nothing of a database, so there can be changes between two runs, and `as_of(t)`, `since(t)`, `history()` or another database can run it too.
+- If the schema, the kind of view or the rules in `%` are others than in the run before, it is checked and planned again.
+- Where the best order of the lines depends on how many facts there are, that is estimated for each run, so a rare value doesn't decide how a frequent one is looked up.
+- With `[:attribute value]` for an entity or a query in the query, only the reading is saved.
+- A mistake is an error of `prepare`, at the same line. With `%`, a pattern or rows in `:in` it can be found only by `run`.
+
 ## Functions of your own
 
 ```rust

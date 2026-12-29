@@ -1,0 +1,97 @@
+/// Prepared queries against the same ones by `q`, while facts, schema, rules and databases change between the runs.
+namespace firn
+
+priv fn declare_ten(mut db: Db, turned: bool) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let all: Vec<Attr> = [Attr { name: "l", kind: .Ref, many: true }, Attr { name: "m", kind: .Ref, many: true }, Attr { name: "boss", kind: .Ref }, Attr { name: "n", kind: .Int }, Attr { name: "s", kind: .Text, many: true },
+        Attr { name: "ok", kind: .Bool }, Attr { name: "at", kind: .Instant, many: true }, Attr { name: "d", kind: .Decimal }, Attr { name: "here", kind: .Bool }, Attr { name: "id", kind: .Int, unique: true }]
+    if turned { all.push(Attr { name: "other", kind: .Text }); all.reverse() }
+    let _ = db.declare(all)?
+}
+
+/// Runs `q` as it is and prepared, and says where they differ.
+priv fn run_differs(query: str, mut q: Prepared, src: Source, inputs: Vec<Cell>, mut kept: u64) -> str needs { std.sys.Fs } {
+    let (a, b) = (Meter {}, Meter {})
+    let want = try { "${answer(query, [src], inputs, mut a)?}" } catch { e => "$e" }
+    let got = try { "${run_again(mut q, src, inputs, mut b)?}" } catch { e => "$e" }
+    kept += b.kept_plans
+    if got != want || a.used != b.used || a.read != b.read { "$query $inputs\n prepared ${b.used} $got\n by q     ${a.used} $want" } else { "" }
+}
+
+priv fn asks_prepared(mut t: std.Tape, mut sums: [u64; 2]) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let l = [Limits {}, tiny()][t.pick(2)]
+    let db = start("/p.firn", true, l)?
+    defer Db.close(move db)
+    let other = start("/o.firn", true, l)?
+    defer Db.close(move other)
+    declare_ten(mut db, false)?
+    declare_ten(mut other, true)?
+    let size = 4 + t.pick(12)
+    let _ = other.transact(some_facts(mut t, size))?
+    let made: Vec<(str, Vec<Cell>, Prepared)> = []
+    for i in 0..10u64 {
+        let inputs: Vec<Cell> = []
+        let query = match i {
+            0 => { inputs = [ent(1)]; "[:find ?n :in $$ ?a :where [?a :n ?n]]" },
+            1 => { inputs = [num(3)]; "[:find ?a . :in $$ ?i :where [?a :id ?i]\n [?a :s ?s]]" },
+            2 => "[:find ?s :where [[:id 3] :s ?s]]",
+            3 => { inputs = [num(1)]; "[:find ?a ?n :in $$ ?x :where [?a :n ?n] [(> ?n ?x)] :order-by [?n] :limit 3]" },
+            4 => "[:find ?x . :where [(q [:find (count ?a) . :where [?a :ok true]] $$) ?x]]",
+            5 => { inputs = [word("[[(near ?a ?b) [?a :l ?b]] [(near ?a ?b) [[:id 2] :m ?b] [?a :ok true]]]")]; "[:find ?a ?b :in $$ % :where (near ?a ?b)]" },
+            _ => random_join(mut t, mut inputs),
+        }
+        let p = db.now().prepare(query)?
+        made.push((query, inputs, move p))
+    }
+    let ways: Vec<Vec<Cell>> = [[ent(2)], [num(1)], [word("x")], [], [num(1), num(2)], [.Decimal { d: half(3) }]]
+    for round in 0..4u64 {
+        let ops = some_facts(mut t, size)
+        for e in 1..size + 1 { if t.bool() { ops.push(add(e, "id", int(e.to_i64() + 100 * t.pick(2).to_i64()))) } }
+        try { let _ = db.transact(ops)? } catch { Error.Rejected { .. } => (), e => fail e }
+        // An attribute of a kind that changes what a query means, or one that it doesn't know.
+        if round == 2 { let _ = db.declare([Attr { name: "s", kind: .Text, many: true, fulltext: true }, Attr { name: "n2", kind: .Int }])? }
+        for x in mut made {
+            for _i in 0..2u64 {
+                let src: Source = match t.pick(16) { 0 => .Past { p: db.history() }, 1 => .Past { p: db.since(2) }, 2 => .Now { s: db.as_of(2) }, 3 => .Now { s: other.now() }, 4 => .Now { s: db.as_of(0) }, _ => .Now { s: db.now() } }
+                let ins = if t.pick(5) == 0 { ways[t.pick(6)].clone() } else { x.1.clone() }
+                let text = x.0.clone()
+                let odd = run_differs(text, mut x.2, src, ins, mut sums[0])
+                sums[1] += 1
+                if !odd.is_empty() { return odd }
+            }
+        }
+    }
+    ""
+}
+
+test "a prepared query answers as q does, whatever changed since the run before" {
+    let sums: [u64; 2] = [0u64; 2]
+    let proof = verify.check(name: "prepared", seed: 61, trials: 80) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let odd = try { asks_prepared(mut t, mut sums)? } catch { e => { let x: Error = e; "$x" } }
+            if !odd.is_empty() { std.test.fail_msg(odd) }
+            odd.is_empty()
+        }
+    }
+    proof.assert_ok()
+    if sums[0] * 5 < sums[1] { std.test.fail_msg("only ${sums[0]} of ${sums[1]} used a plan again") }
+}
+
+test "a mistake is found when the query is prepared, at the same line" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = start("/p.firn", true, Limits {})?
+        defer Db.close(move db)
+        declare_ten(mut db, false)?
+        for query in ["[:find ?x\n :where [?x :nobody 1]]", "[:find ?x\n :where\n [?x :n \"a\"]]", "[:find ?y :where [?x :n 1]]", "[:find ?x :where [?x :n 1", "[:find ?x :where [(twice ?x) ?y]]"] {
+            let want = try { "${db.now().q(query, [])?}" } catch { e => "$e" }
+            let got = try { let _ = db.now().prepare(query)?; "" } catch { e => "$e" }
+            if got != want { std.test.fail_msg("$query\n gave   $got\n wanted $want") }
+        }
+        // With rules it is known only when they are there.
+        let q = db.now().prepare("[:find ?x :in $$ % :where (big ?x)]")?
+        assert (try { "${db.now().run(mut q, [word("[[(big ?x) [?x :n 1]]]")])?}" } catch { e => "$e" }) == "[]"
+        assert (try { "${db.now().run(mut q, [word("[[(small ?x) [?x :n 1]]]")])?}" } catch { e => "$e" }).contains("big")
+        let own = db.now().prepare("[:find ?y . :in $$ ?x :where [(flip ?x) ?y]]", flip_and_twos())?
+        let _ = db.transact([add(1, "n", int(1))])?
+        assert db.now().run(mut own, [num(1)])? == num(3) && db.history().run(mut own, [num(0)])? == num(4)
+    }
+}

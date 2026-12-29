@@ -25,6 +25,8 @@
   common word is added. A word in 600,000 titles takes 1 s to count, since each text is read. The best ten of those take 1 s and 8 MB.
 - A search reads all texts that an entity has or had under the attribute, not only those with the words.
 - Should a later version know more letters than this one, `reindex` makes the words again.
+- **A query with many rows takes some more memory.** From 64 rows on, what it reads goes into tables of numbers: up to 500,000 facts, some 14 MB, and with more
+  each row is looked up. It is freed when the query ends. A rule that calls itself keeps all goals of a round together. Sessions, parts, `history()` and rows that are given go one by one.
 - **You needn't put the lines of a query in a good order.** Before a query runs, firnDB estimates from a few blocks of the index how many facts each line has, and begins with
   the one that has the fewest. With 300,000 entities a query that took 315 ms with its lines in the wrong order takes 0.1 ms in any order. The estimate takes some
   0.02 to 0.05 ms, and nothing if a line names one entity. It can be wrong: it doesn't know what a rule will find, or which values come together. What can end a query

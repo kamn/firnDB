@@ -1429,14 +1429,24 @@ priv fn random_atom(mut t: std.Tape) -> Atom {
     }
 }
 
+fn Source.prepared(x: Source, query: str) -> Prepared needs { std.sys.Fs } fails { Error } { match x { .Now { s } => s.prepare(query, flip_and_twos())?, .Past { p } => p.s.prepare(query, flip_and_twos())?, _ => fail bad(0, "rows") } }
+
 /// The answer as text, with `batch` rows at a time, and how it was found.
-priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64, mut took: [u64; 3]) -> (str, [u64; 4]) needs { std.sys.Fs, std.test.Asserts } {
+priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64, mut took: [u64; 4]) -> (str, [u64; 4]) needs { std.sys.Fs, std.test.Asserts } {
     let m = Meter { batch, many: std.u64.MAX, fns: flip_and_twos() }
     let got = try { "${answer(query, srcs, inputs, mut m)?}" } catch { e => "$e" }
     // In columns it is the same answer for the same number of rows, so `:max-rows` stops both or none.
     let c = Meter { batch, many: 1, fns: flip_and_twos() }
     let same = try { "${answer(query, srcs, inputs, mut c)?}" } catch { e => "$e" }
     if same != got || c.used != m.used { std.test.fail_msg("$query $inputs\n by rows    ${m.used} $got\n by columns ${c.used} $same") }
+    // Prepared it is the same, the first time and again. The one before leaves its plan.
+    let q: Option<Prepared> = try { .Some(srcs[0].prepared(query)?) } catch { e => { if "$e" != got { std.test.fail_msg("$query $inputs\n gave $got\n and to prepare it $e") }; .None } }
+    if move q is .Some(y) { let x = move y; for i in 0..2u64 {
+        let r = Meter { batch, many: std.u64.MAX, fns: flip_and_twos() }
+        let same = try { "${run_again(mut x, srcs[0], inputs, mut r)?}" } catch { e => "$e" }
+        if same != got || r.used != m.used { std.test.fail_msg("$query $inputs\n gave         ${m.used} $got\n and prepared ${r.used} $same, time $i") }
+        if r.kept_plans > 0 { took[3] += 1 }
+    } }
     if c.columns > 0 { took[0] += 1 }
     if c.waves > 0 { took[1] += 1 }
     if c.again > 0 { took[2] += 1 }
@@ -1446,7 +1456,7 @@ priv fn answered(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, batch: u64, m
 test "random queries agree with brute force, in any order of clauses" {
     let (asked, refused, full): (u64, u64, u64) = (0, 0, 0)
     let ways: [u64; 3] = [0u64; 3]
-    let many: [u64; 3] = [0u64; 3]
+    let many: [u64; 4] = [0u64; 4]
     let proof = verify.check(name: "query", seed: 11, trials: 600) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             try {
@@ -1591,7 +1601,7 @@ test "random queries agree with brute force, in any order of clauses" {
     assert full * 4 > asked && refused * 2 < asked
     assert ways[0] * 5 > asked && ways[1] * 20 > asked && ways[2] * 20 > asked
     // Most of these call a rule, so few go by columns, and most rules are called twice. See batch_tests.blood for more of those.
-    if many[0] == 0 || many[1] == 0 || many[2] == 0 { std.test.fail_msg("too few of a kind: ${many[0]} ${many[1]} ${many[2]}") }
+    if many[0] == 0 || many[1] == 0 || many[2] == 0 || many[3] * 2 < asked { std.test.fail_msg("too few of a kind: ${many[0]} ${many[1]} ${many[2]} ${many[3]}") }
 }
 
 test "rows are looked up in the order of the keys, and any cache gives the same answers" {

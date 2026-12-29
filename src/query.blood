@@ -169,6 +169,11 @@ priv struct Program {
     ahead: Option<Ahead>,
     /// What the planner found: see `Planner.size`.
     sizes: Map<(u64, bool, str), u64>,
+    /// For who runs it again: the rules before they were fitted to the inputs, how many variables these have, and whether the plans
+    /// depend on them or on the facts.
+    raw: Vec<Pred>,
+    n_in: u64,
+    looked: bool,
 }
 
 // ---- Compiling: names and kinds ----
@@ -1216,7 +1221,7 @@ priv fn comes_once(dbs: Vec<view State>, b: Body, order: Vec<u64>, n_in: u64) ->
 }
 
 /// `sizes`: see `Planner.size`.
-priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)>, sizes: Map<(u64, bool, str), u64>, ahead: Option<Ahead> = .None }
+priv struct Planner { plans: Vec<Plan>, shapes: Map<Shape, u64>, stuck: Map<Shape, (u64, str)>, sizes: Map<(u64, bool, str), u64>, ahead: Option<Ahead> = .None, looked: bool = false }
 
 /// The variables that still keep `cl` from running. A call may have none and be stuck: see `ready`.
 priv fn Planner.lacks(p: Planner, rules: Vec<Pred>, bound: Vec<bool>, cl: Clause) -> Vec<u64> {
@@ -1299,6 +1304,7 @@ priv fn known_in(row: Vec<Cell>, t: Term) -> Cell { match t { .Const { c } => c.
 
 /// The same for the others. `row` has what is known of the first variables before the query runs, and `left` are the clauses that didn't run yet.
 priv fn Planner.many(mut p: Planner, rules: Vec<Pred>, dbs: Vec<view State>, b: Body, bound: Vec<bool>, row: Vec<Cell>, left: Vec<u64>, cl: Clause) -> u64 needs { std.sys.Fs } fails { Error } {
+    p.looked = true
     match cl.step {
         .Fn { .. } => 0,
         .Time { src, .. } => dbs[src].t,
@@ -1545,7 +1551,7 @@ priv fn number(parts: Map<str, Vec<Form>>, name: str, or: u64, line: u64) -> u64
 }
 
 /// `given` is what stands behind the names of `:in`, in turn. `around` is for a query in a query.
-priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>, or_line: u64, around: Option<Vec<str>>, values: Vec<Cell>) -> Program needs { std.sys.Fs } fails { Error } {
+priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>, or_line: u64, around: Option<Vec<str>>, values: Vec<Cell>, again: bool = false) -> Program needs { std.sys.Fs } fails { Error } {
     let line = line_of(f, or_line)
     let parts = query_parts(f, line)?
     let c = Compiler { sources: [], patterns: [], defs: [], made: Map.new(), rules: [], subs: [], regexes: Map.new(), fns: fns.clone(), doing: [], around: around.clone() ?? [] }
@@ -1610,9 +1616,9 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
 
     settle(mut c.rules, dbs)?
     check_not(c.rules)?
+    let raw = if again { c.rules.clone() } else { [] }
     let row = first_row(inputs, values, n_in)?
     trust_inputs(mut c.rules, dbs, inputs, row)
-    let start: Vec<bool> = Vec.filled(n_in, true)
     let order: Vec<(u64, bool)> = []
     let by = parts.lookup("order-by") ?? []
     if by.len() == 1 && by[0] is .Vector { items, .. } { by = items.clone() }
@@ -1624,8 +1630,7 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
         order.push((i, false))
     }
     let (offset, limit) = (number(parts, "offset", 0, line)?, number(parts, "limit", std.u64.MAX, line)?)
-    let need = if elems.any({ x => x is .Agg { .. } }) { 1 } else { offset.saturating_add(limit) }
-    let p = plan_all(c.rules, dbs, start, row, leads(c.rules, dbs, elems, order, limit, n_in), need)?
+    let p = plan_with(c.rules, dbs, row, elems, order, offset, limit)?
 
     let keys: Vec<str> = []
     let maps: u64 = 0
@@ -1638,10 +1643,31 @@ priv fn compile(f: Form, dbs: Vec<view State>, given: Vec<Given>, fns: Vec<str>,
     for i in 0..keys.len() { if keys.slice(0, i).contains(keys[i]) { fail bad(line, "two parts have the name ${keys[i]}") } }
     let once = comes_once(dbs, c.rules[0].bodies[0], p.plans[0].orders[0], n_in)
     Program {
-        once, ahead: p.ahead, sizes: move p.sizes, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
+        once, raw: move raw, n_in, looked: p.looked, ahead: p.ahead, sizes: move p.sizes, inner: around is .Some(_), rules: move c.rules, plans: move p.plans, shapes: move p.shapes, subs: move c.subs, regexes: move c.regexes, seed: number(parts, "seed", 0, line)?, inputs, elems, form, keys, order,
         offset, limit,
         max_rows: number(parts, "max-rows", MAX_ROWS, line)?,
     }
+}
+
+priv fn plan_with(rules: Vec<Pred>, dbs: Vec<view State>, row: Vec<Cell>, elems: Vec<Elem>, order: Vec<(u64, bool)>, offset: u64, limit: u64) -> Planner needs { std.sys.Fs } fails { Error } {
+    let need = if elems.any({ x => x is .Agg { .. } }) { 1 } else { offset.saturating_add(limit) }
+    plan_all(rules, dbs, Vec.filled(row.len(), true), row, leads(rules, dbs, elems, order, limit, row.len()), need)?
+}
+
+/// Makes `p` what `compile` would for these inputs and facts. The plans stay if neither counts for them.
+priv fn fit(mut p: Program, dbs: Vec<view State>, values: Vec<Cell>) needs { std.sys.Fs } fails { Error } {
+    // Only a comparison can be told that an input has the right kind, and only one that can fail.
+    if !p.looked && !(p.raw[0].bodies[0].clauses.any { c => c.fails }) { return }
+    let row = first_row(p.inputs, values, p.n_in)?
+    p.rules = p.raw.clone()
+    trust_inputs(mut p.rules, dbs, p.inputs, row)
+    let x = plan_with(p.rules, dbs, row, p.elems, p.order, p.offset, p.limit)?
+    p.once = comes_once(dbs, p.rules[0].bodies[0], x.plans[0].orders[0], p.n_in)
+    p.looked = x.looked
+    p.ahead = x.ahead
+    p.sizes = move x.sizes
+    p.plans = move x.plans
+    p.shapes = move x.shapes
 }
 
 /// One part of `:find`. `cols` are the variables that the query has to find.
@@ -1678,7 +1704,7 @@ priv fn Compiler.elem(c: Compiler, dbs: Vec<view State>, mut cols: Vec<str>, f: 
 /// table went on to more goals, and rows that the answer can't need were dropped. So is `counted`: how often no row was made at all.
 /// And `ahead`: how often the first rows were found without the others, and how often that was given up. `read` is how many facts the first step found, and with
 /// `whole` it reads all of them. From `many` rows on they go as columns, never if that is the highest number, and `columns` is how often they did: see batch.blood.
-priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0, waves: u64 = 0, again: u64 = 0 }
+priv struct Meter { used: u64 = 0, max: u64 = MAX_ROWS, batch: u64 = 256, back: u64 = 0, counted: u64 = 0, fns: Vec<Func> = [], indexes: Map<(u64, Vec<u64>), Map<Vec<Cell>, Vec<u64>>> = Map.new(), ways: [u64; 4] = [0u64; 4], read: u64 = 0, whole: bool = false, ahead: [u64; 2] = [0u64; 2], many: u64 = ROWS, tabled: u64 = TABLED, kept: u64 = KEPT, columns: u64 = 0, merged: u64 = 0, waves: u64 = 0, again: u64 = 0, kept_plans: u64 = 0 }
 
 priv fn spend(mut m: Meter, n: u64) fails { Error } {
     m.used += n
@@ -2837,12 +2863,20 @@ pub fn q(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, fns: Vec<Func> = []) 
 
 priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
     let f = read_edn(query)?
-    let ins: Vec<Form> = names_in(query_parts(f, line_of(f, 1))?)
+    let kept: Option<Planned> = .None
+    answer_form(f, names_in(query_parts(f, line_of(f, 1))?), srcs, inputs, mut m, false, mut kept)?
+}
+
+/// `kept` is what an earlier run of the same query made. If it doesn't fit this one it is made anew, and stays there if `again`.
+priv fn answer_form(f: Form, ins: Vec<Form>, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter, keeps: bool, mut kept: Option<Planned>) -> Cell needs { std.sys.Fs } fails { Error } {
     let given: Vec<Given> = []
     let values: Vec<Cell> = []
     // One for each source. That of a database stays empty.
     let lists: Vec<Rows> = []
     let n_in: u64 = 0
+    let again = keeps
+    // The texts of rules and patterns.
+    let texts: Vec<str> = []
     for x in ins {
         let s = symbol(x)
         let from: Option<Source> = if s.starts_with("$") { srcs.get_cloned(lists.len()) } else { .None }
@@ -2860,7 +2894,11 @@ priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -
         }
         if s.is_empty() || is_var(s) || s == "_" { given.push(.Value); values.push(v); continue }
         let .Text { s: text } = v else { fail bad(1, "$s needs a text in EDN") }
-        given.push(if s == "%" { .Rules { defs: read_defs(read_edn(text)?)? } } else { .Pattern { f: read_edn(text)? } })
+        texts.push(text.clone())
+        // What is read already was right.
+        if kept is .Some(k) && texts.len() <= k.texts.len() && k.texts[texts.len() - 1] == texts[texts.len() - 1] { given.push(.Value); continue }
+        let form = read_edn(text)?
+        if s == "%" { if asks_early(form) { again = false }; given.push(.Rules { defs: read_defs(form)? }) } else { given.push(.Pattern { f: form }) }
     }
     if srcs.len() > lists.len() || n_in != inputs.len() { fail bad(1, ":in names ${lists.len()} sources and $n_in inputs, and ${srcs.len()} and ${inputs.len()} are given") }
     let none: Vec<Attr> = []
@@ -2871,9 +2909,16 @@ priv fn answer(query: str, srcs: Vec<Source>, inputs: Vec<Cell>, mut m: Meter) -
         let list: view State = states[i]
         dbs.push(if i < srcs.len() { state_of(srcs[i], list) } else { list })
     }
-    let p = compile(f, dbs, given, names_of_fns(m.fns)?, 1, .None, values)?
-    m.max = p.max_rows
-    run_program(p, dbs, values, mut m)?
+    let had = std.mem.take(mut kept)
+    if had is .Some(k) && !fits_again(k, dbs, texts) { return answer_form(f, ins, srcs, inputs, mut m, keeps, mut kept)? }
+    let k = if move had is .Some(x) { m.kept_plans += 1; fit(mut x.p, dbs, values)?; move x } else {
+        let p = compile(f, dbs, given, names_of_fns(m.fns)?, 1, .None, values, again)?
+        Planned { p: move p, of: if again { settings_of(dbs) } else { [] }, texts: move texts }
+    }
+    m.max = k.p.max_rows
+    let out = try { run_program(k.p, dbs, values, mut m)? } catch { e => { if again { kept = .Some(move k) }; fail e } }
+    if again { kept = .Some(move k) }
+    out
 }
 
 priv fn state_of(d: Source, list: State) -> view State from { d, list } { match d { .Now { s } => s, .Past { p } => p.s, .Rows { .. } => list } }
@@ -2882,3 +2927,76 @@ priv fn state_of(d: Source, list: State) -> view State from { d, list } { match 
 pub fn State.q(s: State, query: str, inputs: Vec<Cell>, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Now { s }], inputs, fns)? }
 
 pub fn Past.q(p: Past, query: str, inputs: Vec<Cell>, fns: Vec<Func> = []) -> Cell needs { std.sys.Fs } fails { Error } { q(query, [.Past { p }], inputs, fns)? }
+
+// ---- Prepared queries ----
+
+/// A query that is read, checked and planned already. It holds nothing of a database, so there can be changes between two runs, and each
+/// database can run it.
+pub struct Prepared { priv form: Form, priv ins: Vec<Form>, priv fns: Vec<Func>, priv kept: Option<Planned>, priv again: bool }
+
+/// What one run leaves for the next, and for what it was made.
+priv struct Planned { p: Program, of: Vec<Setting>, texts: Vec<str> }
+
+/// What a query depends on in one of its sources, besides the facts.
+@derive(Eq)
+priv struct Setting { attrs: Vec<Attr>, history: bool, since: bool, told: bool, rows: bool, tys: Vec<Ty> }
+
+priv fn settings_of(dbs: Vec<view State>) -> Vec<Setting> {
+    let of: Vec<Setting> = []
+    for s in dbs { of.push(Setting { attrs: s.attrs.to_vec(), history: s.history, since: s.after > 0, told: is_told(s), rows: s.of is .Rows { .. }, tys: if s.of is .Rows { r } { r.tys.clone() } else { [] } }) }
+    of
+}
+
+priv fn fits_again(k: Planned, dbs: Vec<view State>, texts: Vec<str>) -> bool {
+    if k.texts != texts || k.of.len() != dbs.len() { return false }
+    for i in 0..dbs.len() {
+        let (x, s): (view Setting, view State) = (k.of[i], dbs[i])
+        let same = if s.of is .Rows { r } { x.rows && x.tys == r.tys } else { !x.rows }
+        if !same || x.history != s.history || x.since != (s.after > 0) || x.told != is_told(s) || x.attrs.view_of() != s.attrs { return false }
+    }
+    true
+}
+
+/// Whether a clause has what is looked up in the facts before the query is planned: an entity by a unique value, or a query. Such a query
+/// is only read once, and the rest is done for each run.
+priv fn asks_early(f: Form) -> bool {
+    match f {
+        .Vector { items, .. } => items.len() == 2 && items[0] is .Keyword { .. } || items.any({ x => asks_early(x) }),
+        .List { items, .. } => !items.is_empty() && symbol(items[0]) == "q" || items.any({ x => asks_early(x) }),
+        _ => false,
+    }
+}
+
+/// Reads and checks `query`, to run it many times. `fns` are as for `State.q`. See docs/queries.md.
+pub fn State.prepare(s: State, query: str, fns: Vec<Func> = []) -> Prepared needs { std.sys.Fs } fails { Error } {
+    let f = read_edn(query)?
+    let parts = query_parts(f, line_of(f, 1))?
+    let ins = names_in(parts)
+    let again = !((parts.lookup("where") ?? []).any { x => asks_early(x) })
+    // What rules, patterns, or rows it gets is known when it runs, and then this is checked.
+    let known = ins.all({ x => let n = symbol(x); n == "$$" || n.is_empty() || is_var(n) || n == "_" }) && ins.count({ x => symbol(x) == "$$" }) == 1
+    let kept: Option<Planned> = .None
+    let names = names_of_fns(fns)?
+    if known {
+        let dbs: Vec<view State> = [s]
+        let given: Vec<Given> = ins.map { x => if symbol(x) == "$$" { .Source { i: 0 } } else { .Value } }
+        let p = compile(f, dbs, given, names, 1, .None, [], true)?
+        if again { kept = .Some(Planned { p: move p, of: settings_of(dbs), texts: [] }) }
+    }
+    Prepared { form: f, ins, fns: fns.clone(), kept: move kept, again }
+}
+
+priv fn run_again(mut q: Prepared, src: Source, inputs: Vec<Cell>, mut m: Meter) -> Cell needs { std.sys.Fs } fails { Error } {
+    answer_form(q.form, q.ins, [src], inputs, mut m, q.again, mut q.kept)?
+}
+
+/// The same as `State.q` with the query that `q` was made of. `q` changes since it keeps the plan. If the schema or the rules are others than in the run before, it is planned again.
+pub fn State.run(s: State, mut q: Prepared, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } {
+    let m = Meter { fns: q.fns.clone() }
+    run_again(mut q, .Now { s }, inputs, mut m)?
+}
+
+pub fn Past.run(p: Past, mut q: Prepared, inputs: Vec<Cell>) -> Cell needs { std.sys.Fs } fails { Error } {
+    let m = Meter { fns: q.fns.clone() }
+    run_again(mut q, .Past { p }, inputs, mut m)?
+}
