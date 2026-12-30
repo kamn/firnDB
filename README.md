@@ -1,5 +1,7 @@
 # firnDB
 
+[![BloodPkg](https://bloodpkg.org/badge/kamn/firndb.svg)](https://bloodpkg.org/pkg/kamn/firndb/)
+
 An immutable fact database in one file, written in Blood. Like Datomic, it keeps every fact that was ever true and
 can show the database as it was at any transaction, and answers Datalog queries. Unlike Datomic, the rules of the data are in the file, and no
 commit can skip them.
