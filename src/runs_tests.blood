@@ -25,7 +25,7 @@ priv fn read_run(mut w: RunWalk) -> Vec<str> needs { std.sys.Fs } fails { Error 
 
 priv fn starting(keys: Vec<str>, prefix: str) -> Vec<str> { keys.filter { k => k.starts_with(prefix) } }
 
-priv fn at_of(c: Cache, kind: u64, i: u64) -> u64 { if c.lines[kind].get(i) is .Some(at) { at.to_owned() } else { 0 } }
+priv fn at_of(c: Cache, kind: u64, i: u64) -> u64 { if c.lines[kind].get(i) is .Some(at) { at } else { 0 } }
 
 /// Whether the cache keeps to its limit and knows what it holds.
 priv fn is_sound(c: Mutex<Cache>) -> bool {
