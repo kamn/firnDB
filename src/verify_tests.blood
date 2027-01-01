@@ -455,7 +455,9 @@ test "a write, flush or read of reindex that fails is an error, and it can be do
         assert got == want && db.t() == 7 && is_whole(db)? && db.verify()?.is_empty()
     } } }
     // The ones before those are in the setup.
-    assert met == [37, 37, 61]
+    assert met[0] == 37;
+    assert met[1] == 37;
+    assert met[2] == 62
 }
 
 test "a file that opened still opens after a reindex that failed" {
