@@ -82,7 +82,15 @@ jobs:
           #!/bin/bash
           for a in "$@"; do case $a in -c|--version|-v|-E|-S|-print*|-dump*) exec /usr/bin/clang "$@";; esac; done
           out=()
-          for a in "$@"; do case $a in --target=*|-isysroot*|--) ;; *) out+=("$a");; esac; done
+          while (( $# )); do
+            # Zig doesn't accept Blood 0.0.30's optional Mach-O symbol ordering hint.
+            if [[ $1 == -Xlinker && $2 == -order_file && $3 == -Xlinker && -n $4 ]]; then
+              shift 4
+              continue
+            fi
+            case $1 in --target=*|-isysroot*|--) ;; *) out+=("$1");; esac
+            shift
+          done
           exec "$RUNNER_TEMP/zig/bin/python" -m ziglang cc -target aarch64-macos.15.0 "${out[@]}"
           END
           chmod +x "$RUNNER_TEMP/cc/clang"
