@@ -10,7 +10,7 @@ nothing promises that it opens the files of the one before.
 ## Install
 
 Each [release](https://github.com/kamn/firnDB/releases) has `firn` for Linux (x86-64), macOS (Apple silicon) and Windows (x86-64, the least tested). Or build it with
-[Blood](https://blood-lang.org) 0.0.28:
+[Blood](https://blood-lang.org) 0.0.30:
 
 ```sh
 blood build firn_cli.main --release -o ~/.local/bin/firn      # any folder that is in your PATH

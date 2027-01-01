@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  BLOOD: "0.0.28"
+  BLOOD: "0.0.30"
   BLOOD_TOOLCHAIN: local
   GH_TOKEN: ${{ github.token }}
 

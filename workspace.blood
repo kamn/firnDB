@@ -1,2 +1,2 @@
 /// The library, and the program for a terminal. They are apart so that who uses the library doesn't have to grant what a program needs.
-Workspace { members: [".", "cli"], toolchain: "0.0.28" }
+Workspace { members: [".", "cli"], toolchain: "0.0.30" }
